@@ -23,6 +23,7 @@
 #include "power/wake_controller.h"
 #include "runtime/sleep_coordinator.h"
 #include "runtime/storage_schema.h"
+#include "runtime/ota_boot_state.h"
 #include "runtime/storage_evidence.h"
 #include "runtime/storage_preservation_boot.h"
 #include "runtime/memory_diagnostics.h"
@@ -68,14 +69,40 @@ void LogWifiCredentialState()
     }
 }
 
-void ConfirmRunningApp()
+esp_err_t ConfirmRunningApp(bool local_health_ok)
 {
-    const esp_err_t result = esp_ota_mark_app_valid_cancel_rollback();
-    if (result == ESP_OK) {
-        ESP_LOGI(kTag, "running app marked valid");
-    } else {
-        ESP_LOGW(kTag, "running app valid mark skipped: %s", esp_err_to_name(result));
+    wqn::runtime::OtaBootState before;
+    esp_err_t result = wqn::runtime::ReadOtaBootState(&before);
+    if (result != ESP_OK) return result;
+    if (before.kind == wqn::runtime::OtaBootKind::kUnresolved) return ESP_ERR_INVALID_STATE;
+    if (before.state != ESP_OTA_IMG_NEW && before.state != ESP_OTA_IMG_PENDING_VERIFY) {
+        ESP_LOGI(kTag, "running app needs no OTA confirmation: kind=%d state=%lu",
+                 static_cast<int>(before.kind), static_cast<unsigned long>(before.state));
+        return ESP_OK;
     }
+    if (!local_health_ok) {
+        ESP_LOGE(kTag, "OTA confirmation refused: local contract self-test failed");
+        return ESP_ERR_INVALID_STATE;
+    }
+    // SDK mark writes the active metadata entry, which can differ from the
+    // running image after bootloader image fallback. Confirm only our entry.
+    if (before.selected == nullptr || before.running == nullptr ||
+        before.selected->address != before.running->address ||
+        before.selected_entry != before.running_entry) return ESP_ERR_INVALID_STATE;
+    result = esp_ota_mark_app_valid_cancel_rollback();
+    if (result != ESP_OK) return result;
+    wqn::runtime::OtaBootState after;
+    result = wqn::runtime::ReadOtaBootState(&after);
+    if (result != ESP_OK) return result;
+    if (after.kind != wqn::runtime::OtaBootKind::kRecorded || after.state != ESP_OTA_IMG_VALID ||
+        after.running == nullptr || after.selected == nullptr ||
+        after.running->address != before.running->address ||
+        after.selected->address != before.running->address ||
+        after.running_entry != before.running_entry || after.selected_entry != before.selected_entry ||
+        after.running_sequence != before.running_sequence) return ESP_ERR_INVALID_STATE;
+    ESP_LOGI(kTag, "running app marked valid and verified: metadata=%d seq=%lu",
+             after.running_entry, static_cast<unsigned long>(after.running_sequence));
+    return ESP_OK;
 }
 
 [[noreturn]] void EnterStorageRecoveryMode(
@@ -178,7 +205,16 @@ extern "C" void app_main(void)
             storage_schema.reset_id);
         // A deliberate migration restart must not make the bootloader treat a
         // newly installed OTA image as a failed first boot.
-        ConfirmRunningApp();
+        const bool restart_contract_ok = wqn::RunStorageRestartContractSelfTest();
+        const esp_err_t confirmation = restart_contract_ok
+            ? ConfirmRunningApp(restart_contract_ok) : ESP_ERR_INVALID_STATE;
+        if (confirmation != ESP_OK) {
+            // The authorized schema transaction already completed. Preserve
+            // it in recovery rather than deliberately rebooting unconfirmed.
+            ESP_LOGE(kTag, "OTA confirmation failed after completed schema transaction: %s; restart blocked",
+                     esp_err_to_name(confirmation));
+            EnterStorageRecoveryMode(confirmation, wqn::runtime::kStorageSchemaGeneration);
+        }
         ESP_LOGW(kTag, "storage schema restart now");
         uart_wait_tx_idle_polling(
             static_cast<uart_port_t>(CONFIG_ESP_CONSOLE_UART_NUM));
@@ -227,10 +263,9 @@ extern "C" void app_main(void)
 
     const bool contract_ok = wqn::RunContractFixtureSelfTest();
     if (!contract_ok) {
-        ESP_LOGE(kTag, "contract fixture self-test failed; network flow will continue for pairing");
+        ESP_LOGE(kTag, "contract fixture self-test failed; pending OTA cannot be confirmed, normal images retain pairing");
     }
 
-    ConfirmRunningApp();
     ESP_ERROR_CHECK(wqn::InitAiSession());
 #if CONFIG_WQN_AGENT_ENABLE
     // [agent] Gated with the tier itself: an Agent-disabled build must not
@@ -257,7 +292,15 @@ extern "C" void app_main(void)
     ESP_LOGI(kTag, "pairing flow disabled because WiFi STA is disabled");
 #endif
 
-    ESP_LOGI(kTag, "firmware initialization complete");
+    // [ota-health] Hold the boot-owned metadata operation across starting
+    // power management, so a normal sleep cannot straddle confirmation.
+    auto confirmation_lease = wqn::runtime::SleepLease::TryAcquire(
+        wqn::runtime::SleepBlocker::kStorage, "startup-confirmation");
+    ESP_ERROR_CHECK(confirmation_lease ? ESP_OK : ESP_ERR_INVALID_STATE);
     ESP_ERROR_CHECK(wqn::StartPowerCoordinator());
+    // Local startup admissions and contract fixtures define this milestone;
+    // offline/unpaired devices need no network or provider round trip.
+    ESP_ERROR_CHECK(ConfirmRunningApp(contract_ok));
     wqn::runtime::SetFaultBootPhase(wqn::runtime::BootPhase::kStartupComplete);
+    ESP_LOGI(kTag, "firmware initialization complete");
 }

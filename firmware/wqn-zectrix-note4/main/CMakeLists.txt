@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS
         "main.cpp"
+        "runtime/ota_boot_state.cpp"
         "ai_feature.cpp"
         "ai_history.cpp"
         "ai_session.cpp"

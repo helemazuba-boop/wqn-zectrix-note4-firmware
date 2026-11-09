@@ -77,7 +77,7 @@ void esp_restart() { calls.push_back("restart"); throw RestartStop{}; }
 void uart_wait_tx_idle_polling(int) {}
 void LogTokenState() {}
 void LogWifiCredentialState() {}
-void ConfirmRunningApp() { calls.push_back("confirm-app"); }
+int ConfirmRunningApp(bool) { calls.push_back("confirm-app"); return ESP_OK; }
 
 namespace wqn {
 constexpr int kNote4I2cPort = 0, kNote4I2cSda = 47, kNote4I2cScl = 48, kNote4I2cClockHz = 100000;
@@ -89,6 +89,7 @@ void RefreshUsbPowerSleepPolicy() {}
 esp_err_t InitStorage() { calls.push_back("storage"); return storage_error; }
 esp_err_t LoadVolumePercent(int*) { return ESP_OK; }
 void SetPlaybackVolumeCache(int) {}
+bool RunStorageRestartContractSelfTest() { return true; }
 bool RunContractFixtureSelfTest() { return true; }
 esp_err_t InitAiSession() { calls.push_back("ai"); return ESP_OK; }
 esp_err_t InitOpenCodeSession() { calls.push_back("agent"); return ESP_OK; }
@@ -100,6 +101,18 @@ esp_err_t ShowStorageRecoveryUi(int error, bool preservation_only = false) {
     calls.push_back("recovery-ui"); recovery_error = error; return ESP_OK;
 }
 namespace runtime {
+enum class SleepBlocker { kStorage };
+bool lease_allowed = true;
+int lease_depth = 0;
+struct SleepLease {
+    bool active = lease_allowed;
+    SleepLease() { if (active) ++lease_depth; }
+    ~SleepLease() { if (active) --lease_depth; }
+    SleepLease(const SleepLease&) = delete;
+    SleepLease& operator=(const SleepLease&) = delete;
+    static SleepLease TryAcquire(SleepBlocker, const char*) { return {}; }
+    explicit operator bool() const { return active; }
+};
 esp_err_t CheckStoragePreservationBoot(bool* out) { calls.push_back("boot-key"); *out=preservation_requested; return preservation_check; }
 esp_err_t EnterStorageEvidenceBootRecovery(int, uint32_t) { calls.push_back("recovery-publication"); return ESP_OK; }
 esp_err_t EnterStorageEvidenceBootPreservation(int) { calls.push_back("preservation-publication"); published_preservation=true; return ESP_OK; }
@@ -165,6 +178,8 @@ void Reset() {
     wqn::runtime::schema_result = {};
     wqn::runtime::fault_code = 0; wqn::runtime::fault_generation = 0;
     wqn::runtime::fault_boot_phase = wqn::runtime::BootPhase::kPlatform;
+    wqn::runtime::lease_allowed = true;
+    if (wqn::runtime::lease_depth != 0) std::abort();
 }
 bool BootRecovers() {
     try { app_main(); } catch (RecoveryStop&) { return true; }

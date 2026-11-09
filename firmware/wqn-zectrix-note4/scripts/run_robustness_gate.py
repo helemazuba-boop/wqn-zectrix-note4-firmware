@@ -27,6 +27,24 @@ class Case:
 
 def cases():
     result = []
+    result.append(Case('storage_restart_codecs', 'R-15: real in-memory protocol fixtures/codecs must pass the schema restart checkpoint',
+                       'runtime', ('test_storage_restart_codecs.py',)))
+    result.append(Case('restart-codecs-corrupt-fixture', 'R-15: invalid real fixture must make the actual health probe fail', 'controls',
+                       ('test_storage_restart_codecs.py','--mutation','bad-bootstrap-device'), r'^fixture check failed:',
+                       r'Storage restart codecs: 4 checks, [1-9]\d* failures \(production fixtures/codecs/row parser; SDK cJSON; NOT HIL\)'))
+    result.append(Case('ota_boot_state', 'R-15: inspect running/selected metadata without hiding errors or stale same-slot records',
+                       'runtime', ('test_ota_boot_state.py',)))
+    for mutation in ('collapse-read-error','first-current-entry','skip-confirm-selection'):
+        result.append(Case(f'ota-state-{mutation}', 'R-15: selected entry, unambiguous reads and local health must precede OTA validity writes',
+                           'controls', ('test_ota_boot_state.py','--mutation',mutation), r'^FAIL OTA state:',
+                           r'OTA boot state: \d+ checks, [1-9]\d* failures \(production inspector/confirmation; installed SDK CRC/select/getter; partition ports; NOT HIL\)'))
+    result.append(Case('ota_startup', 'R-15: local startup health and completed-schema checkpoint precede pending confirmation',
+                       'runtime', ('test_ota_startup.py',)))
+    for mutation in ('early-confirm','ignore-health','mark-nonpending','skip-readback','skip-selected-slot',
+                     'restart-on-confirm-failure','skip-lease','skip-restart-health'):
+        result.append(Case(f'ota-startup-{mutation}', 'R-15: health, lease, selected-slot/readback and schema restart must fail closed',
+                           'controls', ('test_ota_startup.py','--mutation',mutation), r'^FAIL:',
+                           r'OTA startup: 3 configurations, [1-9]\d* failures \(production startup; SDK/RTOS ports; NOT HIL\)'))
     result.append(Case('word_upload_store', 'Word upload: full store/protocol/selection, ACK groups and local retry deadline',
                        'runtime', ('test_word_upload_store.py',)))
     for mutation in ('small-peek', 'oversized-ack', 'no-read-backoff'):
