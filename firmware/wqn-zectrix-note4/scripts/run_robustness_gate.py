@@ -27,6 +27,16 @@ class Case:
 
 def cases():
     result = []
+    result.append(Case('note_contract_fixtures', 'Mirrored Note fixtures: pinned schema definitions and actual request/response codecs; explicit compatibility',
+                       'runtime', ('test_note_contract_fixtures.py',)))
+    for mutation in ('allow-unsafe-sequence', 'drop-session-items', 'ignore-correlation'):
+        result.append(Case(f'note-fixture-{mutation}', 'Note fixture consumers must retain counters, items and request correlation',
+                           'controls', ('test_note_contract_fixtures.py', '--mutation', mutation), r'^FAIL note-fixture:',
+                           r'Note native fixtures: \d+ checks, [1-9]\d* failures \(production codecs, SDK cJSON; NOT HIL\)'))
+    for mutation in ('drop-empty-ack', 'drop-empty-text'):
+        result.append(Case(f'agent-fixture-{mutation}', 'Mirrored Agent streams retain absent-data acknowledgements and empty round delimiters',
+                           'controls', ('test_agent_run_progress.py', '--mutation', mutation), r'^FAIL ',
+                           r'Agent stream/client: \d+ checks, [1-9]\d* failures; \d+ builder allocation sites \(virtual HTTP/time; NOT HIL\)'))
     for mutation in ('short-default-budget', 'short-agent-budget'):
         result.append(Case(f'voice-budget-{mutation}', '60 s voice: actual default and Agent caller budgets retain late ASR, bounded silence and cancellation',
                            'controls', ('test_agent_voice_finalize.py', '--mutation', mutation), r'^FAIL ',

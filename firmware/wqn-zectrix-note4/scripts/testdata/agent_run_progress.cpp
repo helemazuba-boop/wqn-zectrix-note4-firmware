@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -237,9 +239,63 @@ void* Allocate(size_t size)
 
 @@OWNER_PROBE@@
 
-int main()
+void MirroredStreams(const std::string& directory)
 {
+    using Kind=wqn::OpenCodeEventKind;
+    for(const char* file:{"accepted-without-data-stream.json","round-boundary-stream.json"}) {
+        std::ifstream input(directory+"/"+file);
+        Check(input.good(),"mirrored Agent fixture opens");
+        const std::string wire{std::istreambuf_iterator<char>(input),std::istreambuf_iterator<char>()};
+        cJSON* frames=cJSON_Parse(wire.c_str());
+        Check(cJSON_IsArray(frames),"mirrored Agent fixture is a frame array");
+        if(!cJSON_IsArray(frames)) {cJSON_Delete(frames);continue;}
+        Reset();
+        std::vector<wqn::OpenCodeEvent> expected;
+        cJSON* frame=nullptr;
+        cJSON_ArrayForEach(frame,frames) {
+            const char* name=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(frame,"event"));
+            Check(name!=nullptr,"fixture event name is present");
+            if(name==nullptr) continue;
+            const std::string event_name=name;
+            cJSON* data=cJSON_GetObjectItemCaseSensitive(frame,"data");
+            char* rendered=data==nullptr?nullptr:cJSON_PrintUnformatted(data);
+            const int64_t at=100+static_cast<int64_t>(expected.size())*10;
+            // Preserve an absent data line: normalising it to {} would hide
+            // the parser/dispatch acknowledgement path this fixture protects.
+            packets.push_back({at,"event: "+event_name+"\n"+(rendered==nullptr?std::string():"data: "+std::string(rendered)+"\n")+"\n"});
+            if(rendered!=nullptr) cJSON_free(rendered);
+            wqn::OpenCodeEvent event;
+            const char* text_key=nullptr;
+            if(event_name=="agent.accepted") event.kind=Kind::kAccepted;
+            else if(event_name=="agent.attached") event.kind=Kind::kAttached;
+            else if(event_name=="agent.status") {event.kind=Kind::kStatus;text_key="message";}
+            else if(event_name=="agent.text.delta") {event.kind=Kind::kTextDelta;text_key="delta";}
+            else if(event_name=="agent.text") {event.kind=Kind::kText;text_key="text";}
+            else if(event_name=="agent.reasoning.delta") {event.kind=Kind::kReasoningDelta;text_key="delta";}
+            else if(event_name=="agent.reasoning") {event.kind=Kind::kReasoning;text_key="text";}
+            else Check(false,"classify every mirrored stream event");
+            const char* text=text_key==nullptr?nullptr:cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(data,text_key));
+            const char* status=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(data,"status"));
+            event.text=text==nullptr?"":text;event.status=status==nullptr?"":status;
+            expected.push_back(std::move(event));
+        }
+        wqn::OpenCodeResult result;
+        Check(Run(&result)==ESP_OK,"mirrored Agent stream completes through production HTTP/SSE/typed dispatch");
+        Check(delivered.size()==expected.size(),"all mirrored acknowledgements/round boundaries are delivered");
+        for(size_t i=0;i<std::min(delivered.size(),expected.size());++i) {
+            Check(delivered[i].kind==expected[i].kind,"mirrored event kind retained");
+            Check(delivered[i].text==expected[i].text&&delivered[i].status==expected[i].status,"mirrored text, clear and status values retained");
+        }
+        OneRunOnly();
+        cJSON_Delete(frames);
+    }
+}
+
+int main(int argc,char** argv)
+{
+    if(argc!=2) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    MirroredStreams(argv[1]);
     for (const char* payload: {R"({"delta":"visible\u0000hidden"})",R"({"delta\u0000hidden":"visible"})"}) {
         wqn::OpenCodeEvent event;
         Check(wqn::ParseOpenCodeAgentFrame("agent.text.delta",payload,&event)==ESP_ERR_INVALID_RESPONSE,

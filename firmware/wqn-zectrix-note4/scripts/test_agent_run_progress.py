@@ -70,7 +70,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--before', help='compile the client from a git revision')
     parser.add_argument('--mutation', choices=('no-deadline','ignore-waiting','failed-reply-clears',
-                                               'ignore-reply-session','unvalidated-progress','wire-unbounded-budget','no-header-wait'))
+                                               'ignore-reply-session','unvalidated-progress','wire-unbounded-budget','no-header-wait',
+                                               'drop-empty-ack','drop-empty-text'))
     args = parser.parse_args()
     code = (subprocess.check_output(['git', 'show', f'{args.before}:firmware/wqn-zectrix-note4/main/opencode_client.cpp'],
                                    cwd=root, text=True) if args.before else (root/'main/opencode_client.cpp').read_text())
@@ -99,9 +100,12 @@ def main():
             'wire-unbounded-budget': ('kAgentStreamIdleTimeoutMs * 1000LL',
                                       'kAgentStreamIdleTimeoutMs * 1000000000LL'),
             'no-header-wait': ('if (fetched != -ESP_ERR_HTTP_EAGAIN)', 'if (fetched < 0)'),
+            'drop-empty-ack': ('if (acknowledgement && payload.find_first_not_of(', 'if (false && acknowledgement && payload.find_first_not_of('),
+            'drop-empty-text': ('wqn::OpenCodeEvent event;\n    if (event_name == "agent.accepted") {',
+                                'if ((event_name == "agent.text" || event_name == "agent.reasoning") && JsonString(root, "text").empty()) { cJSON_Delete(root); return ESP_ERR_INVALID_RESPONSE; }\n    wqn::OpenCodeEvent event;\n    if (event_name == "agent.accepted") {'),
         }
         needle, replacement = mutations[args.mutation]
-        client_mutation = args.mutation in ('unvalidated-progress', 'wire-unbounded-budget', 'no-header-wait')
+        client_mutation = args.mutation in ('unvalidated-progress', 'wire-unbounded-budget', 'no-header-wait', 'drop-empty-ack', 'drop-empty-text')
         target = code if client_mutation else policy
         if target.count(needle) != 1:
             raise SystemExit('FAIL: Agent progress mutation boundary drift')
@@ -133,7 +137,7 @@ def main():
                         str(root/'main/sse_chunk.cpp'),str(cjson/'cJSON.c'),'-o',str(binary)],
                        check=True,timeout=60)
         env = dict(os.environ,ASAN_OPTIONS='detect_leaks=1:halt_on_error=1',UBSAN_OPTIONS='halt_on_error=1')
-        return subprocess.run([str(binary)],env=env,timeout=30).returncode
+        return subprocess.run([str(binary), str(root/'contracts/agent-gateway-v0/fixtures/valid')],env=env,timeout=30).returncode
 
 
 if __name__ == '__main__':
