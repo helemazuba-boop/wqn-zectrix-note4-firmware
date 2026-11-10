@@ -10,8 +10,8 @@
 #include "agent_round_policy.h"
 #define ESP_LOGI(...) do {} while (0)
 
-static int checks=0;
-#define CHECK(x) do { ++checks; if (!(x)) { std::fprintf(stderr,"FAIL %d: %s\n",__LINE__,#x); std::abort(); } } while(0)
+static int checks=0,failures=0;
+#define CHECK(x) do { ++checks; if (!(x)) { ++failures; std::fprintf(stderr,"FAIL std-session: %d: %s\n",__LINE__,#x); } } while(0)
 #define ESP_RETURN_ON_ERROR(call,tag,message) do { auto result=(call); if(result!=ESP_OK) return result; } while(0)
 #define ESP_LOGW(...) do {} while(0)
 constexpr int portMAX_DELAY=0;
@@ -68,19 +68,24 @@ void SetErrorLocked(const std::string& text) { g_state.status=AiSessionStatus::k
 void SetCancelledBeforeRecordingLocked() { g_state.status=AiSessionStatus::kIdle; }
 esp_err_t InitAiSession() { return ESP_OK; }
 std::string GenerateAiRequestId() { return "0123456789abcdef"; }
-esp_err_t StopAudioCapture(AudioCaptureChunk*) { return ESP_OK; }
+int captured_duration_ms=1500,finalized_duration_ms=0,uploaded_duration_ms=0;
+uint32_t finalized_timeout_ms=0;
+esp_err_t StopAudioCapture(AudioCaptureChunk* audio) { audio->duration_ms=captured_duration_ms;return ESP_OK; }
 void ReleaseAudioCapturePower() {}
 constexpr int kAudioCaptureSampleRate=16000;
-constexpr int kMaxAudioDurationMs=60000;
+@@MAX_AUDIO_DURATION@@
 void DumpCapturedPcmForAnalysis(const int16_t*,size_t,int) {}
 void AgentVoiceTurnAbort() {}
 bool AgentVoiceCancelRequested() { return cancelled; }
 void AgentVoiceClearCancel() { cancelled=false; }
-esp_err_t AgentVoiceTurnFinalize(int,uint32_t,std::string* transcript) { *transcript=recognized;return asr_result; }
+esp_err_t AgentVoiceTurnFinalize(int duration,uint32_t timeout,std::string* transcript) {
+    finalized_duration_ms=duration;finalized_timeout_ms=timeout;*transcript=recognized;return asr_result;
+}
 esp_err_t LoadAccessTokenFromStorageService(std::string* token) { *token="fixture";return ESP_OK; }
 std::string server_asr_error;
 esp_err_t UploadAiAudioChatStream(const WqnAiStreamRequest& request,WqnAiChatResponse* response) {
     CHECK(request.transcribe_only);CHECK(request.confirmed_text.empty());
+    uploaded_duration_ms=request.duration_ms;
     ++asr_uploads;response->transcript=recognized;response->error_code=server_asr_error;return ESP_OK;
 }
 esp_err_t PostAiInteractionReply(const std::string&,const std::string& id,const std::string& answer,std::string* error) {
@@ -163,5 +168,23 @@ int main() {
     g_state.interaction.id="old";g_state.interaction.options={{"yes","是"}};
     CHECK(ReplyAiInteraction(0)==ESP_OK);replace_ask_during_reply=true;PumpInteractionReply(&token);
     CHECK(g_state.interaction.id=="newer");
-    std::printf("STD production session: %d assertions passed\n",checks);
+    // Exercise the production clamp and both WS and HTTP call sites with the
+    // actual duration constant. PCM/codec/network remain injected ports.
+    for (int duration : {20000,59999,60000,61000}) {
+        for (bool batch : {false,true}) {
+            g_state={};g_state.status=AiSessionStatus::kTranscribing;
+            g_worker_command=AiWorkerCommand::kSubmitSession;
+            cancelled=false;captured_duration_ms=duration;
+            asr_result=batch?ESP_ERR_INVALID_STATE:ESP_OK;
+            const int before=asr_uploads;
+            TranscribeInput();
+            const int expected=std::min(duration,60000);
+            CHECK(finalized_duration_ms==expected&&finalized_timeout_ms==120000);
+            CHECK(g_state.status==AiSessionStatus::kAwaitingConfirmation&&g_state.pending_input==recognized);
+            CHECK(asr_uploads==before+(batch?1:0));
+            if(batch) CHECK(uploaded_duration_ms==expected);
+        }
+    }
+    std::printf("STD production session: %d checks, %d failures (production duration/owner; host ports; NOT HIL)\n",checks,failures);
+    return failures==0?0:1;
 }

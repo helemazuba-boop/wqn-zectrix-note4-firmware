@@ -19,6 +19,8 @@
 using namespace wqn::stdpro_ws;
 namespace wqn { bool HostVoiceResultPublished(); }
 constexpr char kTag[] = "host";
+// Compile the actual caller's budget rather than a fixture-owned 60 s copy.
+@@AGENT_BUDGET@@
 @@RECORD@@
 TurnTerminalRecord g_terminal_turn_record;
 #if HAS_TERMINAL_QUERY
@@ -242,6 +244,29 @@ int main()
     Reset();
     Check(wqn::AgentVoiceTurnFinalize(1000, 250, &text) == ESP_ERR_TIMEOUT, "live silent transport still reaches deadline");
     Check(clock_ms >= 250 && clock_ms <= 3270 && disconnects == 1, "timeout retains bounded release recovery");
+    // An ASR result may arrive well after the old 15 s budget. Both the pipe
+    // default and the production Agent caller's explicit budget must allow it.
+    // Virtual time exercises the real pipe; it does not measure network/RTOS.
+    for (uint32_t timeout : {0U, kAgentVoiceFinalizeTimeoutMs}) {
+        Reset();
+        Schedule(59000, [] { Asr(Kind::kAsrComplete); });
+        Check(wqn::AgentVoiceTurnFinalize(60000, timeout, &text) == ESP_OK && text == "recognized",
+              "production default/caller budget accepts ASR at 59 seconds");
+        Check(clock_ms == 59000 && disconnects == 0, "late valid ASR needs no teardown or fallback");
+
+        Reset();
+        Check(wqn::AgentVoiceTurnFinalize(60000, timeout, &text) == ESP_ERR_TIMEOUT && text.empty(),
+              "silent default/caller budget still times out without replay");
+        Check(clock_ms >= 60000 && clock_ms <= 63020 && disconnects == 1,
+              "sixty-second ASR budget retains bounded release observation");
+
+        Reset();
+        Schedule(59000, [] { wqn::AgentVoiceRequestCancel(); });
+        Check(wqn::AgentVoiceTurnFinalize(60000, timeout, &text) == ESP_OK && text.empty(),
+              "cancel still discards a late result within the production budget");
+        Check(clock_ms == 59000 && disconnects == 0 && wqn::AgentVoiceCancelRequested(),
+              "long budget does not postpone cancellation to its deadline");
+    }
 #if HAS_TERMINAL_QUERY
     Reset();
     Publish(TurnReleaseState::kTransportLost);

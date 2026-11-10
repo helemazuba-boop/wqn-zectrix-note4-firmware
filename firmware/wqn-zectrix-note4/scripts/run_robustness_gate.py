@@ -27,6 +27,13 @@ class Case:
 
 def cases():
     result = []
+    for mutation in ('short-default-budget', 'short-agent-budget'):
+        result.append(Case(f'voice-budget-{mutation}', '60 s voice: actual default and Agent caller budgets retain late ASR, bounded silence and cancellation',
+                           'controls', ('test_agent_voice_finalize.py', '--mutation', mutation), r'^FAIL ',
+                           r'\d+ checks, [1-9]\d* failures \(real voice pipe \+ terminal ledger; virtual 100 Hz RTOS; NOT HIL\)'))
+    result.append(Case('std-short-duration-cap', '60 s voice: actual STD clamp must retain duration on WS and HTTP fallback',
+                       'controls', ('test_std_ai.py', '--mutation', 'short-duration-cap'), r'^FAIL std-session:',
+                       r'STD production session: \d+ checks, [1-9]\d* failures \(production duration/owner; host ports; NOT HIL\)'))
     result.append(Case('storage_restart_codecs', 'R-15: real in-memory protocol fixtures/codecs must pass the schema restart checkpoint',
                        'runtime', ('test_storage_restart_codecs.py',)))
     result.append(Case('restart-codecs-corrupt-fixture', 'R-15: invalid real fixture must make the actual health probe fail', 'controls',

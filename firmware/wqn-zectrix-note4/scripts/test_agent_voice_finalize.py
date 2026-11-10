@@ -7,6 +7,7 @@ are replaced; production ASR accumulation, finalize and ledger code are compiled
 import argparse
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -58,7 +59,8 @@ def main():
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--before', help='read production code from a git revision')
-    parser.add_argument('--mutation', choices=('ignore-generation', 'ignore-request', 'drop-result-reread'))
+    parser.add_argument('--mutation', choices=('ignore-generation', 'ignore-request', 'drop-result-reread',
+                                             'short-default-budget', 'short-agent-budget'))
     args = parser.parse_args()
 
     def source(name):
@@ -69,6 +71,11 @@ def main():
 
     ws = source('stdpro_ws_transport.cpp')
     pipe = source('agent_voice_pipe.cpp')
+    session = source('opencode_session.cpp')
+    declarations = re.findall(r'^constexpr uint32_t kAgentVoiceFinalizeTimeoutMs = \d+;', session, re.M)
+    if len(declarations) != 1:
+        raise SystemExit('FAIL: Agent finalize budget declaration drift')
+    agent_budget = declarations[0]
     # Test-only observer visibility seam; it reads the real pipe state while
     # holding the same lock. No production entry point is added.
     pipe += '''\nnamespace wqn {
@@ -85,13 +92,18 @@ bool HostVoiceResultPublished() {
             'ignore-request': ('expected_request_id != snapshot.request_id', 'false'),
             'drop-result-reread': ('            complete = g_saw_complete;\n            error = g_saw_error;',
                                    '            /* mutation: omit post-snapshot result re-read */'),
+            'short-default-budget': ('kDefaultFinalizeTimeoutMs = 60000;', 'kDefaultFinalizeTimeoutMs = 15000;'),
+            'short-agent-budget': ('kAgentVoiceFinalizeTimeoutMs = 60000;', 'kAgentVoiceFinalizeTimeoutMs = 15000;'),
         }
         needle, replacement = changes[args.mutation]
-        target = pipe if args.mutation == 'drop-result-reread' else ws
+        target = (agent_budget if args.mutation == 'short-agent-budget' else
+                  pipe if args.mutation in ('drop-result-reread', 'short-default-budget') else ws)
         if target.count(needle) != 1:
             raise SystemExit('FAIL: mutation boundary drift')
         target = target.replace(needle, replacement)
-        if args.mutation == 'drop-result-reread':
+        if args.mutation == 'short-agent-budget':
+            agent_budget = target
+        elif args.mutation in ('drop-result-reread', 'short-default-budget'):
             pipe = target
         else:
             ws = target
@@ -99,6 +111,7 @@ bool HostVoiceResultPublished() {
     start = ws.index('struct TurnTerminalRecord {')
     record = ws[start:ws.index('\n};', start) + 3]
     fixture = (root / 'scripts/testdata/agent_voice_finalize.cpp').read_text()
+    fixture = fixture.replace('@@AGENT_BUDGET@@', agent_budget)
     fixture = fixture.replace('@@RECORD@@', record)
     fixture = fixture.replace('@@PUBLISH@@', function(ws, 'void PublishTurnTerminalRecord('))
     fixture = fixture.replace('@@QUERY@@', function(ws, 'bool TryGetTurnTerminal(') if has_query else '')
