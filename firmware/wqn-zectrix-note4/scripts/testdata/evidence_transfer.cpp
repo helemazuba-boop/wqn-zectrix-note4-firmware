@@ -34,8 +34,8 @@ void* heap_caps_malloc(size_t size, unsigned flags) {
 }
 void heap_caps_free(void* data) { --allocations; std::free(data); }
 void esp_fill_random(void* data, size_t size) { std::memset(data,0x11,size); }
-esp_err_t esp_read_mac(uint8_t* data, int) { std::memset(data,0x22,6); return ESP_OK; }
-const esp_app_desc_t* esp_app_get_description() { static esp_app_desc_t app; std::memset(app.app_elf_sha256,0x33,32); return &app; }
+esp_err_t esp_read_mac(uint8_t* data, int) { std::memset(data,0x22,6); return mode=="mac-error" ? ESP_FAIL : ESP_OK; }
+const esp_app_desc_t* esp_app_get_description() { static esp_app_desc_t app; std::memset(app.app_elf_sha256,0x33,32); return mode=="app-error" ? nullptr : &app; }
 namespace wqn::services { bool IsStorageServiceTask() { return owner; } }
 namespace wqn::runtime {
 bool HasActiveStorageTempFileLease() { return false; }
@@ -114,6 +114,12 @@ int main(int argc,char** argv) {
     const int64_t budget=mode=="final-retry" ? 1500000000LL : (mode=="no-ready" || mode=="zero-write") ? 200000 : mode=="timeout-ack" ? 350000 : 15000000;
     const int error=wqn::services::RunStorageRecoveryExportOnOwner(kind,Cancel,nullptr,
         mode=="expired" ? 1 : esp_timer_get_time()+budget,Progress,&result);
+    const bool pins_valid = result.identity_available &&
+        std::all_of(result.capture_id.begin(),result.capture_id.end(),[](uint8_t b){return b==0x11;}) &&
+        std::all_of(result.mac.begin(),result.mac.end(),[](uint8_t b){return b==0x22;}) &&
+        std::all_of(result.firmware_elf_sha256.begin(),result.firmware_elf_sha256.end(),[](uint8_t b){return b==0x33;});
+    if ((result.identity_available && !pins_valid) || (error==ESP_OK && !pins_valid)) return 92;
+    if ((mode=="mac-error" || mode=="app-error") && (result.identity_available || opens!=0)) return 93;
     std::fprintf(stderr,"{\"error\":%d,\"source_error\":%d,\"transfer_error\":%d,\"ack\":%s,\"complete\":%s,\"reads\":%u,\"opens\":%u,\"leaks\":%u,\"bytes\":%u,\"progress\":%u,\"yields\":%u}\n",
         error,result.source_error,result.transfer_error,result.commit_acknowledged ? "true":"false",result.source_complete ? "true":"false",reads,opens,allocations,result.persisted_data_bytes,progress_bytes,yields);
     return 0;

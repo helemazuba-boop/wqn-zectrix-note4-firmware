@@ -141,6 +141,40 @@ int main() {
         CHECK(h.model.ExportFinished(42, result, ESP_OK));
         CHECK(h.model.page() == Page::kExportResult && h.model.export_result().commit_acknowledged);
     }
+    for (bool manual : {false, true}) for (bool identity : {false, true}) for (bool committed : {false, true}) {
+        Harness h(manual);
+        h.model.Begin(Action::kExportRaw, 71);
+        wqn::services::StorageRecoveryExportResult result;
+        result.identity_available = identity; result.commit_acknowledged = committed;
+        result.mac[5] = 0x58; result.capture_id[15] = 0x1f;
+        result.firmware_elf_sha256[31] = 0x4f; result.manifest_sha256[31] = 0x9f;
+        CHECK(h.model.ExportFinished(71, result, ESP_OK));
+        h.Send(ButtonId::kDownPower, ButtonEventType::kShortPress);
+        CHECK(h.model.page() == Page::kExportResult); // Presentation must precede navigation.
+        h.Present(); h.Send(ButtonId::kDownPower, ButtonEventType::kShortPress);
+        CHECK(h.model.page() == (identity ? Page::kExportIdentity : Page::kExportResult));
+        if (identity) {
+            CHECK(h.model.export_result().mac[5] == 0x58 && h.model.export_result().capture_id[15] == 0x1f);
+            CHECK(h.model.export_result().firmware_elf_sha256[31] == 0x4f);
+            h.Present(); h.Send(ButtonId::kDownPower, ButtonEventType::kShortPress);
+            CHECK(h.model.page() == (committed ? Page::kExportDigest : Page::kExportResult));
+            if (committed) {
+                CHECK(h.model.export_result().manifest_sha256[31] == 0x9f);
+                h.Present(); h.Send(ButtonId::kDownPower, ButtonEventType::kShortPress);
+                CHECK(h.model.page() == Page::kExportResult);
+            }
+            h.Present(); h.Send(ButtonId::kDownPower, ButtonEventType::kShortPress); h.Present();
+            h.Send(ButtonId::kUp, ButtonEventType::kShortPress);
+            CHECK(h.model.page() == Page::kExportResult);
+        }
+        h.Present(); h.Send(ButtonId::kConfirm, ButtonEventType::kShortPress);
+        CHECK(h.model.page() == Page::kOverview);
+        h.model.Begin(Action::kExportRaw, 72);
+        CHECK(!h.model.export_result().identity_available && !h.model.export_result().commit_acknowledged);
+        CHECK(h.model.export_result().firmware_elf_sha256[31] == 0);
+        CHECK(!h.model.ExportFinished(71, result, ESP_OK));
+        CHECK(!h.model.export_result().identity_available); // Old operation cannot restore old pins.
+    }
     { Harness h(true); CHECK(h.model.preservation_only() && h.model.export_raw() && !h.model.CanReset());
       h.model.Begin(Action::kInspect, 88); CHECK(h.model.operation_id() == 0);
       h.model.Begin(Action::kAuthorizeReset, 88); CHECK(h.model.operation_id() == 0);

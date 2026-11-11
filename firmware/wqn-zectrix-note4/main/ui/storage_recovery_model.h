@@ -10,7 +10,8 @@ namespace device_ui_internal {
 class StorageRecoveryModel {
 public:
     enum class Page { kOverview, kDiagnostics, kPreservation, kConfirmReset,
-                      kConfirmRestart, kBusy, kRecorded, kUncertain, kError, kConfirmExport, kExportResult };
+                      kConfirmRestart, kBusy, kRecorded, kUncertain, kError, kConfirmExport, kExportResult,
+                      kExportIdentity, kExportDigest };
     enum class Action { kNone, kInspect, kAuthorizeReset, kRestart, kExportLogical, kExportRaw, kCancelExport };
     explicit StorageRecoveryModel(esp_err_t boot_error, bool preservation_only = false)
         : error_(boot_error), preservation_only_(preservation_only), export_raw_(preservation_only) {}
@@ -43,6 +44,7 @@ public:
         if (preservation_only_ && operation != Action::kExportRaw) return;
         operation_id_ = id;
         operation_ = operation;
+        exported_ = {};
         exported_bytes_ = 0; export_cancel_requested_ = false;
         SetPage(Page::kBusy);
     }
@@ -149,6 +151,17 @@ public:
         const bool fresh_confirm = event.button == ButtonId::kConfirm &&
             held_at_ms_ > presented_at_ms_ && event.occurred_at_ms >= held_at_ms_ &&
             event.occurred_at_ms - held_at_ms_ <= 1000 && event.duration_ms < 650;
+        if (page_ == Page::kExportResult || page_ == Page::kExportIdentity || page_ == Page::kExportDigest) {
+            if (event.button == ButtonId::kDownPower && exported_.identity_available) {
+                if (page_ == Page::kExportResult) SetPage(Page::kExportIdentity);
+                else if (page_ == Page::kExportIdentity && exported_.commit_acknowledged)
+                    SetPage(Page::kExportDigest);
+                else SetPage(Page::kExportResult);
+            } else if (event.button == ButtonId::kUp && page_ != Page::kExportResult) {
+                SetPage(Page::kExportResult);
+            } else if (event.button == ButtonId::kConfirm) SetPage(Page::kOverview);
+            return Action::kNone;
+        }
         if (page_ == Page::kPreservation) {
             if (event.button == ButtonId::kUp) SetPage(Page::kOverview);
             else if (event.button == ButtonId::kDownPower) { export_raw_ = !export_raw_; SetPage(Page::kPreservation); }

@@ -16,6 +16,16 @@ using Action = Model::Action;
 using Policy = wqn::runtime::StorageRecoveryResetPolicy;
 constexpr char kTag[] = "storage_recovery_ui";
 
+void Hex16(const uint8_t* bytes, char (&text)[33])
+{
+    constexpr char digits[] = "0123456789abcdef";
+    for (size_t index = 0; index < 16; ++index) {
+        text[index * 2] = digits[bytes[index] >> 4];
+        text[index * 2 + 1] = digits[bytes[index] & 15];
+    }
+    text[32] = '\0';
+}
+
 void BuildRecoveryFrame(const Model& model, esp_err_t boot_error, wqn::UiFrame* frame)
 {
     frame->screen = wqn::UiScreen::kProvisioning;
@@ -79,7 +89,35 @@ void BuildRecoveryFrame(const Model& model, esp_err_t boot_error, wqn::UiFrame* 
                 result.manifest_sha256[0], result.manifest_sha256[1], result.manifest_sha256[2], result.manifest_sha256[3]); line(text);
         } else line("导出未确认，电脑可能保留部分数据。", wqn::UiTextStyle::kWrappedBody);
         line("本地数据未清除。重启可恢复 USB 日志。");
-        line("短按确认返回。");
+        line(result.identity_available ? "下键查看核对信息，短按确认返回。" : "短按确认返回。");
+    } else if (model.page() == Page::kExportIdentity) {
+        const auto& result = model.export_result();
+        if (!result.identity_available) {
+            line("本次导出没有可核对的设备信息。");
+            return;
+        }
+        line("导出设备信息");
+        std::snprintf(text, sizeof(text), "MAC %02x:%02x:%02x:%02x:%02x:%02x",
+            result.mac[0], result.mac[1], result.mac[2], result.mac[3], result.mac[4], result.mac[5]); line(text);
+        char hex[33];
+        line("捕获编号"); Hex16(result.capture_id.data(), hex); line(hex);
+        line("固件 ELF SHA-256");
+        Hex16(result.firmware_elf_sha256.data(), hex); line(hex);
+        Hex16(result.firmware_elf_sha256.data() + 16, hex); line(hex);
+        line("请与电脑保全包逐项核对。", wqn::UiTextStyle::kWrappedBody);
+    } else if (model.page() == Page::kExportDigest) {
+        const auto& result = model.export_result();
+        if (!result.identity_available || !result.commit_acknowledged) {
+            line("本次导出尚无电脑确认的保存摘要。");
+            return;
+        }
+        line(result.source_complete ? "已保存证据的完整摘要" : "已保存的未完成证据摘要");
+        line("manifest SHA-256");
+        char hex[33];
+        Hex16(result.manifest_sha256.data(), hex); line(hex);
+        Hex16(result.manifest_sha256.data() + 16, hex); line(hex);
+        line("请与电脑显示的完整摘要逐项核对。", wqn::UiTextStyle::kWrappedBody);
+        line("摘要一致不代表数据已维修。", wqn::UiTextStyle::kWrappedBody);
     } else if (model.page() == Page::kDiagnostics) {
         std::snprintf(text, sizeof(text), "读取结果：%s", esp_err_to_name(model.error())); line(text);
         std::snprintf(text, sizeof(text), "数据版本：%lu / 固件支持：%lu",

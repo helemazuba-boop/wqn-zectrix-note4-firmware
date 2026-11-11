@@ -29,6 +29,7 @@ bool operation_pending = false, operation_ready = false, display_pending = false
 bool warning_presented = false, stale_warning = false, stale_outcome = false;
 bool saw_uncertain = false, saw_diagnostics = false, paused_probe = false;
 bool startup_failed = false, export_started = false, export_cancelled = false;
+bool saw_export_identity = false, saw_export_digest = false;
 unsigned export_progress_polls = 0;
 esp_err_t input_error = ESP_OK, button_task_error = ESP_OK;
 unsigned restarts = 0;
@@ -71,6 +72,13 @@ bool SubmitStorageRecoveryExport(StorageRecoveryExportKind kind, bool confirmed,
     result.operation = kind == StorageRecoveryExportKind::kRaw ? StorageRecoveryOperation::kExportRaw : StorageRecoveryOperation::kExportLogical;
     result.error = (scenario == 6 || scenario == 8) ? ESP_OK : ESP_ERR_INVALID_STATE;
     result.exported.commit_acknowledged = scenario == 6 || scenario == 8; result.exported.source_complete = scenario == 6 || scenario == 8;
+    result.exported.identity_available = true;
+    result.exported.mac = {0x20, 0x6e, 0xf1, 0xb4, 0x88, 0x58};
+    for (unsigned i = 0; i < 16; ++i) result.exported.capture_id[i] = 0x10 + i;
+    for (unsigned i = 0; i < 32; ++i) {
+        result.exported.firmware_elf_sha256[i] = 0x30 + i;
+        result.exported.manifest_sha256[i] = 0x80 + i;
+    }
     return true;
 }
 bool CancelStorageRecoveryExport(uint32_t id) {
@@ -125,6 +133,21 @@ DisplaySubmission RequestEpdUiRefresh(const UiFrame& input, const std::string& s
     CHECK(signature == FrameSignature(input) && input.prefer_full_refresh);
     CHECK(recovery.TryBegin(now));
     frame = input; outstanding = revision; display_pending = true;
+    if (Contains("导出设备信息")) {
+        saw_export_identity = true;
+        CHECK(Contains("MAC 20:6e:f1:b4:88:58"));
+        CHECK(Contains("101112131415161718191a1b1c1d1e1f"));
+        CHECK(Contains("303132333435363738393a3b3c3d3e3f"));
+        CHECK(Contains("404142434445464748494a4b4c4d4e4f"));
+        CHECK(frame.lines.size() <= 10);
+    }
+    if (Contains("manifest SHA-256")) {
+        saw_export_digest = true;
+        CHECK(result.exported.commit_acknowledged);
+        CHECK(Contains("808182838485868788898a8b8c8d8e8f"));
+        CHECK(Contains("909192939495969798999a9b9c9d9e9f"));
+        CHECK(frame.lines.size() <= 8);
+    }
     return {true, revision, waveform, 0};
 }
 void AcknowledgeDisplayResult(DisplayRevision revision) {
@@ -213,13 +236,14 @@ int main() {
         operation_pending = operation_ready = display_pending = false;
         warning_presented = stale_warning = stale_outcome = saw_uncertain = saw_diagnostics = paused_probe = false;
         startup_failed = export_started = export_cancelled = false; export_progress_polls = 0;
+        saw_export_identity = saw_export_digest = false;
         recovery = {};
         if (scenario == 0) commands = {Confirm, Confirm, Down, Confirm, Press, Confirm};
         else if (scenario == 3) commands = {Down, Down, Down, Confirm, Up, Up, Confirm, Press, Confirm};
         else if (scenario == 4) commands = {Down, Confirm, Press, Confirm};
         else if (scenario == 5) commands = {Confirm, Confirm, Confirm, Down, Confirm, Press, Confirm};
-        else if (scenario == 6) commands = {Down, Down, Confirm, Down, Press, Confirm, Hold, Confirm, Up, Confirm, Press, Confirm};
-        else if (scenario == 8) commands = {Confirm, Hold, Confirm, Down, Confirm, Press, Confirm};
+        else if (scenario == 6) commands = {Down, Down, Confirm, Down, Press, Confirm, Hold, Down, Down, Down, Confirm, Up, Confirm, Press, Confirm};
+        else if (scenario == 8) commands = {Confirm, Hold, Down, Down, Down, Confirm, Down, Confirm, Press, Confirm};
         else if (scenario == 9) commands = {Down, Confirm, Press, Confirm};
         else if (scenario == 7) commands = {Down, Down, Confirm, Press, Confirm, Hold, Confirm, Up, Confirm, Press, Confirm};
         else commands = {Down, Down, Down, Confirm, Hold, Press, Confirm};
@@ -235,6 +259,8 @@ int main() {
         CHECK(scenario != 4 || paused_probe);
         CHECK(scenario < 6 || scenario == 9 || (export_started && export_progress_polls != 0));
         CHECK(scenario != 7 || export_cancelled);
+        CHECK((scenario != 6 && scenario != 8) || (saw_export_identity && saw_export_digest));
+        CHECK(scenario != 7 || !saw_export_digest);
         CHECK(scenario < 8 || (inspect_count == 0 && reset_count == 0));
         CHECK(scenario != 5 || (startup_failed && saw_diagnostics && inspect_count == 1));
     }

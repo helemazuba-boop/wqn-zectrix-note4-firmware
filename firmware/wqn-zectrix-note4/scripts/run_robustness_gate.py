@@ -181,10 +181,13 @@ def cases():
         result.append(Case(f'startup-{mutation}', 'R-08: boot preservation precedes schema/reset and sampling errors cannot resume startup', 'controls',
                            ('test_sync_boot_recovery.py', '--mutation', mutation), r'^FAIL:',
                            r'Sync boot recovery: 3 configurations, [1-9]\d* failures \(production startup; NOT HIL\)'))
-    for mutation in ('short-hold', 'unpresented-reset', 'forget-uncertain'):
+    for mutation in ('short-hold', 'unpresented-reset', 'forget-uncertain', 'unconfirmed-export-digest'):
         result.append(Case(f'recovery-{mutation}', 'R-18: fresh held confirmation, presentation and uncertain writes', 'controls',
                            ('test_storage_recovery.py', '--part', 'model', '--mutation', mutation),
                            r'^FAIL recovery-model:', r'Storage recovery model: \d+ checks, [1-9]\d* failures'))
+    result.append(Case('recovery-truncated-export-digest', 'R-08: show all saved manifest digest bytes', 'controls',
+                       ('test_storage_recovery.py', '--part', 'ui', '--mutation', 'truncated-export-digest'),
+                       r'^FAIL recovery-ui:', r'Storage recovery UI: \d+ checks, [1-9]\d* failures'))
     for mutation in ('wrong-crc', 'trust-analysis', 'legacy-word-capacity', 'ignore-descriptors'):
         result.append(Case(f'forensics-{mutation}', 'R-08 ongoing: CRC, profile capacity, descriptors and independently recomputed reports', 'controls',
                            ('test_outbox_forensics.py', '--mutation', mutation), r'^FAIL:',

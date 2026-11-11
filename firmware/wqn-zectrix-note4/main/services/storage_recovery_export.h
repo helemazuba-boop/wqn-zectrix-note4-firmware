@@ -6,7 +6,10 @@ struct StorageRecoveryExportResult {
     esp_err_t error = ESP_FAIL, source_error = ESP_FAIL, transfer_error = ESP_FAIL;
     uint32_t persisted_data_bytes = 0, persisted_frames = 0;
     bool source_complete = false, commit_acknowledged = false;
+    bool identity_available = false;
     std::array<uint8_t, 16> capture_id{};
+    std::array<uint8_t, 6> mac{};
+    std::array<uint8_t, 32> firmware_elf_sha256{};
     std::array<uint8_t, 32> manifest_sha256{};
 };
 // Boot-recovery owner only. Caller must already validate fresh device consent.

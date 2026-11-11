@@ -132,7 +132,8 @@ def main():
             ('source-error', 'source-error', ''), ('open-error', 'open-error', ''),
             ('zero-write', 'zero-write', ''), ('write-error', 'write-error', ''),
             ('not-mode', 'not-mode', ''), ('off-owner', 'off-owner', ''),
-            ('oom', 'oom', ''), ('invalid-kind', 'invalid-kind', ''), ('expired', 'expired', ''),
+            ('oom', 'oom', ''), ('mac-error', 'mac-error', ''), ('app-error', 'app-error', ''),
+            ('invalid-kind', 'invalid-kind', ''), ('expired', 'expired', ''),
             ('cancel-early', 'cancel-early', ''), ('logical', 'logical', ''),
         ):
             process = subprocess.Popen([str(binary), mode, str(logical_wire)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -181,7 +182,7 @@ def main():
                     check(state['bytes'] == expected_size and state['progress'] == expected_size, name+' ACKed progress')
             else:
                 check(error is not None and (directory/name/'.transport-incomplete').exists(), name+' preserve incomplete')
-            if name in ('no-ready', 'wrong-ready', 'nul-ready', 'cancel-peer', 'not-mode', 'off-owner', 'oom', 'invalid-kind', 'expired', 'cancel-early', 'manual-logical'):
+            if name in ('no-ready', 'wrong-ready', 'nul-ready', 'cancel-peer', 'not-mode', 'off-owner', 'oom', 'mac-error', 'app-error', 'invalid-kind', 'expired', 'cancel-early', 'manual-logical'):
                 check(state['reads'] == 0, name+' no source reads before admission')
             if name == 'manual-logical':
                 check(state['opens'] == 0, name+' raw-only policy before reserving transport')

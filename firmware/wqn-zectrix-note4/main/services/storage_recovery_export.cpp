@@ -56,6 +56,9 @@ esp_err_t RunStorageRecoveryExportOnOwner(StorageRecoveryExportKind kind,
     if (app == nullptr) return result->error = ESP_FAIL;
     std::copy(std::begin(app->app_elf_sha256), std::end(app->app_elf_sha256), identity.firmware_elf_sha256.begin());
     result->capture_id = identity.capture_id;
+    result->mac = identity.mac;
+    result->firmware_elf_sha256 = identity.firmware_elf_sha256;
+    result->identity_available = true;
     TransferOwner transfer;
     void* memory = heap_caps_malloc(sizeof(runtime::EvidenceTransfer), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (memory == nullptr) return result->error = ESP_ERR_NO_MEM;

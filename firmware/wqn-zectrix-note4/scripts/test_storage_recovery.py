@@ -64,7 +64,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--part', choices=('model', 'service', 'ui', 'all'), default='all')
     parser.add_argument('--tick-hz', type=int, choices=(100, 1000), default=1000)
-    parser.add_argument('--mutation', choices=('short-hold', 'unpresented-reset', 'forget-uncertain'))
+    parser.add_argument('--mutation', choices=('short-hold', 'unpresented-reset', 'forget-uncertain',
+                                             'unconfirmed-export-digest', 'truncated-export-digest'))
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix='wqn-recovery-') as temporary:
@@ -79,7 +80,7 @@ def main():
             'ui/ui_internal.h': UI,
             'ui/storage_recovery_model.h': (root/'main/ui/storage_recovery_model.h').read_text(),
         }
-        if args.mutation:
+        if args.mutation and args.mutation != 'truncated-export-digest':
             old, new = {
                 'short-hold': ('event.occurred_at_ms - held >= 2000 &&\n                    event.duration_ms >= 2000',
                                'event.occurred_at_ms - held >= 0 &&\n                    event.duration_ms >= 0'),
@@ -87,6 +88,8 @@ def main():
                                      'if (false) {\n                held_at_ms_ = 0;'),
                 'forget-uncertain': ('else if (result.outcome == Outcome::kUncertain) SetPage(Page::kUncertain);',
                                      'else if (result.outcome == Outcome::kUncertain) SetPage(Page::kError);'),
+                'unconfirmed-export-digest': ('page_ == Page::kExportIdentity && exported_.commit_acknowledged',
+                                             'page_ == Page::kExportIdentity'),
             }[args.mutation]
             body = headers['ui/storage_recovery_model.h']
             if body.count(old) != 1:
@@ -97,12 +100,20 @@ def main():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(body)
         parts = ('model', 'service', 'ui') if args.part == 'all' else (args.part,)
+        ui_source = root/'main/ui/storage_recovery_ui.cpp'
+        if args.mutation == 'truncated-export-digest':
+            body = ui_source.read_text()
+            old = 'Hex16(result.manifest_sha256.data() + 16, hex);'
+            if body.count(old) != 1:
+                raise ValueError('export digest mutation boundary drift')
+            ui_source = tmp/'recovery_ui.cpp'
+            ui_source.write_text(body.replace(old, 'Hex16(result.manifest_sha256.data(), hex);'))
         code = 0
         for part in parts:
             binary = tmp/f'fixture-{part}'
             sources = [root/f'scripts/testdata/storage_recovery_{part}.cpp']
             if part == 'service': sources.append(root/'main/services/storage_recovery_service.cpp')
-            if part == 'ui': sources.append(root/'main/ui/storage_recovery_ui.cpp')
+            if part == 'ui': sources.append(ui_source)
             subprocess.run(['g++', '-std=c++17', '-pthread', '-Wall', '-Wextra', '-Werror',
                 '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer',
                 '-fno-pie', '-no-pie', f'-DconfigTICK_RATE_HZ={args.tick_hz}',
