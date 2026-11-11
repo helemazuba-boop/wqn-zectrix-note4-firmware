@@ -162,6 +162,30 @@ class CandidateTests(unittest.TestCase):
             with self.assertRaises(api.EvidenceError):self.generate()
         self.assertTrue((self.output/'.incomplete').exists())
 
+    def test_receipt_pin_is_checked_after_native_execution(self):
+        self.context();run=M.Driver.run
+        def changed(driver,*args):
+            result=run(driver,*args)
+            receipt=next(self.common[3].glob('response-*.json'))
+            receipt.write_bytes(receipt.read_bytes()+b' ')
+            return result
+        with patch.object(M.Driver,'run',changed):
+            with self.assertRaisesRegex(api.EvidenceError,'EVIDENCE_FILE_CHANGED'):self.generate()
+        self.assertTrue((self.output/'.incomplete').exists())
+        self.assertFalse((self.output/'manifest.json').exists())
+
+    def test_plan_pin_is_checked_after_native_execution(self):
+        self.context();run=M.Driver.run
+        def changed(driver,*args):
+            result=run(driver,*args)
+            plan=self.common[5]/'plan.json'
+            plan.write_bytes(plan.read_bytes()+b' ')
+            return result
+        with patch.object(M.Driver,'run',changed):
+            with self.assertRaisesRegex(api.EvidenceError,'PLAN_CHANGED_DURING_NATIVE_EXECUTION'):self.generate()
+        self.assertTrue((self.output/'.incomplete').exists())
+        self.assertFalse((self.output/'manifest.json').exists())
+
     def test_cli_native_generation_and_offline_verification(self):
         self.context()
         common=['--source-bundle',str(self.common[1]),'--source-manifest-sha256',self.common[2],
@@ -187,7 +211,8 @@ class SemanticResult(unittest.TextTestResult):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--mutation',choices=('trust-candidate','normalize-unknown-session'))
+    parser.add_argument('--mutation',choices=('trust-candidate','normalize-unknown-session',
+                                            'skip-final-receipts','skip-final-plan-pin'))
     args=parser.parse_args()
     global M
     if args.mutation:
@@ -195,6 +220,14 @@ def main():
         if args.mutation=='trust-candidate':
             old='if actual != expected:'
             if body.count(old)!=1:raise ValueError('native verifier mutation boundary drift')
+            body=body.replace(old,'if False:')
+        if args.mutation=='skip-final-receipts':
+            old='if api.review_plan(source, source_pin, evidence, evidence_pin, **options) != plan:'
+            if body.count(old)!=1:raise ValueError('final receipt validation mutation boundary drift')
+            body=body.replace(old,'if options and api.review_plan(source, source_pin, evidence, evidence_pin, **options) != plan:')
+        if args.mutation=='skip-final-plan-pin':
+            old='if current_saved != plan or f.sha256(current_raw) != plan_pin:'
+            if body.count(old)!=1:raise ValueError('final plan validation mutation boundary drift')
             body=body.replace(old,'if False:')
         M=types.ModuleType('native_candidate_under_test');M.__file__=str(ROOT/'scripts/outbox_candidate.py')
         exec(compile(body,M.__file__,'exec'),M.__dict__)

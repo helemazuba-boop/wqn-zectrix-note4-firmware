@@ -200,7 +200,7 @@ def cases():
         result.append(Case(f'checkpoint-{mutation}', 'R-08 ongoing: representable checkpoint and unverified NVS context', 'controls',
                            ('test_outbox_checkpoint.py', '--mutation', mutation), r'^FAIL checkpoint:',
                            r'Outbox checkpoint: \d+ scenarios, [1-9]\d* failures, 0 errors \(NOT HIL\)'))
-    for mutation in ('trust-candidate', 'normalize-unknown-session'):
+    for mutation in ('trust-candidate', 'normalize-unknown-session', 'skip-final-receipts', 'skip-final-plan-pin'):
         result.append(Case(f'native-candidate-{mutation}', 'R-08 ongoing: independent native recomputation and exact retained bytes', 'controls',
                            ('test_outbox_candidate.py', '--mutation', mutation), r'^FAIL native-candidate:',
                            r'Native outbox candidate: \d+ scenarios, [1-9]\d* failures, 0 errors \(NOT HIL\)'))

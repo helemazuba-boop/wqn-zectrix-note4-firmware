@@ -266,8 +266,17 @@ def generate(api, source, source_pin, evidence, evidence_pin, plan_dir, plan_pin
         f.sync_directory(output)
         api.fail(str(error))
     api.source_manifest(source, source_pin)
-    if options and api.review_plan(source, source_pin, evidence, evidence_pin, **options) != plan:
-        api.fail('NVS_PLAN_CHANGED_DURING_NATIVE_EXECUTION')
+    # Native compilation/replay can outlive edits to the receipt or review
+    # directories. Revalidate every pinned input before publishing success,
+    # including the legacy path without supplemental NVS evidence.
+    if api.review_plan(source, source_pin, evidence, evidence_pin, **options) != plan:
+        api.fail('NVS_PLAN_CHANGED_DURING_NATIVE_EXECUTION' if options else
+                 'PLAN_CHANGED_DURING_NATIVE_EXECUTION')
+    if plan_dir.is_symlink() or set(p.name for p in plan_dir.iterdir()) != {'plan.json'}:
+        api.fail('PLAN_CHANGED_DURING_NATIVE_EXECUTION')
+    current_saved, current_raw = api.read_json(plan_dir/'plan.json')
+    if current_saved != plan or f.sha256(current_raw) != plan_pin:
+        api.fail('PLAN_CHANGED_DURING_NATIVE_EXECUTION')
     result = {'format': FORMAT, 'source_manifest_sha256': source_pin, 'evidence_manifest_sha256': evidence_pin,
         'plan_sha256': plan_pin, 'domain': domain, 'files': files,
         'scope': 'append ACK markers and checkpoint every proposed session using all native record groups',
