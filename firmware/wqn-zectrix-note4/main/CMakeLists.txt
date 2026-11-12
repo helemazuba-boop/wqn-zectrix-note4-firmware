@@ -26,6 +26,7 @@ idf_component_register(
         "runtime/storage_temp_file_lease.cpp"
         "runtime/storage_evidence.cpp"
         "runtime/storage_evidence_mode.cpp"
+        "runtime/recovery_nvs_guard.cpp"
         "runtime/raw_flash_evidence.cpp"
         "runtime/evidence_transfer.cpp"
         "runtime/pack_stream_path_lease.cpp"
@@ -37,6 +38,7 @@ idf_component_register(
         "services/storage_service.cpp"
         "services/storage_recovery_service.cpp"
         "services/storage_recovery_export.cpp"
+        "services/storage_recovery_receipts.cpp"
         "services/sync_service.cpp"
         "sse_chunk.cpp"
         "storage.cpp"
@@ -140,6 +142,13 @@ if(CONFIG_WQN_WIFI_STA_ENABLE AND NOT CONFIG_WQN_DEVICE_CONTROL_V3_ENABLE)
     message(FATAL_ERROR
         "WiFi-enabled firmware must use device-control v3; legacy /poll pairing returns HTTP 426")
 endif()
+
+# Intercept undefined SDK/application references across the NVS component
+# boundary. PHY init/store share one object, so wrapping the PHY helper itself
+# cannot protect its internal call. Normal boot and the storage owner retain
+# the existing NVS API; boot recovery refuses all other readwrite opens.
+target_link_options(${COMPONENT_LIB} INTERFACE
+    "-Wl,--wrap=nvs_open" "-Wl,--wrap=nvs_open_from_partition")
 
 set(WQN_API_BASE "" CACHE STRING "Override the WQN ESP32 API base URL")
 set(WQN_VOICE_WS_URL "" CACHE STRING "Override the full STD/PRO and Flash v2 WebSocket URL")

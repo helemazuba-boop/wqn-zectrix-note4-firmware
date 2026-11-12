@@ -27,6 +27,30 @@ class Case:
 
 def cases():
     result = []
+    result.append(Case('recovery_nvs_guard', 'R-08: actual SDK PHY calibration fallback must not open recovery NVS for writing outside storage owner',
+                       'runtime', ('test_recovery_nvs_guard.py',)))
+    for mutation in ('no-open-wrap','no-partition-wrap','allow-recovery-writes'):
+        result.append(Case(f'recovery-nvs-{mutation}', 'R-08: linker boundaries must refuse both ordinary and partition-specific SDK readwrite opens',
+                           'controls', ('test_recovery_nvs_guard.py','--mutation',mutation),r'^FAIL recovery-NVS:',
+                           r'Recovery NVS guard total: \d+ cases, \d+ checks, [1-9]\d* failures'))
+    result.append(Case('recovery_receipt_sdk', 'R-08: installed SDK/parser prefetch and pending-status callback match production maintenance consumers',
+                       'runtime', ('test_recovery_receipt_sdk.py',)))
+    for mutation in ('skip-drain','reject-pending-status'):
+        result.append(Case(f'receipt-sdk-{mutation}', 'R-08: SDK completion/prefetch and header callback status cannot be approximated away',
+                           'controls', ('test_recovery_receipt_sdk.py','--mutation',mutation),r'^FAIL receipt-SDK:',
+                           r'Recovery receipt SDK boundary: \d+ checks, [1-9]\d* failures'))
+    result.append(Case('outbox_receipt_codec', 'R-08: source-pinned receipt identity, strict JSON and all SDK cJSON allocation failures',
+                       'runtime', ('test_outbox_receipt_codec.py',)))
+    for mutation in ('ignore-correlation','ignore-actor','ignore-order','allow-authority','allow-loose-json'):
+        result.append(Case(f'receipt-codec-{mutation}', 'R-08: no partial, misbound or authority-bearing response may become repair evidence',
+                           'controls', ('test_outbox_receipt_codec.py','--mutation',mutation),r'^FAIL receipt-codec:',
+                           r'Outbox receipt codecs: \d+ checks, [1-9]\d* failures;'))
+    result.append(Case('recovery_receipt_client', 'R-08: dedicated TLS client, immutable query, source ACK, prefetch drain, finite budget and preserved credentials',
+                       'runtime', ('test_recovery_receipts.py',)))
+    for mutation in ('skip-source','allow-redirects','skip-completion','skip-drain','skip-tls-time'):
+        result.append(Case(f'receipt-client-{mutation}', 'R-08: transport provenance, complete bytes, TLS and calibrated time are mandatory',
+                           'controls', ('test_recovery_receipts.py','--mutation',mutation),r'^FAIL recovery-receipt:',
+                           r'Recovery receipt client total: \d+ scenarios, \d+ checks, [1-9]\d* failures'))
     result.append(Case('recovery_wifi_connectivity', 'R-08: maintenance WiFi retains partial initialization, uses RAM policy and avoids credentials/sync mutation',
                        'runtime', ('test_wifi_connectivity.py',)))
     result.append(Case('recovery_network_credentials', 'R-08: actual SDK NVS and production boot/owner admission permit only bounded read-only recovery credentials',

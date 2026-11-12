@@ -5,6 +5,7 @@ idf_component_register(
         "word_study.cpp"
         "note_study.cpp"
         "problem_study.cpp"
+        "outbox_receipts.cpp"
     INCLUDE_DIRS "include"
     REQUIRES
         esp_system
@@ -132,3 +133,23 @@ target_compile_definitions(
     ${COMPONENT_LIB}
     PUBLIC WQN_AGENT_GATEWAY_SCHEMA_SHA256="${WQN_AGENT_GATEWAY_SCHEMA_SHA256}"
 )
+
+set(WQN_OUTBOX_DIR "${CMAKE_CURRENT_LIST_DIR}/../../contracts/outbox-reconciliation-v1")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${WQN_OUTBOX_DIR}/manifest.json"
+    "${WQN_OUTBOX_DIR}/outbox-reconciliation-v1.schema.json"
+    "${WQN_OUTBOX_DIR}/http-source-binding-fixtures.json")
+file(READ "${WQN_OUTBOX_DIR}/manifest.json" WQN_OUTBOX_MANIFEST)
+file(SHA256 "${WQN_OUTBOX_DIR}/outbox-reconciliation-v1.schema.json" WQN_OUTBOX_SCHEMA_SHA256)
+string(JSON WQN_OUTBOX_EXPECTED GET "${WQN_OUTBOX_MANIFEST}" schema_sha256)
+if(NOT WQN_OUTBOX_SCHEMA_SHA256 STREQUAL WQN_OUTBOX_EXPECTED)
+    message(FATAL_ERROR "outbox receipt schema hash mismatch")
+endif()
+file(SHA256 "${WQN_OUTBOX_DIR}/http-source-binding-fixtures.json" WQN_OUTBOX_HTTP_SHA256)
+string(JSON WQN_OUTBOX_HTTP_EXPECTED GET "${WQN_OUTBOX_MANIFEST}"
+    optional_http_profiles outbox-source-mac-v1 fixtures_sha256)
+if(NOT WQN_OUTBOX_HTTP_SHA256 STREQUAL WQN_OUTBOX_HTTP_EXPECTED)
+    message(FATAL_ERROR "outbox receipt source binding fixture hash mismatch")
+endif()
+target_compile_definitions(${COMPONENT_LIB}
+    PUBLIC WQN_OUTBOX_RECEIPTS_SCHEMA_SHA256="${WQN_OUTBOX_SCHEMA_SHA256}")
