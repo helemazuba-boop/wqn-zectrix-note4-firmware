@@ -262,6 +262,17 @@ struct WifiCredentialStore {
     WifiCredentialSlot slots[2] = {};
 };
 
+struct StorageRecoveryNetworkCredentials {
+    WifiCredentialStore wifi;
+    char access_token[65] = {};
+};
+
+// Storage owner, known generation-3 recovery only. Bounded NVS_READONLY
+// reads; legacy credentials may be used in RAM, never migrated or erased.
+// A malformed present blob cannot fall back to legacy credentials.
+esp_err_t LoadStorageRecoveryNetworkCredentialsOnOwner(
+    StorageRecoveryNetworkCredentials* credentials);
+
 // Stable roles exposed by the provisioning UI. `kPrimary` addresses the
 // preferred slot; `kBackup` addresses the other slot without changing which
 // network is preferred.

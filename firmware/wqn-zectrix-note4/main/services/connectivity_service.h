@@ -146,6 +146,13 @@ esp_err_t WaitForConnectivity(TickType_t timeout);
 
 bool IsConnectivityOnline();
 int GetConnectivityRssi();
+
+// Known-schema post-NVS boot recovery only, on the storage owner, before any
+// connectivity task starts. Reads existing credentials without mutation and
+// latches an immutable RAM-only policy. Does not start the task or radio.
+// Subsequent recovery clients own kCloudInteractive demands explicitly.
+esp_err_t ConfigureStorageRecoveryConnectivityOnOwner();
+
 void SetConnectivityProvisioning();
 ConnectivitySnapshot GetConnectivitySnapshot();
 

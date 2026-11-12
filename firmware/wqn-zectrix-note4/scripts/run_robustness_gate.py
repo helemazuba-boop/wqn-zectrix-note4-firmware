@@ -27,6 +27,14 @@ class Case:
 
 def cases():
     result = []
+    result.append(Case('recovery_wifi_connectivity', 'R-08: maintenance WiFi retains partial initialization, uses RAM policy and avoids credentials/sync mutation',
+                       'runtime', ('test_wifi_connectivity.py',)))
+    result.append(Case('recovery_network_credentials', 'R-08: actual SDK NVS and production boot/owner admission permit only bounded read-only recovery credentials',
+                       'runtime', ('test_recovery_network_credentials.py',)))
+    for mutation in ('readwrite-open', 'ignore-invalid-blob', 'ignore-boot-policy', 'drop-token-validation'):
+        result.append(Case(f'recovery-network-{mutation}', 'R-08: typed media, boot policy, credential validation and read-only NVS must fail closed',
+                           'controls', ('test_recovery_network_credentials.py', '--mutation', mutation), r'^FAIL typed-nvs:',
+                           r'Recovery network credentials total: \d+ cases, \d+ checks, [1-9]\d* failures; NOT HIL'))
     result.append(Case('note_contract_fixtures', 'Mirrored Note fixtures: pinned schema definitions and actual request/response codecs; explicit compatibility',
                        'runtime', ('test_note_contract_fixtures.py',)))
     for mutation in ('allow-unsafe-sequence', 'drop-session-items', 'ignore-correlation'):

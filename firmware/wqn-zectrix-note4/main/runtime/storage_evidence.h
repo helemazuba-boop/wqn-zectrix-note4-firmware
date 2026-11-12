@@ -58,6 +58,10 @@ esp_err_t EnterStorageEvidenceBootPreservation(esp_err_t reason = ESP_OK);
 // Copies the one-way boot publication only on the storage owner. No I/O.
 esp_err_t ReadStorageEvidenceBootContextOnOwner(StorageEvidenceBootContext* context);
 
+// Scalar admission check only. True also while the one-way boot publication
+// is in progress; it grants no access to storage or recovery credentials.
+bool IsStorageEvidenceBootModeActive();
+
 // Caller must already own ONE StorageService transaction for the ENTIRE call.
 // Rejects normal business mode, unmounted SPIFFS and active stream/temp leases.
 // Never mounts, initializes, migrates, repairs, writes, erases or reads keys

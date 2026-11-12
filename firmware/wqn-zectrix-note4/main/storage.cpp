@@ -30,6 +30,7 @@
 #include "services/sync_service.h"
 #include "runtime/sleep_coordinator.h"
 #include "runtime/storage_schema.h"
+#include "runtime/storage_evidence.h"
 #include "runtime/nvs_typed_value.h"
 #include "runtime/storage_temp_file_lease.h"
 #include "services/storage_service.h"
@@ -2395,6 +2396,65 @@ esp_err_t LoadWifiCredentialStore(WifiCredentialStore* store)
         }
         ESP_LOGW(kTag, "wifi credential blob failed validation; store treated as empty");
     }
+    return ESP_OK;
+}
+
+esp_err_t LoadStorageRecoveryNetworkCredentialsOnOwner(
+    StorageRecoveryNetworkCredentials* credentials)
+{
+    if (credentials == nullptr) return ESP_ERR_INVALID_ARG;
+    *credentials = {};
+    runtime::StorageEvidenceBootContext boot;
+    ESP_RETURN_ON_ERROR(runtime::ReadStorageEvidenceBootContextOnOwner(&boot), kTag, "recovery network admission");
+    if (boot.preservation_only || boot.observed_generation != runtime::kStorageSchemaGeneration)
+        return ESP_ERR_INVALID_STATE;
+
+    NvsHandle nvs;
+    ESP_RETURN_ON_ERROR(nvs_open(WQN_NVS_NAMESPACE, NVS_READONLY, &nvs.handle), kTag, "open recovery credentials");
+    const auto read_string = [&](const char* key, char* output, size_t capacity) -> esp_err_t {
+        bool present = false;
+        ESP_RETURN_ON_ERROR(runtime::ReadNvsTypedPresence(nvs.handle, key, NVS_TYPE_STR, &present), kTag, "recovery credential type");
+        if (!present) return ESP_ERR_NOT_FOUND;
+        size_t size = 0;
+        ESP_RETURN_ON_ERROR(nvs_get_str(nvs.handle, key, nullptr, &size), kTag, "recovery credential length");
+        if (size == 0 || size > capacity) return ESP_ERR_INVALID_SIZE;
+        const size_t expected = size;
+        ESP_RETURN_ON_ERROR(nvs_get_str(nvs.handle, key, output, &size), kTag, "read recovery credential");
+        if (size != expected || output[size - 1] != '\0' ||
+            std::memchr(output, '\0', size - 1) != nullptr) return ESP_ERR_INVALID_SIZE;
+        return ESP_OK;
+    };
+    StorageRecoveryNetworkCredentials candidate;
+    ESP_RETURN_ON_ERROR(read_string(WQN_NVS_ACCESS_TOKEN_KEY, candidate.access_token,
+        sizeof(candidate.access_token)), kTag, "read recovery device credential");
+    if (!IsValidAccessToken(candidate.access_token)) return ESP_ERR_INVALID_RESPONSE;
+
+    bool blob_present = false;
+    ESP_RETURN_ON_ERROR(runtime::ReadNvsTypedPresence(nvs.handle, kWifiCredsBlobKey,
+        NVS_TYPE_BLOB, &blob_present), kTag, "recovery WiFi store type");
+    if (blob_present) {
+        size_t size = 0;
+        ESP_RETURN_ON_ERROR(nvs_get_blob(nvs.handle, kWifiCredsBlobKey, nullptr, &size), kTag, "recovery WiFi store size");
+        if (size != sizeof(candidate.wifi)) return ESP_ERR_INVALID_SIZE;
+        ESP_RETURN_ON_ERROR(nvs_get_blob(nvs.handle, kWifiCredsBlobKey, &candidate.wifi, &size), kTag, "read recovery WiFi store");
+        if (size != sizeof(candidate.wifi)) return ESP_ERR_INVALID_SIZE;
+        const uint8_t count = candidate.wifi.count;
+        const uint8_t preferred = candidate.wifi.preferred;
+        if (!ValidateWifiCredentialStore(&candidate.wifi, true) ||
+            candidate.wifi.count != count || candidate.wifi.preferred != preferred)
+            return ESP_ERR_INVALID_RESPONSE;
+    } else {
+        candidate.wifi = EmptyWifiCredentialStore();
+        ESP_RETURN_ON_ERROR(read_string(kWifiSsidKey, candidate.wifi.slots[0].ssid,
+            sizeof(candidate.wifi.slots[0].ssid)), kTag, "read legacy recovery WiFi");
+        const esp_err_t password = read_string(kWifiPasswordKey, candidate.wifi.slots[0].password,
+            sizeof(candidate.wifi.slots[0].password));
+        if (password != ESP_OK && password != ESP_ERR_NOT_FOUND) return password;
+        candidate.wifi.count = 1;
+    }
+    if (candidate.wifi.count == 0 || candidate.wifi.slots[0].ssid[0] == '\0')
+        return ESP_ERR_NOT_FOUND;
+    *credentials = candidate;
     return ESP_OK;
 }
 

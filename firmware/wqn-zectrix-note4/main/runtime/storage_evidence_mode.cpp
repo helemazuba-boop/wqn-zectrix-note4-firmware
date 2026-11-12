@@ -38,4 +38,9 @@ esp_err_t ReadStorageEvidenceBootContextOnOwner(StorageEvidenceBootContext* cont
     *context = g_boot;
     return ESP_OK;
 }
+
+bool IsStorageEvidenceBootModeActive()
+{
+    return g_mode.load(std::memory_order_acquire) != Mode::kUnset;
+}
 }  // namespace wqn::runtime
