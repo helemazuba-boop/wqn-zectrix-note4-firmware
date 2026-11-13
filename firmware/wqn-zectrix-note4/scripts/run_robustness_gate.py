@@ -27,6 +27,12 @@ class Case:
 
 def cases():
     result = []
+    result.append(Case('recovery_session_source', 'R-08: actual native Word/Note source bytes, SHA pin, independent primary precedence and read-only POSIX faults',
+                       'runtime', ('test_recovery_session_source.py',)))
+    for mutation in ('ignore-hash','ignore-size','allow-stale-backup','ignore-close','io-as-corrupt','borrow-request','borrow-budget','allow-future','ignore-canonical'):
+        result.append(Case(f'session-source-{mutation}', 'R-08: reject altered source identity, stale backup, I/O ambiguity and borrowed caller state',
+                           'controls', ('test_recovery_session_source.py','--mutation',mutation),r'^FAIL session-source:',
+                           r'Recovery session source: \d+ cases, \d+ checks, [1-9]\d* failures; production/SDK; NOT HIL'))
     result.append(Case('session_read_preservation', 'N-07/R-08: production Word/Note readers, backup writes and checkpoint/compaction scheduling preserve originals on I/O',
                        'runtime', ('test_session_read_preservation.py',)))
     for mutation in ('allow-io-fallback','ignore-read-error','ignore-close-error','ignore-unknown-short','drop-backup-error'):

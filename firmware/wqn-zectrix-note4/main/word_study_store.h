@@ -131,6 +131,16 @@ esp_err_t ExtendPersistedWordSessionWithPage(
     const PersistedWordSession& persisted,
     const protocol::word_study_v1::CandidatePageData& page,
     PersistedWordSession* updated);
+// Pure native file decoder for recovery. Never reads/writes storage, applies
+// overlays or repairs backups. Output is unchanged on failure. Uses the native
+// bounded vectors/strings (their allocation failure policy is unchanged).
+// INVALID_STATE holds future/reserved/noncanonical data; decoding alone grants
+// no pack/scope/actor/replay/receipt validity or repair authority.
+esp_err_t DecodeRetainedWordSessionBytes(const uint8_t* bytes, size_t size,
+    PersistedWordSession* output);
+size_t RetainedWordSessionMaxBytes();
+const char* RetainedWordSessionPath(protocol::word_study_v1::Mode mode, bool backup);
+
 esp_err_t CompactWordSessionData(
     const protocol::word_study_v1::SessionData& source,
     StoredWordSessionData* destination);

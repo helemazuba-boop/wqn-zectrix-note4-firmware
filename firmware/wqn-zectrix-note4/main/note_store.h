@@ -90,6 +90,16 @@ struct PersistedNoteSession {
     StoredNoteSessionData remote;
 };
 
+// Pure native file decoder for recovery. Never reads/writes storage, applies
+// overlays or repairs backups. Output is unchanged on failure. Uses the native
+// bounded vectors/strings (their allocation failure policy is unchanged).
+// INVALID_STATE holds future/reserved/noncanonical data; decoding alone grants
+// no pack/scope/actor/replay/receipt validity or repair authority.
+esp_err_t DecodeRetainedNoteSessionBytes(const uint8_t* bytes, size_t size,
+    PersistedNoteSession* output);
+size_t RetainedNoteSessionMaxBytes();
+const char* RetainedNoteSessionPath(bool backup);
+
 esp_err_t CompactNoteSessionData(
     const protocol::note_study_v1::SessionData& source,
     StoredNoteSessionData* destination);

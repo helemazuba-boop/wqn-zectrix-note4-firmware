@@ -1,0 +1,162 @@
+#include "runtime/recovery_session_source.h"
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <memory>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
+#include "esp_heap_caps.h"
+#include "esp_spiffs.h"
+#include "esp_timer.h"
+#include "mbedtls/sha256.h"
+#include "runtime/storage_evidence.h"
+#include "runtime/storage_schema.h"
+#include "runtime/storage_temp_file_lease.h"
+#include "runtime/pack_stream_path_lease.h"
+#include "services/storage_service.h"
+
+namespace wqn::runtime {
+namespace {
+std::atomic_flag g_reading = ATOMIC_FLAG_INIT;
+struct Release { ~Release() { g_reading.clear(std::memory_order_release); } };
+struct File {
+    int fd = -1;
+    ~File() { if (fd >= 0) close(fd); }
+    bool Close() { const int old = fd; fd = -1; return close(old) == 0; }
+};
+struct Free { void operator()(uint8_t* p) const { heap_caps_free(p); } };
+esp_err_t Check(const RecoverySessionSourceBudget& budget) {
+    if (budget.cancelled != nullptr && budget.cancelled(budget.context)) return ESP_ERR_INVALID_STATE;
+    return esp_timer_get_time() >= budget.deadline_us ? ESP_ERR_TIMEOUT : ESP_OK;
+}
+bool Same(const struct stat& a, const struct stat& b) {
+    // SDK SPIFFS zeros inode/dev. Compare only metadata it actually supplies;
+    // this catches some drift, not same-size/same-mtime replacement.
+    return S_ISREG(a.st_mode) && S_ISREG(b.st_mode) && a.st_size == b.st_size && a.st_mtime == b.st_mtime;
+}
+bool Uuid(const std::string& id) {
+    if (id.size() != 36) return false;
+    for (size_t i = 0; i < id.size(); ++i) {
+        const char c = id[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) { if (c != '-') return false; }
+        else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+    }
+    return true;
+}
+template<class Session>
+esp_err_t Read(const char* path, size_t cap, const RecoverySessionSourceBudget& budget,
+    esp_err_t (*decode)(const uint8_t*, size_t, Session*), Session* session,
+    RecoverySessionSourceObservation* observation)
+{
+    observation->checked = true;
+    const auto fail = [&](esp_err_t e) { return observation->read_error = e; };
+    esp_err_t e = Check(budget); if (e != ESP_OK) return fail(e);
+    struct stat before{};
+    if (stat(path, &before) != 0) {
+        observation->absent = errno == ENOENT;
+        return fail(observation->absent ? ESP_ERR_NOT_FOUND : ESP_FAIL);
+    }
+    if (!S_ISREG(before.st_mode) || before.st_size < 0 || static_cast<uint64_t>(before.st_size) > cap)
+        return fail(ESP_ERR_INVALID_SIZE);
+    observation->size = static_cast<uint32_t>(before.st_size);
+    e = Check(budget); if (e != ESP_OK) return fail(e);
+    File file; file.fd = open(path, O_RDONLY);
+    if (file.fd < 0) return fail(errno == ENOMEM ? ESP_ERR_NO_MEM : ESP_FAIL);
+    struct stat opened{};
+    if (fstat(file.fd, &opened) != 0 || !Same(before, opened)) return fail(ESP_FAIL);
+    std::unique_ptr<uint8_t, Free> raw(static_cast<uint8_t*>(heap_caps_malloc(
+        std::max<size_t>(observation->size, 1), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+    if (!raw) return fail(ESP_ERR_NO_MEM);
+    uint8_t scratch[512]; // VFS/flash destinations remain on the internal owner stack.
+    size_t offset = 0;
+    for (;;) {
+        e = Check(budget); if (e != ESP_OK) return fail(e);
+        const size_t want = offset < observation->size ? std::min<size_t>(sizeof(scratch), observation->size - offset) : 1;
+        const ssize_t got = read(file.fd, scratch, want);
+        if (got < 0) { if (errno == EINTR) continue; return fail(ESP_FAIL); }
+        if (offset == observation->size) { if (got != 0) return fail(ESP_FAIL); break; }
+        if (got == 0 || static_cast<size_t>(got) > want) return fail(ESP_FAIL);
+        std::memcpy(raw.get() + offset, scratch, got); offset += got;
+    }
+    struct stat after{}, named{};
+    if (fstat(file.fd, &after) != 0 || stat(path, &named) != 0 ||
+        !Same(before, after) || !Same(before, named)) return fail(ESP_FAIL);
+    if (!file.Close()) return fail(ESP_FAIL);
+    e = Check(budget); if (e != ESP_OK) return fail(e);
+    mbedtls_sha256_context hash;
+    mbedtls_sha256_init(&hash);
+    int error = mbedtls_sha256_starts(&hash, 0);
+    if (error == 0) error = mbedtls_sha256_update(&hash, raw.get(), observation->size);
+    uint8_t digest[32]; // SHA destinations also stay internal during SDK calls.
+    if (error == 0) error = mbedtls_sha256_finish(&hash, digest);
+    mbedtls_sha256_free(&hash);
+    if (error != 0) return fail(ESP_FAIL);
+    std::memcpy(observation->sha256.data(), digest, sizeof(digest));
+    observation->bytes_read = true; observation->read_error = ESP_OK;
+    e = Check(budget); if (e != ESP_OK) return fail(e);
+    observation->decode_error = decode(raw.get(), observation->size, session);
+    e = Check(budget); if (e != ESP_OK) return fail(e);
+    return observation->decode_error;
+}
+bool Corrupt(const RecoverySessionSourceObservation& primary) {
+    if (primary.absent && primary.read_error == ESP_ERR_NOT_FOUND) return true;
+    if (primary.read_error != ESP_OK || !primary.bytes_read) return false;
+    return primary.decode_error == ESP_ERR_INVALID_VERSION || primary.decode_error == ESP_ERR_INVALID_CRC ||
+        primary.decode_error == ESP_ERR_INVALID_RESPONSE || primary.decode_error == ESP_ERR_INVALID_SIZE;
+}
+template<class Session>
+esp_err_t Run(const RecoverySessionSourceRequest& request, const RecoverySessionSourceBudget& budget,
+    Session* session, RecoverySessionSourceProof* proof, unsigned modes, size_t cap,
+    const char* primary, const char* backup, esp_err_t (*decode)(const uint8_t*, size_t, Session*))
+{
+    if (session == nullptr || proof == nullptr) return ESP_ERR_INVALID_ARG;
+    if (g_reading.test_and_set(std::memory_order_acquire)) return ESP_ERR_INVALID_STATE;
+    Release release;
+    const RecoverySessionSourceRequest retained = request;
+    const RecoverySessionSourceBudget retained_budget = budget;
+    *proof = {}; proof->backup = retained.backup;
+    const auto fail = [&](esp_err_t e) { proof->source_bytes_decoded = false; return proof->error = e; };
+    if (retained.mode >= modes || primary == nullptr || backup == nullptr || retained.expected_bytes < 16 ||
+        retained.expected_bytes > cap || retained_budget.deadline_us <= 0) return fail(ESP_ERR_INVALID_ARG);
+    if (!services::IsStorageServiceTask()) return fail(ESP_ERR_INVALID_STATE);
+    esp_err_t e = Check(retained_budget); if (e != ESP_OK) return fail(e);
+    StorageEvidenceBootContext boot;
+    if (ReadStorageEvidenceBootContextOnOwner(&boot) != ESP_OK || boot.preservation_only ||
+        boot.observed_generation != kStorageSchemaGeneration || !esp_spiffs_mounted("storage") ||
+        HasActiveStorageTempFileLease() || HasActivePackStreamPath()) return fail(ESP_ERR_INVALID_STATE);
+    if (retained.backup) {
+        // The probe is independent of caller's expected size/hash/mode/SID.
+        Session probe;
+        e = Read(primary, cap, retained_budget, decode, &probe, &proof->primary);
+        if (!Corrupt(proof->primary)) return fail(e == ESP_OK ? ESP_ERR_INVALID_STATE : e);
+    }
+    Session parsed;
+    e = Read(retained.backup ? backup : primary, cap, retained_budget, decode, &parsed, &proof->selected);
+    if (!retained.backup) proof->primary = proof->selected;
+    if (e != ESP_OK) return fail(e);
+    if (proof->selected.size != retained.expected_bytes || proof->selected.sha256 != retained.expected_sha256)
+        return fail(ESP_ERR_INVALID_CRC);
+    if (static_cast<unsigned>(parsed.remote.mode) != retained.mode || !Uuid(parsed.remote.session_id))
+        return fail(ESP_ERR_INVALID_STATE);
+    e = Check(retained_budget); if (e != ESP_OK) return fail(e);
+    *session = std::move(parsed);
+    proof->source_bytes_decoded = true; return proof->error = ESP_OK;
+}
+} // namespace
+esp_err_t ReadRecoveryWordSessionOnOwner(const RecoverySessionSourceRequest& request,
+    const RecoverySessionSourceBudget& budget, PersistedWordSession* session, RecoverySessionSourceProof* proof)
+{
+    const auto mode = static_cast<protocol::word_study_v1::Mode>(request.mode);
+    return Run(request, budget, session, proof, 7, RetainedWordSessionMaxBytes(),
+        RetainedWordSessionPath(mode, false), RetainedWordSessionPath(mode, true), DecodeRetainedWordSessionBytes);
+}
+esp_err_t ReadRecoveryNoteSessionOnOwner(const RecoverySessionSourceRequest& request,
+    const RecoverySessionSourceBudget& budget, PersistedNoteSession* session, RecoverySessionSourceProof* proof)
+{
+    return Run(request, budget, session, proof, 2, RetainedNoteSessionMaxBytes(),
+        RetainedNoteSessionPath(false), RetainedNoteSessionPath(true), DecodeRetainedNoteSessionBytes);
+}
+} // namespace wqn::runtime
