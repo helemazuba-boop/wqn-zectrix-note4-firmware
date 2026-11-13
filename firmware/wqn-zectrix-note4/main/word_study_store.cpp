@@ -1,4 +1,6 @@
 #include "word_study_store.h"
+#include "runtime/bounded_word_session.h"
+#include <new>
 #include "word_local_session.h"
 
 #include <algorithm>
@@ -205,6 +207,32 @@ bool AppendString(std::vector<uint8_t>* output, const std::string& value, size_t
     return output->size() <= kMaxSessionPayloadBytes;
 }
 
+
+template<class T>
+void AppendScalar(wqn::storage_codec::Comparator* output, T value)
+{
+    output->Append(&value, sizeof(value));
+}
+template<class Text>
+bool AppendString(wqn::storage_codec::Comparator* output, const Text& value, size_t maximum)
+{
+    const std::string_view text = wqn::storage_codec::View(value);
+    if (output == nullptr || text.size() > maximum || text.size() > UINT16_MAX) return false;
+    AppendScalar<uint16_t>(output, static_cast<uint16_t>(text.size()));
+    output->Append(text.data(), text.size());
+    return output->size() <= kMaxSessionPayloadBytes;
+}
+// Only the recovery comparator needs fixed text; normal vector encoding keeps
+// its established std::string conversion and allocation policy.
+template<size_t N>
+bool CopySessionText(char* output, size_t output_size, const wqn::storage_codec::Text<N>& value)
+{
+    if (output == nullptr || output_size == 0 || value.size() >= output_size) return false;
+    std::memset(output, 0, output_size);
+    std::memcpy(output, value.data(), value.size());
+    return true;
+}
+
 class PayloadReader {
 public:
     PayloadReader(const uint8_t* bytes, size_t size) : bytes_(bytes), size_(size) {}
@@ -226,6 +254,16 @@ public:
             return false;
         }
         value->assign(reinterpret_cast<const char*>(bytes_ + offset_), length);
+        offset_ += length;
+        return true;
+    }
+
+    template<size_t N>
+    bool String(wqn::storage_codec::Text<N>* value, size_t maximum)
+    {
+        uint16_t length = 0;
+        if (value == nullptr || !Scalar(&length) || length > maximum ||
+            offset_ + length > size_ || !value->assign(reinterpret_cast<const char*>(bytes_ + offset_), length)) return false;
         offset_ += length;
         return true;
     }
@@ -254,9 +292,10 @@ bool ValidOrdering(uint8_t value)
         static_cast<uint8_t>(wqn::protocol::word_study_v1::Ordering::kMistakeWordsV1);
 }
 
-bool DecodeSessionPayload(
+template <typename Session>
+bool DecodeSessionPayloadInto(
     const uint8_t* bytes, size_t size,
-    wqn::PersistedWordSession* session)
+    Session* session)
 {
     using namespace wqn::protocol::word_study_v1;
     if (session == nullptr) return false;
@@ -271,7 +310,7 @@ bool DecodeSessionPayload(
     uint8_t include_mastered = 0;
     uint8_t has_more = 0;
     uint32_t optional_count = 0;
-    wqn::PersistedWordSession parsed;
+    Session& parsed = *session;
     if (!reader.Scalar(&active) || !reader.Scalar(&paused) ||
         !reader.Scalar(&phase) || !reader.Scalar(&mode) ||
         !reader.Scalar(&purpose) || !reader.Scalar(&ordering) ||
@@ -305,24 +344,24 @@ bool DecodeSessionPayload(
     if (!reader.Scalar(&count) || count > kMaxDecks) return false;
     parsed.remote.deck_ids.reserve(count);
     for (uint16_t index = 0; index < count; ++index) {
-        std::string value;
+        wqn::storage_codec::Text<64> value;
         if (!reader.String(&value, 36)) return false;
         wqn::StoredWordDeckId deck;
-        if (!CopyFixedText(deck.value, sizeof(deck.value), value)) return false;
+        if (!CopySessionText(deck.value, sizeof(deck.value), value)) return false;
         parsed.remote.deck_ids.push_back(deck);
     }
     if (!reader.Scalar(&count) || count > kMaxDecks) return false;
     parsed.remote.snapshot.reserve(count);
     for (uint16_t index = 0; index < count; ++index) {
         wqn::StoredWordPackSnapshot snapshot;
-        std::string deck_id;
-        std::string sha256;
+        wqn::storage_codec::Text<64> deck_id;
+        wqn::storage_codec::Text<64> sha256;
         if (!reader.String(&deck_id, 36) ||
             !reader.Scalar(&snapshot.content_revision) ||
             !reader.Scalar(&snapshot.pack_revision) ||
             !reader.String(&sha256, 64) ||
-            !CopyFixedText(snapshot.deck_id, sizeof(snapshot.deck_id), deck_id) ||
-            !CopyFixedText(snapshot.sha256, sizeof(snapshot.sha256), sha256)) {
+            !CopySessionText(snapshot.deck_id, sizeof(snapshot.deck_id), deck_id) ||
+            !CopySessionText(snapshot.sha256, sizeof(snapshot.sha256), sha256)) {
             return false;
         }
         parsed.remote.snapshot.push_back(std::move(snapshot));
@@ -331,12 +370,12 @@ bool DecodeSessionPayload(
     parsed.remote.items.reserve(count);
     for (uint16_t index = 0; index < count; ++index) {
         wqn::StoredWordSessionItem item;
-        std::string item_id;
-        std::string deck_id;
+        wqn::storage_codec::Text<64> item_id;
+        wqn::storage_codec::Text<64> deck_id;
         if (!reader.String(&item_id, 36) ||
             !reader.String(&deck_id, 36) ||
-            !CopyFixedText(item.item_id, sizeof(item.item_id), item_id) ||
-            !CopyFixedText(item.deck_id, sizeof(item.deck_id), deck_id) ||
+            !CopySessionText(item.item_id, sizeof(item.item_id), item_id) ||
+            !CopySessionText(item.deck_id, sizeof(item.deck_id), deck_id) ||
             !reader.Scalar(&item.ordinal)) {
             return false;
         }
@@ -346,13 +385,26 @@ bool DecodeSessionPayload(
         return false;
     }
     if (!reader.finished() || parsed.position > parsed.remote.items.size()) return false;
+    if (!wqn::storage_codec::Complete(parsed.remote.deck_ids)) return false;
+    if (!wqn::storage_codec::Complete(parsed.remote.snapshot)) return false;
+    if (!wqn::storage_codec::Complete(parsed.remote.items)) return false;
+    return true;
+}
+
+bool DecodeSessionPayload(const uint8_t* bytes, size_t size,
+    wqn::PersistedWordSession* session)
+{
+    if (session == nullptr) return false;
+    wqn::PersistedWordSession parsed;
+    if (!DecodeSessionPayloadInto(bytes, size, &parsed)) return false;
     *session = std::move(parsed);
     return true;
 }
 
-bool EncodeSession(
-    const wqn::PersistedWordSession& session,
-    std::vector<uint8_t>* payload)
+template <typename Session, typename Output>
+bool EncodeSessionInto(
+    const Session& session,
+    Output* payload)
 {
     using namespace wqn::protocol::word_study_v1;
     if (payload == nullptr || session.remote.snapshot.size() > kMaxDecks ||
@@ -407,6 +459,11 @@ bool EncodeSession(
     }
     AppendScalar<uint64_t>(payload, session.remote.progress_revision);
     return payload->size() <= kMaxSessionPayloadBytes;
+}
+
+bool EncodeSession(const wqn::PersistedWordSession& session, std::vector<uint8_t>* payload)
+{
+    return EncodeSessionInto(session, payload);
 }
 
 bool DecodeSession(
@@ -3244,6 +3301,29 @@ esp_err_t DecodeRetainedWordSessionBytes(const uint8_t* bytes, size_t size,
     if (!EncodeSession(parsed, &canonical) || canonical.size() != header.payload_size ||
         std::memcmp(canonical.data(), payload, canonical.size()) != 0) return ESP_ERR_INVALID_STATE;
     *output = std::move(parsed);
+    return ESP_OK;
+}
+
+esp_err_t DecodeBoundedRetainedWordSessionBytes(const uint8_t* bytes, size_t size,
+    BoundedWordSession* output)
+{
+    if (bytes == nullptr || output == nullptr) return ESP_ERR_INVALID_ARG;
+    if (size < sizeof(SessionHeader) || size > sizeof(SessionHeader) + kMaxSessionPayloadBytes)
+        return ESP_ERR_INVALID_SIZE;
+    SessionHeader header{};
+    std::memcpy(&header, bytes, sizeof(header));
+    if (header.magic != kSessionMagic) return ESP_ERR_INVALID_VERSION;
+    if (header.version > kSessionSchemaVersion || header.reserved != 0) return ESP_ERR_INVALID_STATE;
+    if (header.version != kSessionSchemaVersion) return ESP_ERR_INVALID_VERSION;
+    if (header.payload_size != size - sizeof(header)) return ESP_ERR_INVALID_SIZE;
+    const uint8_t* payload = bytes + sizeof(header);
+    if (Crc32(payload, header.payload_size) != header.payload_crc) return ESP_ERR_INVALID_CRC;
+    // Caller supplies discardable large scratch storage, never an owner stack
+    // local. Placement construction performs no allocation.
+    new (output) BoundedWordSession{};
+    if (!DecodeSessionPayloadInto(payload, header.payload_size, output)) return ESP_ERR_INVALID_RESPONSE;
+    wqn::storage_codec::Comparator canonical(payload, header.payload_size);
+    if (!EncodeSessionInto(*output, &canonical) || !canonical.matches()) return ESP_ERR_INVALID_STATE;
     return ESP_OK;
 }
 

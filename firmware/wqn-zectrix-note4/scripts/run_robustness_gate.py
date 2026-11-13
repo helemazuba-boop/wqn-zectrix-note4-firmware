@@ -27,9 +27,11 @@ class Case:
 
 def cases():
     result = []
-    result.append(Case('recovery_session_source', 'R-08: actual native Word/Note source bytes, SHA pin, independent primary precedence and read-only POSIX faults',
+    result.append(Case('bounded_session_codec_parity', 'R-08: frozen d56e782 native wire producer/parser against current bounded source, including every truncated payload',
+                       'runtime', ('test_bounded_session_codec_parity.py',)))
+    result.append(Case('recovery_session_source', 'R-08: bounded native Word/Note source bytes, checked PSRAM, zero C++ allocations, SHA pin and independent primary precedence',
                        'runtime', ('test_recovery_session_source.py',)))
-    for mutation in ('ignore-hash','ignore-size','allow-stale-backup','ignore-close','io-as-corrupt','borrow-request','borrow-budget','allow-future','ignore-canonical'):
+    for mutation in ('ignore-hash','ignore-size','allow-stale-backup','ignore-close','io-as-corrupt','borrow-request','borrow-budget','allow-future','ignore-canonical','allocate-in-decoder'):
         result.append(Case(f'session-source-{mutation}', 'R-08: reject altered source identity, stale backup, I/O ambiguity and borrowed caller state',
                            'controls', ('test_recovery_session_source.py','--mutation',mutation),r'^FAIL session-source:',
                            r'Recovery session source: \d+ cases, \d+ checks, [1-9]\d* failures; production/SDK; NOT HIL'))

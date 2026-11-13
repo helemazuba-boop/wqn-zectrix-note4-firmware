@@ -21,13 +21,14 @@ MUTATIONS={
                   'const RecoverySessionSourceRequest& retained = request;'),
  'borrow-budget':('runtime','const RecoverySessionSourceBudget retained_budget = budget;',
                  'const RecoverySessionSourceBudget& retained_budget = budget;'),
- 'allow-future':('codecs','if (header.version > kSessionSchemaVersion || header.reserved != 0) return ESP_ERR_INVALID_STATE;',
+ 'allow-future':('bounded','if (header.version > kSessionSchemaVersion || header.reserved != 0) return ESP_ERR_INVALID_STATE;',
                 'if (header.reserved != 0) return ESP_ERR_INVALID_STATE;'),
- 'ignore-canonical':('codecs','canonical.size() != header.payload_size ||\n        std::memcmp(canonical.data(), payload, canonical.size()) != 0','false'),
+ 'ignore-canonical':('bounded','!canonical.matches()','false'),
+ 'allocate-in-decoder':('bounded','new (output) Bounded','std::string unintended(512, char(120)); volatile char observed = unintended[0]; (void)observed;\n    new (output) Bounded'),
 }
 
 
-def build(directory,mutation):
+def build(directory,mutation,fixture=None,extra_sources=()):
  sdk=Path(os.environ.get('IDF_PATH','/home/unknow/esp/esp-idf-v5.5'))
  headers={'sdkconfig.h':'#pragma once\n','esp_timer.h':'#pragma once\n#include <cstdint>\nint64_t esp_timer_get_time();\n',
   'esp_spiffs.h':'#pragma once\nbool esp_spiffs_mounted(const char*);\n',
@@ -42,13 +43,19 @@ def build(directory,mutation):
   names=['kSessionMagic','kSessionSchemaVersion','kMaxSessionPayloadBytes','kMaxSessionCursorBytes']
   if not word:names+=['kMaxSnapshot','kMaxSessionItems','kSessionPath','kSessionBackupPath']
   constants='\n'.join(re.search(r'^constexpr [^\n]+\b'+n+r'(?:\[\])? = [^\n]+;',source,re.M)[0] for n in names)
-  parts=[function(source,'uint32_t Crc32('),function(source,'bool CopyFixedText('),
+  parts=[function(source,'uint32_t Crc32('),
     section(source,'template <typename T>\nvoid AppendScalar(','\nesp_err_t AtomicWrite(')]
   if word:parts.extend([function(source,'struct SessionPaths {')+';',function(source,'bool GetSessionPaths(')])
   # Include the ordinary production file reader as an independent parity check.
   parts.append(function(source,'esp_err_t LoadSessionFile('))
   exports='\n'.join(function(source,n) for n in [f'esp_err_t DecodeRetained{domain}SessionBytes(',
     f'size_t Retained{domain}SessionMaxBytes(',f'const char* Retained{domain}SessionPath('])
+  bounded=function(source,f'esp_err_t DecodeBoundedRetained{domain}SessionBytes(')
+  if mutation and MUTATIONS[mutation][0]=='bounded':
+   _,old,new=MUTATIONS[mutation]
+   if bounded.count(old)!=1:raise RuntimeError('bounded mutation boundary drift')
+   bounded=bounded.replace(old,new)
+  exports+='\n'+bounded
   codec='''#include <algorithm>
 #include <array>
 #include <cerrno>
@@ -59,6 +66,7 @@ def build(directory,mutation):
 #include <vector>
 #include "'''+stem+'''.h"
 #include "esp_rom_crc.h"
+#include "runtime/bounded_session.h"
 namespace wqn {bool IsWordDeckScopeReady(){return true;} uint32_t GetDeckScopeGeneration(){return 7;}}
 #define ESP_LOGW(...) do {} while(false)
 namespace {
@@ -90,7 +98,7 @@ esp_err_t Ordinary{domain}ForTest(const char* path,Persisted{domain}Session* s){
  binary=directory/'native'
  subprocess.run(['g++','-std=c++17',*flags,'-no-pie','-DWQN_WORD_STUDY_SCHEMA_SHA256="host"','-DWQN_NOTE_STUDY_SCHEMA_SHA256="host"','-DWQN_DEVICE_CONTROL_SCHEMA_SHA256="host"',
   '-I'+str(directory),'-I'+str(ROOT/'main'),'-I'+str(ROOT/'components/device_protocol/include'),'-I'+str(sdk/'components/esp_common/include'),'-I'+str(sdk/'components/esp_rom/include'),
-  *codecs,str(directory/'runtime.cpp'),str(ROOT/'scripts/testdata/recovery_session_source.cpp'),str(directory/'crc.o'),'-lcrypto','-o',str(binary),
+  *codecs,str(directory/'runtime.cpp'),str(fixture or ROOT/'scripts/testdata/recovery_session_source.cpp'),*[str(p) for p in extra_sources],str(ROOT/'scripts/testdata/session_allocation_monitor.cpp'),str(directory/'crc.o'),'-lcrypto','-o',str(binary),
   *['-Wl,--wrap='+n for n in ['open','read','__read_chk','fstat','stat','close']]],check=True,timeout=90)
  return binary
 

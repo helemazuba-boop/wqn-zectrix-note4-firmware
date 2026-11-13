@@ -1,7 +1,6 @@
 #pragma once
 #include <array>
-#include "word_study_store.h"
-#include "note_store.h"
+#include "runtime/bounded_session.h"
 
 namespace wqn::runtime {
 struct RecoverySessionSourceRequest {
@@ -35,17 +34,18 @@ struct RecoverySessionSourceProof {
 // absence or fully read known corrupt/old format permits backup. I/O, cap,
 // future/reserved/noncanonical data and valid primary all hold the request.
 // Copies request/budget. Deadline/cancel is cooperative around VFS/codec/SHA,
-// not preemption. Raw buffer is bounded PSRAM; native codec strings/vectors
-// retain their existing allocation policy, including abort on PSRAM exhaustion.
+// not preemption. Each file uses checked PSRAM allocations for raw bytes and
+// a fixed native session object; its decoder and canonical comparator allocate
+// no strings/vectors. NO_MEM retains sources and the previous output owner.
 // Output session is unchanged on failure. Recursive calls leave proof untouched;
 // always require ESP_OK AND source_bytes_decoded before consuming outputs.
 // Proof covers actual read bytes, not authentication or an atomic freeze (SDK
 // SPIFFS has no inode identity). Recheck after networking. Pack/default-deck,
 // actor/NVS/native replay/receipt checks and installation authority are separate.
 esp_err_t ReadRecoveryWordSessionOnOwner(const RecoverySessionSourceRequest& request,
-    const RecoverySessionSourceBudget& budget, PersistedWordSession* session,
+    const RecoverySessionSourceBudget& budget, BoundedWordSessionOwner* session,
     RecoverySessionSourceProof* proof);
 esp_err_t ReadRecoveryNoteSessionOnOwner(const RecoverySessionSourceRequest& request,
-    const RecoverySessionSourceBudget& budget, PersistedNoteSession* session,
+    const RecoverySessionSourceBudget& budget, BoundedNoteSessionOwner* session,
     RecoverySessionSourceProof* proof);
 } // namespace wqn::runtime

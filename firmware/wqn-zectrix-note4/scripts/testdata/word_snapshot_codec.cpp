@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include "device_protocol/word_study.h"
+#include "runtime/session_codec_storage.h"
 namespace wqn {
 template<typename T> using WordStorePsramAllocator=std::allocator<T>;
 enum class WordPresentationPhase : uint8_t { kFront=0,kBack=1 };

@@ -10,6 +10,7 @@
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "outbox_suspend_reason.h"
+#include "runtime/session_codec_storage.h"
 
 namespace wqn {
 
@@ -90,13 +91,19 @@ struct PersistedNoteSession {
     StoredNoteSessionData remote;
 };
 
-// Pure native file decoder for recovery. Never reads/writes storage, applies
-// overlays or repairs backups. Output is unchanged on failure. Uses the native
-// bounded vectors/strings (their allocation failure policy is unchanged).
+// Legacy container codec/oracle. Its vectors/strings retain their allocation
+// policy, including abort on PSRAM exhaustion. Maintenance uses the bounded
+// scratch API below. Pure: no storage I/O, overlays or backup repair; output
+// is unchanged on failure.
 // INVALID_STATE holds future/reserved/noncanonical data; decoding alone grants
 // no pack/scope/actor/replay/receipt validity or repair authority.
 esp_err_t DecodeRetainedNoteSessionBytes(const uint8_t* bytes, size_t size,
     PersistedNoteSession* output);
+// No allocations. Large caller-provided scratch is discardable and may be
+// modified on failure; only ESP_OK grants decoded/canonical bytes, not repair.
+struct BoundedNoteSession;
+esp_err_t DecodeBoundedRetainedNoteSessionBytes(const uint8_t* bytes, size_t size,
+    BoundedNoteSession* scratch);
 size_t RetainedNoteSessionMaxBytes();
 const char* RetainedNoteSessionPath(bool backup);
 

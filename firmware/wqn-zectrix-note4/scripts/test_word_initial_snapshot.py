@@ -43,7 +43,7 @@ def main():
         '@@EXTEND@@': section(store, 'bool WordSessionSnapshotMatches(',
                              '\nesp_err_t LoadPersistedWordSession('),
         '@@CODEC@@': section(store, 'template <typename T>\nvoid AppendScalar(', '\nclass PayloadReader {') +
-            section(store, 'bool EncodeSession(', '\nbool DecodeSession('),
+            section(store, 'template <typename Session, typename Output>\nbool EncodeSessionInto(', '\nbool DecodeSession('),
         '@@LIMITS@@': '\n'.join(line for line in store.splitlines() if line.startswith((
             'constexpr size_t kMaxSessionPayloadBytes =', 'constexpr size_t kMaxSessionCursorBytes ='))),
         '@@API@@': section(api, 'static esp_err_t FetchWordStudyCandidatePageV1Impl(',
@@ -67,7 +67,7 @@ def main():
         (Path(directory) / 'esp_err.h').write_text(
             '#pragma once\nusing esp_err_t = int;\n', encoding='utf-8')
         subprocess.run([compiler, '-std=c++17', '-Wall', '-Wextra', '-Werror',
-            '-I'+directory, '-I'+str(root / 'components/device_protocol/include'),
+            '-I'+directory, '-I'+str(root / 'main'), '-I'+str(root / 'components/device_protocol/include'),
             '-DWQN_WORD_STUDY_SCHEMA_SHA256="host-fixture"',
             '-DWQN_DEVICE_CONTROL_SCHEMA_SHA256="host-fixture"',
             str(unit), '-o', str(binary)], check=True, timeout=30)
