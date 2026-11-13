@@ -107,8 +107,8 @@ struct AiSessionState {
     uint32_t flash_turn_epoch = 0;
 
     // v2 SSE incremental render fields (Std/Pro tiers).
-    // assistant_partial accumulates streamed text.delta events between two
-    // commits and is flushed to assistant_text on text.end / final.
+    // assistant_partial is a bounded body-started marker for STD/PRO.
+    // Streaming answer text is held in bounded AiHistory segments.
     std::string assistant_partial;
     std::string user_partial;          // transient asr.delta buffer
     int64_t last_render_ms = 0;        // last chunked partial-refresh timestamp

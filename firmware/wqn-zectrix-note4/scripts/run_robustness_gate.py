@@ -137,6 +137,12 @@ def cases():
     result.append(Case('sdk-stream-full-read-budget', 'STD ASR: detect the post-terminal SDK fill-buffer stall', 'controls',
                        ('test_sdk_stream_poll.py', '--mutation', 'full-read-budget'), r'^FAIL sdk-poll:',
                        r'SDK stream poll: \d+ checks, [1-9]\d* failures \(installed SDK read \+ production helper; parser/TCP/clock ports; NOT HIL\)'))
+    result.append(Case('std_stream', 'STD: bounded long SSE text continues through terminals and ordered tools',
+                       'runtime', ('test_std_stream.py',)))
+    for mutation in ('frozen-thinking', 'drop-answer-tail'):
+        result.append(Case(f'std-stream-{mutation}', 'STD: detect frozen thinking previews and discarded long answer tails',
+                           'controls', ('test_std_stream.py', '--mutation', mutation), r'^FAIL std-stream:',
+                           r'STD production SSE/history: \d+ checks, [1-9]\d* failures'))
     result.append(Case('std_ai', 'STD: transcription error never becomes a send confirmation',
                        'runtime', ('test_std_ai.py',)))
     result.append(Case('std_gesture_handoff', 'STD: transcribing owns status-bar gestures and confirmation needs a fresh press',
