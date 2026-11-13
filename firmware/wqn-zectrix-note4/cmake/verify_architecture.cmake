@@ -158,7 +158,10 @@ foreach(source IN LISTS firmware_sources)
                 string(REPLACE "std::fopen(\"/dev/uart/${port}\", \"w\")" "" contents "${contents}")
             endforeach()
         endif()
-        if(contents MATCHES "fopen[ \t\r\n]*\\([^;]*\"[^\"]*[wa+][^\"]*\"")
+        # Anchor the mode literal after an argument comma. Otherwise the
+        # closing quote of "rb" can start a match extending into a later
+        # string, and a path containing 'w'/'a' can be mistaken for the mode.
+        if(contents MATCHES "fopen[ \t\r\n]*\\([^;]*,[ \t\r\n]*\"[^\";]*[wa+][^\";]*\"")
             message(FATAL_ERROR
                 "M8 architecture gate: ${source}: rule SPIFFS-WRITER: fopen with a writing mode -- route durable writes through StorageService")
         endif()
