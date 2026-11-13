@@ -27,6 +27,12 @@ class Case:
 
 def cases():
     result = []
+    result.append(Case('recovery_candidate_receiver', 'R-08: fragmented candidate bytes, role ordering, device session pins, complete SHA transcript and discardable staging',
+                       'runtime', ('test_recovery_candidate.py',)))
+    for mutation in ('ignore-nonce','skip-file-hash','skip-transcript','seal-early','allow-extra'):
+        result.append(Case(f'candidate-receive-{mutation}', 'R-08: no stale, corrupt, truncated or trailing candidate input can seal staging',
+                           'controls', ('test_recovery_candidate.py','--mutation',mutation),r'^FAIL candidate-receive:',
+                           r'Recovery candidate receiver: \d+ checks, [1-9]\d* failures \(production decoder, RAM sink; NOT HIL\)'))
     result.append(Case('recovery_nvs_guard', 'R-08: actual SDK PHY calibration fallback must not open recovery NVS for writing outside storage owner',
                        'runtime', ('test_recovery_nvs_guard.py',)))
     for mutation in ('no-open-wrap','no-partition-wrap','allow-recovery-writes'):
