@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
@@ -17,6 +18,15 @@ namespace wqn {
 // appends/ACK writes remain small, independently bounded storage operations.
 inline constexpr size_t kWordOutboxReadExclusionCapacity = 64;
 inline constexpr size_t kWordOutboxJournalBatchCapacity = 10;
+
+// Allocation-free, strict retained cursor decoding for recovery verification.
+// Uses the production cursor layout/version/CRC; does no I/O or migration.
+struct RetainedWordCursor {
+    std::array<char, 37> session_id{};
+    bool paused = false;
+};
+bool IsRetainedWordSessionId(const std::array<char, 37>& session_id);
+esp_err_t DecodeRetainedWordCursor(const uint8_t* bytes, size_t size, RetainedWordCursor* cursor);
 
 enum class WordPresentationPhase : uint8_t {
     kFront = 0,

@@ -27,6 +27,13 @@ class Case:
 
 def cases():
     result = []
+    result.append(Case('recovery_word_context', 'R-08: actual SDK NVS, retained cursor CRC/layout, exact scope generation and stale-NVS legacy precedence',
+                       'runtime', ('test_recovery_word_context.py',)))
+    for mutation in ('ignore-scope','ignore-marker','stale-fallback','ignore-mount','borrow-binding','borrow-budget',
+                     'skip-legacy-eof','ignore-cursor-crc','readwrite-open'):
+        result.append(Case(f'word-context-{mutation}', 'R-08: incomplete, misbound, mutable or writing context reads cannot authorize a pause/generation observation',
+                           'controls', ('test_recovery_word_context.py','--mutation',mutation),r'^FAIL word-context:',
+                           r'Recovery Word context total: \d+ cases, \d+ checks, [1-9]\d* failures; production/SDK; NOT HIL'))
     result.append(Case('recovery_candidate_receiver', 'R-08: fragmented candidate bytes, role ordering, device session pins, complete SHA transcript and discardable staging',
                        'runtime', ('test_recovery_candidate.py',)))
     for mutation in ('ignore-nonce','skip-file-hash','skip-transcript','seal-early','allow-extra'):

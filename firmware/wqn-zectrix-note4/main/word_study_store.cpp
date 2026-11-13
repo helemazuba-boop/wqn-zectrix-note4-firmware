@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
+#include <iterator>
 #include <new>
 #include <string>
 #include <sys/stat.h>
@@ -3194,6 +3195,41 @@ void CleanupSleepOutboxMaintenance(void* opaque)
 }  // namespace
 
 namespace wqn {
+
+bool IsRetainedWordSessionId(const std::array<char, 37>& session_id)
+{
+    if (session_id[36] != '\0') return false;
+    for (size_t i = 0; i < 36; ++i) {
+        const char c = session_id[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-') return false;
+        } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+esp_err_t DecodeRetainedWordCursor(const uint8_t* bytes, size_t size, RetainedWordCursor* cursor)
+{
+    if (cursor == nullptr) return ESP_ERR_INVALID_ARG;
+    *cursor = {};
+    if (bytes == nullptr) return ESP_ERR_INVALID_ARG;
+    if (size != sizeof(SessionCursorRecord)) return ESP_ERR_INVALID_SIZE;
+    SessionCursorRecord record{};
+    std::memcpy(&record, bytes, sizeof(record));
+    if (record.magic != kSessionCursorMagic || record.version != kSessionCursorVersion ||
+        record.paused > 1 || record.crc != Crc32(&record, sizeof(record)-sizeof(record.crc)))
+        return ESP_ERR_INVALID_CRC;
+    RetainedWordCursor parsed;
+    std::copy(std::begin(record.session_id), std::end(record.session_id), parsed.session_id.begin());
+    if (!IsRetainedWordSessionId(parsed.session_id) ||
+        std::any_of(std::begin(record.reserved), std::end(record.reserved), [](char c) { return c != 0; }))
+        return ESP_ERR_INVALID_RESPONSE;
+    parsed.paused = record.paused != 0;
+    *cursor = parsed;
+    return ESP_OK;
+}
 
 
 esp_err_t CompactWordSessionData(

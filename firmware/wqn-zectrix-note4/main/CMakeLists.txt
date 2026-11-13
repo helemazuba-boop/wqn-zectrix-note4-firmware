@@ -30,6 +30,7 @@ idf_component_register(
         "runtime/raw_flash_evidence.cpp"
         "runtime/evidence_transfer.cpp"
         "runtime/recovery_candidate.cpp"
+        "runtime/recovery_word_context.cpp"
         "runtime/pack_stream_path_lease.cpp"
         "runtime/memory_diagnostics.cpp"
         "runtime/wall_clock.cpp"
