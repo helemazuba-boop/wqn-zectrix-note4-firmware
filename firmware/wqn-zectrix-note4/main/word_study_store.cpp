@@ -672,20 +672,27 @@ esp_err_t LoadSessionFile(const char* path, wqn::PersistedWordSession* session,
     if (check_scope && !wqn::IsWordDeckScopeReady()) return ESP_ERR_INVALID_STATE;
     if (session == nullptr) return ESP_ERR_INVALID_ARG;
     FILE* file = std::fopen(path, "rb");
-    if (file == nullptr) return errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
+    if (file == nullptr) {
+        return errno == ENOENT ? ESP_ERR_NOT_FOUND : errno == ENOMEM ? ESP_ERR_NO_MEM : ESP_FAIL;
+    }
     SessionHeader header = {};
     const bool header_ok = std::fread(&header, 1, sizeof(header), file) == sizeof(header);
-    if (!header_ok || header.magic != kSessionMagic ||
+    const bool header_io_error = std::ferror(file) != 0 || (!header_ok && !std::feof(file));
+    if (header_io_error || !header_ok || header.magic != kSessionMagic ||
         header.version != kSessionSchemaVersion ||
         header.payload_size > kMaxSessionPayloadBytes) {
-        std::fclose(file);
-        return ESP_ERR_INVALID_VERSION;
+        const bool closed = std::fclose(file) == 0;
+        return header_io_error || !closed ? ESP_FAIL : ESP_ERR_INVALID_VERSION;
     }
     std::vector<uint8_t> payload(header.payload_size);
     const bool payload_ok = payload.empty() ||
         std::fread(payload.data(), 1, payload.size(), file) == payload.size();
+    const bool unknown_payload_short_read = !payload_ok && !std::feof(file);
     const int trailing = std::fgetc(file);
-    std::fclose(file);
+    const bool read_error = std::ferror(file) != 0 || unknown_payload_short_read ||
+        (trailing == EOF && !std::feof(file));
+    const bool closed = std::fclose(file) == 0;
+    if (read_error || !closed) return ESP_FAIL;
     if (!payload_ok || trailing != EOF || Crc32(payload.data(), payload.size()) != header.payload_crc) {
         return ESP_ERR_INVALID_CRC;
     }
@@ -720,18 +727,29 @@ esp_err_t LoadSessionSlotRaw(
     if (session == nullptr || !GetSessionPaths(mode, &paths)) {
         return ESP_ERR_INVALID_ARG;
     }
+    // Only established absence or a recognized format/CRC/decode failure may
+    // repair from backup. I/O, allocation, admission and unknown errors retain
+    // both originals; they never authorize a destructive backup promotion.
+    const auto recoverable = [](esp_err_t error) {
+        return error == ESP_ERR_NOT_FOUND || error == ESP_ERR_INVALID_VERSION ||
+            error == ESP_ERR_INVALID_CRC || error == ESP_ERR_INVALID_RESPONSE;
+    };
     esp_err_t result = LoadSessionFile(paths.primary, session);
     if (result == ESP_OK) {
         return session->remote.mode == mode ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
     }
-    if (!FileExists(paths.backup)) return result;
+    if (!recoverable(result)) return result;
     const esp_err_t backup_result = LoadSessionFile(paths.backup, session);
     if (backup_result == ESP_OK) {
         if (session->remote.mode != mode) return ESP_ERR_INVALID_RESPONSE;
         ESP_LOGW(kTag, "recovered word session from backup");
         return SaveSessionRaw(*session, true);
     }
-    return result;
+    // A missing primary does not establish an unused slot when its backup
+    // exists but is unreadable/corrupt. Propagate that failure so checkpoint
+    // and compaction callers cannot skip this session as NOT_FOUND.
+    if (result == ESP_ERR_NOT_FOUND) return backup_result;
+    return recoverable(backup_result) ? result : backup_result;
 }
 
 esp_err_t LoadSessionRaw(

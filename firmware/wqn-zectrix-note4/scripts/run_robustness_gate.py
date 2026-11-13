@@ -27,6 +27,12 @@ class Case:
 
 def cases():
     result = []
+    result.append(Case('session_read_preservation', 'N-07/R-08: production Word/Note readers, backup writes and checkpoint/compaction scheduling preserve originals on I/O',
+                       'runtime', ('test_session_read_preservation.py',)))
+    for mutation in ('allow-io-fallback','ignore-read-error','ignore-close-error','ignore-unknown-short','drop-backup-error'):
+        result.append(Case(f'session-read-{mutation}', 'N-07: I/O classification, strict EOF/close and backup error propagation gate every recovery write',
+                           'controls', ('test_session_read_preservation.py','--mutation',mutation),r'^FAIL session-read:',
+                           r'Session read preservation total: \d+ scenarios, \d+ checks, [1-9]\d* failures; production/SDK; NOT HIL'))
     result.append(Case('recovery_word_context', 'R-08: actual SDK NVS, retained cursor CRC/layout, exact scope generation and stale-NVS legacy precedence',
                        'runtime', ('test_recovery_word_context.py',)))
     for mutation in ('ignore-scope','ignore-marker','stale-fallback','ignore-mount','borrow-binding','borrow-budget',
