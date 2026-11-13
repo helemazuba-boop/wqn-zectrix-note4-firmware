@@ -3,6 +3,7 @@
 import argparse
 import copy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 import recovery_candidate_bundle as host
@@ -210,6 +212,23 @@ class HostTests(unittest.TestCase):
             return result
         with patch.object(host, 'inventory', inventory), self.assertRaises(ValueError): self.make()
         self.assertFalse(self.output.exists()); self.assertTrue(self.output.with_name(self.output.name+'.incomplete').exists())
+
+    def test_published_output_directory_sync_failure_is_uncertain(self):
+        original = host.os.fsync; calls = 0
+        def fsync(fd):
+            nonlocal calls
+            calls += 1
+            if calls == 2: raise OSError('synthetic directory persistence error')
+            return original(fd)
+        args = ['recovery_candidate_bundle.py', '--candidate', str(self.candidate), '--manifest-sha256', self.pin,
+                '--nonce', PINS[0], '--mac', PINS[1], '--firmware-elf-sha256', PINS[2],
+                '--domain', 'word', '--output', str(self.output)]
+        output = io.StringIO()
+        with patch.object(host.os, 'fsync', fsync), patch.object(sys, 'argv', args), redirect_stdout(output):
+            code = host.main()
+        self.assertEqual(code, 2); self.assertEqual(json.loads(output.getvalue())['status'], 'uncertain')
+        self.assertTrue(self.output.exists()); self.assertTrue(self.output.with_name(self.output.name+'.incomplete').exists())
+        raw = self.output.read_bytes(); self.assertEqual(raw[-36:], b'WQCE'+hashlib.sha256(raw[:-36]).digest())
 
 
 def native_candidate_interop(binary):

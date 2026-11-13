@@ -21,6 +21,10 @@ MAX_FILE = 8 * 1024 * 1024
 MAX_CHECKPOINTS = 512
 
 
+class BundleCommitUncertain(OSError):
+    """Complete output linked, but directory persistence/cleanup unconfirmed."""
+
+
 def pin(text, size):
     if not isinstance(text, str) or not re.fullmatch('[0-9a-f]{'+str(size*2)+'}', text) or not any(bytes.fromhex(text)):
         raise ValueError('INVALID_PIN')
@@ -129,13 +133,17 @@ def bundle(candidate, manifest_sha256, nonce, mac, firmware_elf_sha256, domain, 
                 stamp(candidate.lstat()) != stamp(before):
             raise ValueError('INPUT_CHANGED')
         os.link(temporary, output, follow_symlinks=False) # Atomic publish, no overwrite.
-        parent = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            os.fsync(parent)
-            temporary.unlink()
-            os.fsync(parent)
-        finally:
-            os.close(parent)
+            parent = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(parent)
+                temporary.unlink()
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+        except OSError as error:
+            # Never claim rollback or delete another link after publication.
+            raise BundleCommitUncertain('OUTPUT_DIRECTORY_PERSISTENCE_UNCERTAIN') from error
     return {'status': 'untrusted_candidate_stream_framed', 'files': len(rows),
             'payload_bytes': sum(row[3] for row in rows), 'installation_ready': False, 'repair_authorized': False}
 
@@ -159,6 +167,10 @@ def main():
     try:
         result = bundle(args.candidate, args.manifest_sha256, args.nonce, args.mac,
                         args.firmware_elf_sha256, args.domain, args.output)
+    except BundleCommitUncertain:
+        print(json.dumps({'status': 'uncertain', 'reason': 'OUTPUT_DIRECTORY_PERSISTENCE_UNCERTAIN',
+                          'installation_ready': False, 'repair_authorized': False}))
+        return 2
     except (OSError, ValueError, TypeError, KeyError, UnicodeError, RecursionError) as error:
         print(json.dumps({'status': 'failed', 'reason': str(error) if isinstance(error, ValueError) else 'LOCAL_IO_OR_VALIDATION',
                           'repair_authorized': False}))
