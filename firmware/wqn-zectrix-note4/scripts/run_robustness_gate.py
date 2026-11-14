@@ -27,6 +27,21 @@ class Case:
 
 def cases():
     result = []
+    result.append(Case('recovery_descriptor_source', 'R-08: actual native descriptor payload, full SID, bounded owner and independent backup admission',
+                       'runtime', ('test_recovery_descriptor_source.py',)))
+    for mutation in ('ignore-full-sid','ignore-header-sid','allow-future','payload-as-corrupt','ignore-semantics',
+                     'allow-unsupported-backup','ignore-hash','ignore-close','borrow-budget','borrow-descriptor-request','allocate-in-descriptor'):
+        result.append(Case(f'descriptor-source-{mutation}', 'R-08: CRC-valid unsupported shapes and SID collisions cannot authorize an old descriptor backup',
+                           'controls', ('test_recovery_descriptor_source.py','--mutation',mutation),r'^FAIL descriptor-source:',
+                           r'Recovery descriptor source: \d+ cases, \d+ checks, [1-9]\d* failures; frozen native producer/SDK CRC, VFS ports; NOT HIL'))
+    result.append(Case('recovery_local_state', 'R-08: original rolling window/immutable descriptor/facts/real pinned pack/native replay/NVS local consistency',
+                       'runtime', ('test_recovery_local_state.py',)))
+    for mutation in ('skip-original-policy','ignore-config','ignore-window','ignore-cursor','ignore-has-more',
+                     'relative-position','double-start-index','omit-descriptor-primary','borrow-pin','skip-descriptor-binding',
+                     'binding-borrow-budget','binding-allow-reentry','allocate-in-binding','skip-covered-membership','skip-pin-tail'):
+        result.append(Case(f'local-state-{mutation}', 'R-08: original source and all matching facts require exact descriptor binding without rewriting accepted identity',
+                           'controls', ('test_recovery_local_state.py','--mutation',mutation),r'^FAIL local-state:',
+                           r'Recovery local state: \d+ cases, \d+ checks, [1-9]\d* failures; production descriptor/source/content/replay, NVS/VFS ports; NOT HIL'))
     result.append(Case('recovery_content_state', 'R-08: actual original source/journal/pinned content membership before replay, all retained facts and post-content NVS checks',
                        'runtime', ('test_recovery_content_state.py',)))
     for mutation in ('skip-content-binding','omit-content-name','omit-candidates','only-current-partitions',

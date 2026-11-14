@@ -31,6 +31,14 @@ struct RecoveryMaterialPolicyProof {
 // checks it every <=64 inner iterations; recursive calls leave active proof.
 esp_err_t ValidateRecoveryWordMaterial(const BoundedWordSession&,const RecoveryJournal&,
     const RecoveryJournalReplayBudget&,RecoveryMaterialPolicyProof*);
+// Only for a descriptor-bound complete local segment: even checkpoint-covered
+// matching observations must name a member and checkpoint inside that segment.
+esp_err_t ValidateRecoveryLocalWordMaterial(const BoundedWordSession&,const RecoveryJournal&,
+    const RecoveryJournalReplayBudget&,RecoveryMaterialPolicyProof*);
 esp_err_t ValidateRecoveryNoteMaterial(const BoundedNoteSession&,const RecoveryJournal&,
     const RecoveryJournalReplayBudget&,RecoveryMaterialPolicyProof*);
+// Validate the ORIGINAL retained Word model before a descriptor can expand its
+// candidate window. Same strict session rules and cooperative budget; no
+// journal, allocation or model mutation. Does not validate observations.
+esp_err_t ValidateRecoveryWordSessionPolicy(const BoundedWordSession&,const RecoveryJournalReplayBudget&);
 } // namespace wqn::runtime

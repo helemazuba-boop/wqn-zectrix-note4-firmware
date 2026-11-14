@@ -201,9 +201,11 @@ void ContentMatrix(bool quick){
   for(unsigned point=1;point<=sha_points;++point){label="sha-"+std::to_string(point);ContentInit();fail_hash=point;ContentRun(ESP_FAIL);C(hash_calls>=point,"SHA failure boundary reached");}
  }
 }
+#ifndef WQN_RECOVERY_CONTENT_STATE_HELPERS_ONLY
 int main(int argc,char**){
  cJSON_Hooks hooks{JsonAllocate,std::free};cJSON_InitHooks(&hooks);
  for(bool domain:{true,false}){word=domain;ContentMatrix(argc>1);no.reset();}
  std::printf("Recovery content state: %u cases, %u checks, %u failures; production source/policy/pack/replay, NVS/VFS ports; NOT HIL\n",content_cases,checks,failures);
  return failures?1:0;
 }
+#endif

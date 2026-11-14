@@ -64,12 +64,12 @@ esp_err_t SaveWordSessionCursorNvs(const char*, const void*, size_t) { std::abor
             for name in ('kLocalDescriptorMagic', 'kLocalDescriptorVersion', 'kLocalDescriptorMaxFileBytes'))
         extra += '\n' + native.section(source, 'constexpr size_t kLocalDescriptorHeaderBytes =', '// Basename is')
         for marker in ('bool LocalDescriptorSemanticsValid(', 'esp_err_t EncodeLocalDescriptor('):
-            extra += '\n' + native.function(source, marker)
+            extra += '\n' + ('template<class Descriptor>\n' if marker.startswith('bool LocalDescriptorSemanticsValid(') else '') + native.function(source, marker)
         extra += '\n' + native.section(source, 'struct LocalDescriptorFields {', '// Read one descriptor file')
     records = native.section(source, '#pragma pack(push, 1)\nstruct SessionHeader {',
         '\n// Every public operation below' if word else '\n// Parsed journal cached')
     fixture = (ROOT/'scripts/testdata/outbox_checkpoint_codec.cpp').read_text()
-    parts = {'@@HEADER@@': '#include "'+('word_study_store.h' if word else 'note_store.h')+'"',
+    parts = {'@@HEADER@@': '#include "'+('word_study_store.h' if word else 'note_store.h')+'"\n#include "device_protocol/receipt_values.h"',
         '@@CONSTANTS@@': constants, '@@RECORDS@@': records, '@@CODEC@@': code,
         '@@DESCRIPTOR@@': extra, '@@DECLARATIONS@@': declarations, '@@DOMAIN@@': 'Word' if word else 'Note',
         '@@LOAD_SCOPE@@': ', false' if word else '',

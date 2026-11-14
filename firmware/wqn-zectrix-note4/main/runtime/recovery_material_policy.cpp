@@ -104,7 +104,7 @@ uint32_t SequenceHash(const RecoveryJournalRecord& row,RecoveryJournalDomain dom
 }
 template<class Source>
 esp_err_t Validate(const Source& source,const RecoveryJournal& journal,const RecoveryJournalReplayBudget& input,
-    RecoveryMaterialPolicyProof* proof,RecoveryJournalDomain domain){
+    RecoveryMaterialPolicyProof* proof,RecoveryJournalDomain domain,bool full_segment=false){
     if(!proof)return ESP_ERR_INVALID_ARG;
     if(g_validating.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;
     Release release;Budget budget{input};*proof={};
@@ -159,7 +159,7 @@ esp_err_t Validate(const Source& source,const RecoveryJournal& journal,const Rec
         if(!Equal(sid,View(r.session_id))){++proof->other_sessions;continue;}
         if(row.mode()!=static_cast<unsigned>(r.mode))return fail(ESP_ERR_INVALID_STATE,Failure::kModeMismatch);
         ++proof->matching;
-        if(seq<r.next_sequence){++proof->covered_older;continue;}
+        if(seq<r.next_sequence){++proof->covered_older;if(!full_segment)continue;}
         if(seq==kSafe)return fail(ESP_ERR_INVALID_STATE,Failure::kCheckpoint);
         bool member=false;
         for(const auto& item:r.items){
@@ -180,6 +180,17 @@ esp_err_t Validate(const Source& source,const RecoveryJournal& journal,const Rec
 }
 esp_err_t ValidateRecoveryWordMaterial(const BoundedWordSession& s,const RecoveryJournal& j,
     const RecoveryJournalReplayBudget& b,RecoveryMaterialPolicyProof* p){return Validate(s,j,b,p,RecoveryJournalDomain::kWord);}
+esp_err_t ValidateRecoveryLocalWordMaterial(const BoundedWordSession& s,const RecoveryJournal& j,
+    const RecoveryJournalReplayBudget& b,RecoveryMaterialPolicyProof* p){return Validate(s,j,b,p,RecoveryJournalDomain::kWord,true);}
 esp_err_t ValidateRecoveryNoteMaterial(const BoundedNoteSession& s,const RecoveryJournal& j,
     const RecoveryJournalReplayBudget& b,RecoveryMaterialPolicyProof* p){return Validate(s,j,b,p,RecoveryJournalDomain::kNote);}
+esp_err_t ValidateRecoveryWordSessionPolicy(const BoundedWordSession& s,const RecoveryJournalReplayBudget& input)
+{
+    if(g_validating.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;
+    Release release;Budget budget{input};
+    if(budget.value.deadline_us<=0)return ESP_ERR_INVALID_ARG;
+    auto error=budget.Check();if(error!=ESP_OK)return error;
+    error=Session(s,budget);if(error!=ESP_OK)return error;
+    return budget.Check();
+}
 } // namespace wqn::runtime

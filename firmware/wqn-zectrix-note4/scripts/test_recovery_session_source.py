@@ -28,7 +28,7 @@ MUTATIONS={
 }
 
 
-def build(directory,mutation,fixture=None,extra_sources=(),extra_wraps=()):
+def build(directory,mutation,fixture=None,extra_sources=(),extra_wraps=(),source_transform=None):
  sdk=Path(os.environ.get('IDF_PATH','/home/unknow/esp/esp-idf-v5.5'))
  headers={'sdkconfig.h':'#pragma once\n','esp_timer.h':'#pragma once\n#include <cstdint>\nint64_t esp_timer_get_time();\n',
   'esp_spiffs.h':'#pragma once\nbool esp_spiffs_mounted(const char*);\n',
@@ -40,12 +40,15 @@ def build(directory,mutation,fixture=None,extra_sources=(),extra_wraps=()):
  codecs=[]
  for stem,domain in [('word_study_store','Word'),('note_store','Note')]:
   word=domain=='Word';source=(ROOT/'main'/(stem+'.cpp')).read_text()
+  if source_transform:source=source_transform(stem,source)
   names=['kSessionMagic','kSessionSchemaVersion','kMaxSessionPayloadBytes','kMaxSessionCursorBytes']
+  if word:names+=['kLocalDescriptorMagic','kLocalDescriptorVersion','kLocalDescriptorMaxFileBytes','kLocalDescriptorHeaderBytes','kLocalDescriptorCrcOffset']
   if not word:names+=['kMaxSnapshot','kMaxSessionItems','kSessionPath','kSessionBackupPath']
   constants='\n'.join(re.search(r'^constexpr [^\n]+\b'+n+r'(?:\[\])? = [^\n]+;',source,re.M)[0] for n in names)
   parts=[function(source,'uint32_t Crc32('),
     section(source,'template <typename T>\nvoid AppendScalar(','\nesp_err_t AtomicWrite(')]
-  if word:parts.extend([function(source,'struct SessionPaths {')+';',function(source,'bool GetSessionPaths(')])
+  if word:parts.extend([function(source,'struct SessionPaths {')+';',function(source,'bool GetSessionPaths('),
+    function(source,'uint64_t ReadLe('),'template<class Descriptor>\n'+function(source,'bool LocalDescriptorSemanticsValid(')])
   # Include the ordinary production file reader as an independent parity check.
   parts.append(function(source,'esp_err_t LoadSessionFile('))
   exports='\n'.join(function(source,n) for n in [f'esp_err_t DecodeRetained{domain}SessionBytes(',
@@ -56,6 +59,7 @@ def build(directory,mutation,fixture=None,extra_sources=(),extra_wraps=()):
    if bounded.count(old)!=1:raise RuntimeError('bounded mutation boundary drift')
    bounded=bounded.replace(old,new)
   exports+='\n'+bounded
+  if word:exports+='\n'+'\n'.join(function(source,n) for n in ['esp_err_t DecodeBoundedWordDescriptorBytes(','esp_err_t ValidateBoundedWordDescriptor(','size_t RetainedWordDescriptorMaxBytes('])
   codec='''#include <algorithm>
 #include <array>
 #include <cerrno>
@@ -67,6 +71,8 @@ def build(directory,mutation,fixture=None,extra_sources=(),extra_wraps=()):
 #include "'''+stem+'''.h"
 #include "esp_rom_crc.h"
 #include "runtime/bounded_session.h"
+#include "runtime/bounded_word_descriptor.h"
+#include "device_protocol/receipt_values.h"
 namespace wqn {bool IsWordDeckScopeReady(){return true;} uint32_t GetDeckScopeGeneration(){return 7;}}
 #define ESP_LOGW(...) do {} while(false)
 namespace {
@@ -88,6 +94,7 @@ esp_err_t Ordinary{domain}ForTest(const char* path,Persisted{domain}Session* s){
    codec=codec.replace(old,new)
   f=directory/(domain+'.cpp');f.write_text(codec);codecs.append(str(f))
  runtime=(ROOT/'main/runtime/recovery_session_source.cpp').read_text()
+ if source_transform:runtime=source_transform('recovery_session_source',runtime)
  if mutation and MUTATIONS[mutation][0]=='runtime':
   _,old,new=MUTATIONS[mutation]
   if runtime.count(old)!=1:raise RuntimeError('runtime mutation boundary drift')
@@ -96,7 +103,7 @@ esp_err_t Ordinary{domain}ForTest(const char* path,Persisted{domain}Session* s){
  flags=['-O1','-g','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-sanitize-recover=all','-fno-omit-frame-pointer','-fno-pie']
  subprocess.run(['gcc',*flags,'-I'+str(sdk/'components/esp_rom/include'),'-c',str(sdk/'components/esp_rom/linux/esp_rom_crc.c'),'-o',str(directory/'crc.o')],check=True,timeout=30)
  binary=directory/'native'
- subprocess.run(['g++','-std=c++17',*flags,'-no-pie','-DWQN_WORD_STUDY_SCHEMA_SHA256="host"','-DWQN_NOTE_STUDY_SCHEMA_SHA256="host"','-DWQN_DEVICE_CONTROL_SCHEMA_SHA256="host"',
+ subprocess.run(['g++','-std=c++17',*flags,'-no-pie','-DWQN_WORD_STUDY_SCHEMA_SHA256="host"','-DWQN_NOTE_STUDY_SCHEMA_SHA256="host"','-DWQN_DEVICE_CONTROL_SCHEMA_SHA256="host"','-DWQN_PROBLEM_STUDY_SCHEMA_SHA256="host"',
   '-I'+str(directory),'-I'+str(ROOT/'main'),'-I'+str(ROOT/'components/device_protocol/include'),'-I'+str(sdk/'components/esp_common/include'),'-I'+str(sdk/'components/esp_rom/include'),
   *codecs,str(directory/'runtime.cpp'),str(fixture or ROOT/'scripts/testdata/recovery_session_source.cpp'),*[str(p) for p in extra_sources],str(ROOT/'scripts/testdata/session_allocation_monitor.cpp'),str(directory/'crc.o'),'-lcrypto','-o',str(binary),
   *['-Wl,--wrap='+n for n in ['open','read','__read_chk','fstat','stat','close',*extra_wraps]]],check=True,timeout=90)

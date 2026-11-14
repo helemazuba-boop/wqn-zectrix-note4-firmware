@@ -40,6 +40,7 @@ inline const char* esp_err_to_name(esp_err_t){return "stub";}
 #include <cstdlib>
 #define MALLOC_CAP_SPIRAM 1
 #define MALLOC_CAP_INTERNAL 2
+#define MALLOC_CAP_8BIT 4
 inline void* heap_caps_malloc(size_t n, int){return malloc(n);}
 inline void heap_caps_free(void* p){free(p);}
 inline size_t heap_caps_get_free_size(int){return 1u<<20;}
@@ -229,6 +230,7 @@ const char* CandidatePolicyVersionName(Ordering o){
             gpp, '-std=c++17', '-Wall', '-Wextra', '-Werror',
             '-include', str(d / 'wqn_macros.h'),
             '-I' + str(d), '-I' + str(root / 'main'),
+            '-I' + str(root/'components/device_protocol/include'),
             '-DWQN_WORD_STUDY_SCHEMA_SHA256="host-fixture"',
             '-DWQN_DEVICE_CONTROL_SCHEMA_SHA256="host-fixture"',
             '-DWORD_LOCAL_DESCRIPTOR_HOST_SEAM',

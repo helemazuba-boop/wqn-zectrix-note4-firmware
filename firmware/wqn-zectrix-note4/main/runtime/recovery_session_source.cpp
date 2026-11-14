@@ -1,4 +1,5 @@
 #include "runtime/recovery_session_source.h"
+#include "runtime/recovery_descriptor_source.h"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -162,5 +163,28 @@ esp_err_t ReadRecoveryNoteSessionOnOwner(const RecoverySessionSourceRequest& req
 {
     return Run(request, budget, session, proof, 2, RetainedNoteSessionMaxBytes(),
         RetainedNoteSessionPath(false), RetainedNoteSessionPath(true), DecodeBoundedRetainedNoteSessionBytes);
+}
+esp_err_t ReadRecoveryWordDescriptorOnOwner(const RecoveryDescriptorSourceRequest& request,
+    const RecoverySessionSourceBudget& budget,BoundedWordDescriptorOwner* output,RecoverySessionSourceProof* proof)
+{
+    if(!output||!proof)return ESP_ERR_INVALID_ARG;
+    const auto retained=request;
+    const std::string_view sid(retained.session_id.data(),36);
+    const bool valid=retained.session_id[36]==0&&Uuid(sid)&&(retained.mode==0||retained.mode==5)&&retained.pin.expected_bytes>=61;
+    char primary[40]="/storage/wl",backup[40]="/storage/wl";
+    if(valid){
+        size_t at=11;
+        for(char c:sid){if(c!='-'&&at<35)primary[at]=backup[at]=c,++at;}
+        std::memcpy(primary+35,".v1",4);std::memcpy(backup+35,".bak",5);
+    }
+    const RecoverySessionSourceRequest pin{retained.mode,retained.pin.backup,retained.pin.expected_bytes,retained.pin.expected_sha256};
+    BoundedWordDescriptorOwner candidate;
+    const auto error=Run(pin,budget,&candidate,proof,7,RetainedWordDescriptorMaxBytes(),
+        valid?primary:nullptr,valid?backup:nullptr,DecodeBoundedWordDescriptorBytes);
+    if(error!=ESP_OK)return error;
+    if(storage_codec::View(candidate->remote.session_id)!=sid){
+        proof->source_bytes_decoded=false;return proof->error=ESP_ERR_INVALID_STATE;
+    }
+    *output=std::move(candidate);return ESP_OK;
 }
 } // namespace wqn::runtime

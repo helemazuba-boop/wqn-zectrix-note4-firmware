@@ -3,6 +3,8 @@
 #include "runtime/recovery_word_context.h"
 #include "runtime/recovery_material_policy.h"
 #include "runtime/recovery_content_binding.h"
+#include "runtime/recovery_descriptor_source.h"
+#include "runtime/recovery_descriptor_binding.h"
 
 namespace wqn::runtime {
 struct RecoveryNativeStateRequest {
@@ -24,12 +26,16 @@ struct RecoveryNativeState {
     RecoveryJournalReplayProof replay;
     RecoveryMaterialPolicyProof material_policy;
     RecoveryContentBindingProof content_binding;
+    BoundedWordDescriptorOwner descriptor;
+    RecoverySessionSourceProof descriptor_source;
+    RecoveryDescriptorBindingProof descriptor_binding;
 };
 struct RecoveryNativeStateDeleter { void operator()(RecoveryNativeState*) const; };
 using RecoveryNativeStateOwner=std::unique_ptr<RecoveryNativeState,RecoveryNativeStateDeleter>;
 struct RecoveryNativeStateProof {
     esp_err_t error=ESP_FAIL;
     bool native_state_complete=false, contexts_rechecked=false, content_source_complete=false;
+    bool local_descriptor_complete=false;
     std::array<uint8_t,32> fingerprint{};
 };
 // Caller holds one StorageService transaction in recovery mode. Actual pinned
@@ -59,5 +65,16 @@ esp_err_t ReadRecoveryNativeStateOnOwner(const RecoveryNativeStateRequest&,
 // entry proves historical registry pack_revision, descriptor/round eligibility,
 // authenticated actor/receipts or full repair admission/installation authority.
 esp_err_t ReadRecoveryContentStateOnOwner(const RecoveryNativeStateRequest&,
+    const RecoverySessionSourceBudget&,RecoveryNativeStateOwner*,RecoveryNativeStateProof*);
+// Local-claim prerequisite, Word modes 0/5 only. Derives the FULL descriptor SID
+// from the actual pinned source, binds its original window/config to the
+// pinned descriptor, expands an internal full-segment replay view, then checks
+// ALL retained facts, actual pack members, native replay and NVS again. The
+// fingerprint also covers descriptor primary/selected observations and window
+// mapping. All four flags are required. This entry is not an origin selector
+// or complete admission: canonical content order/total, immutable shuffle
+// eligibility/round, independent actor/origin/READY pins/receipts, post-network
+// recheck, UI-sized checkpoint construction and repair authority remain due.
+esp_err_t ReadRecoveryLocalWordStateOnOwner(const RecoveryNativeStateRequest&,const RecoveryDescriptorPin&,
     const RecoverySessionSourceBudget&,RecoveryNativeStateOwner*,RecoveryNativeStateProof*);
 } // namespace wqn::runtime

@@ -1,5 +1,7 @@
 #include "word_study_store.h"
 #include "runtime/bounded_word_session.h"
+#include "runtime/bounded_word_descriptor.h"
+#include "device_protocol/receipt_values.h"
 #include <new>
 #include "word_local_session.h"
 
@@ -2694,15 +2696,16 @@ esp_err_t WriteEligibilityRaw(const wqn::LocalWordEligibility& e)
 
 // Full descriptor validation shared by save and load.  Independent of I/O so a
 // corrupt/oversized/duplicate descriptor can never be published or recovered.
-bool LocalDescriptorSemanticsValid(
-    const wqn::LocalWordSessionDescriptor& descriptor)
+template<class Descriptor>
+bool LocalDescriptorSemanticsValid(const Descriptor& descriptor)
 {
     const auto& s = descriptor.session;
     const auto& r = s.remote;
     using namespace wqn::protocol::word_study_v1;
+    const auto seed=wqn::storage_codec::View(r.seed);
     const auto uuid = [](const char* v) {
         return v[36] == '\0' && std::memchr(v, '\0', 36) == nullptr &&
-            wqn::IsValidLocalSessionUuid(std::string(v, 36));
+            wqn::protocol::outbox::values::Uuid(std::string_view(v,36));
     };
     if (!s.active || s.paused || s.position != 0 ||
         s.phase != wqn::WordPresentationPhase::kFront ||
@@ -2711,15 +2714,17 @@ bool LocalDescriptorSemanticsValid(
         r.next_sequence != 0 || r.progress_revision > wqn::protocol::v3::kMaxSafeJsonInteger || r.has_more ||
         !r.cursor.empty() || r.optional_count < 1 || r.optional_count > 500 ||
         r.seed.empty() || r.seed.size() > 64 ||
-        !std::all_of(r.seed.begin(), r.seed.end(), [](unsigned char c) {
+        !std::all_of(seed.begin(), seed.end(), [](unsigned char c) {
             return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                 (c >= '0' && c <= '9') || c == '-' || c == '_';
-        }) || !wqn::IsValidLocalSessionUuid(r.session_id) ||
+        }) || !wqn::protocol::outbox::values::Uuid(wqn::storage_codec::View(r.session_id)) ||
         descriptor.total_count > 10000 || descriptor.total_count <= s.start_index ||
         r.items.empty() || r.items.size() > kMaxSessionItems ||
         r.items.size() > descriptor.total_count - s.start_index ||
         r.deck_ids.empty() || r.deck_ids.size() > kMaxDecks ||
-        r.deck_ids.size() != r.snapshot.size()) return false;
+        r.deck_ids.size() != r.snapshot.size() ||
+        !wqn::storage_codec::Complete(r.items) || !wqn::storage_codec::Complete(r.deck_ids) ||
+        !wqn::storage_codec::Complete(r.snapshot)) return false;
     for (size_t i = 0; i < r.deck_ids.size(); ++i) {
         const auto& snap = r.snapshot[i];
         if (!uuid(r.deck_ids[i].value) || !uuid(snap.deck_id) ||
@@ -3331,6 +3336,36 @@ size_t RetainedWordSessionMaxBytes()
 {
     return sizeof(SessionHeader) + kMaxSessionPayloadBytes;
 }
+
+esp_err_t DecodeBoundedWordDescriptorBytes(const uint8_t* bytes,size_t size,BoundedWordDescriptor* output)
+{
+    if(!bytes||!output)return ESP_ERR_INVALID_ARG;
+    if(size<kLocalDescriptorHeaderBytes||size>kLocalDescriptorMaxFileBytes)return ESP_ERR_INVALID_SIZE;
+    if(ReadLe(bytes,4)!=kLocalDescriptorMagic||ReadLe(bytes+4,2)!=kLocalDescriptorVersion||ReadLe(bytes+6,2)!=0)
+        return ESP_ERR_INVALID_STATE;
+    if(Crc32(bytes,kLocalDescriptorCrcOffset)!=ReadLe(bytes+kLocalDescriptorCrcOffset,4))return ESP_ERR_INVALID_CRC;
+    const uint32_t length=ReadLe(bytes+8,4);
+    if(length>kMaxSessionPayloadBytes||length!=size-kLocalDescriptorHeaderBytes)return ESP_ERR_INVALID_SIZE;
+    const auto* payload=bytes+kLocalDescriptorHeaderBytes;
+    if(Crc32(payload,length)!=ReadLe(bytes+12,4))return ESP_ERR_INVALID_CRC;
+    const char* sid=reinterpret_cast<const char*>(bytes+20);
+    if(sid[36]!=0||!protocol::outbox::values::Uuid(std::string_view(sid,36)))return ESP_ERR_INVALID_STATE;
+    new(output) BoundedWordDescriptor{};
+    // A complete CRC-valid payload that this reader cannot represent is held,
+    // never used as permission to choose an older descriptor backup.
+    if(!DecodeSessionPayloadInto(payload,length,output))return ESP_ERR_INVALID_STATE;
+    storage_codec::Comparator canonical(payload,length);
+    if(!EncodeSessionInto(*output,&canonical)||!canonical.matches())return ESP_ERR_INVALID_STATE;
+    output->total_count=ReadLe(bytes+16,4);
+    if(storage_codec::View(output->remote.session_id)!=std::string_view(sid,36))return ESP_ERR_INVALID_STATE;
+    return ValidateBoundedWordDescriptor(*output);
+}
+esp_err_t ValidateBoundedWordDescriptor(const BoundedWordDescriptor& descriptor)
+{
+    struct View {const BoundedWordSession& session;uint32_t total_count;};
+    return LocalDescriptorSemanticsValid(View{descriptor,descriptor.total_count})?ESP_OK:ESP_ERR_INVALID_STATE;
+}
+size_t RetainedWordDescriptorMaxBytes(){return kLocalDescriptorMaxFileBytes;}
 
 const char* RetainedWordSessionPath(protocol::word_study_v1::Mode mode, bool backup)
 {
