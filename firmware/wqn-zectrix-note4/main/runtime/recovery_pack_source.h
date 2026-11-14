@@ -31,6 +31,9 @@ struct RecoveryPackIndex {
     RecoveryPackEntry* entries=nullptr;
     uint16_t* id_index=nullptr;
     const RecoveryPackEntry* Find(std::string_view id) const;
+    // Logical UUID hit for detecting aliases, never permission to substitute
+    // ID bytes. Membership callers must still require exact original bytes.
+    const RecoveryPackEntry* FindUuid(std::string_view id) const;
 };
 struct RecoveryPackIndexDeleter {void operator()(RecoveryPackIndex*) const;};
 using RecoveryPackIndexOwner=std::unique_ptr<RecoveryPackIndex,RecoveryPackIndexDeleter>;

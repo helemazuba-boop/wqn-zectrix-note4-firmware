@@ -27,6 +27,15 @@ class Case:
 
 def cases():
     result = []
+    result.append(Case('recovery_content_state', 'R-08: actual original source/journal/pinned content membership before replay, all retained facts and post-content NVS checks',
+                       'runtime', ('test_recovery_content_state.py',)))
+    for mutation in ('skip-content-binding','omit-content-name','omit-candidates','only-current-partitions',
+                     'skip-covered-facts','allow-uuid-alias','ignore-candidate-scope','allow-cross-pack-duplicates',
+                     'ignore-missing-reference','borrow-request','borrow-budget','allow-reentry','allocate-in-binding',
+                     'binding-borrow-budget','binding-allow-reentry'):
+        result.append(Case(f'content-state-{mutation}', 'R-08: no candidate/covered fact/alias/ambiguous scope or source identity may bypass actual content binding',
+                           'controls', ('test_recovery_content_state.py','--mutation',mutation),r'^FAIL (?:content|native)-state:',
+                           r'Recovery content state: \d+ cases, \d+ checks, [1-9]\d* failures; production source/policy/pack/replay, NVS/VFS ports; NOT HIL'))
     result.append(Case('recovery_pack_source', 'R-08: actual read-only managed pack files, complete SHA, bounded native members, every allocation/hash fault and original-byte retention',
                        'runtime', ('test_recovery_pack_source.py',)))
     for mutation in ('prefix-shadows-valid','skip-final-hash','ignore-close','skip-count','skip-lexemes',
@@ -70,7 +79,8 @@ def cases():
     result.append(Case('recovery_journal_source', 'R-08: actual read-only owner journal source, complete SHA, primary precedence and failure preservation',
                        'runtime', ('test_recovery_journal.py','--source')))
     for mutation in ('ignore-source-pin','allow-io-backup','borrow-source-request','borrow-source-budget',
-                     'ignore-close','allow-future-backup','ignore-owner','allow-source-reentry'):
+                     'ignore-close','allow-future-backup','ignore-owner','allow-source-reentry','allow-capacity-backup',
+                     'ignore-suspended-capacity'):
         result.append(Case(f'journal-source-{mutation}', 'R-08: caller, I/O, future format, source identity and owner failures cannot admit a backup or publish',
                            'controls', ('test_recovery_journal.py','--source','--mutation',mutation),r'^FAIL bounded-journal:',
                            r'Recovery journal source: \d+ cases, \d+ checks, [1-9]\d* failures; production reader/SDK; NOT HIL'))

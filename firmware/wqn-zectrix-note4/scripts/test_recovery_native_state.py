@@ -17,7 +17,7 @@ MUTATIONS={
  'skip-material-policy':('error=word?ValidateRecoveryWordMaterial(*s.word,s.journal,replay_budget,&s.material_policy):\n        ValidateRecoveryNoteMaterial(*s.note,s.journal,replay_budget,&s.material_policy);\n    if(error!=ESP_OK)return fail(error);\n    if(!s.material_policy.session_policy_complete || !s.material_policy.observation_policy_complete)return fail(ESP_ERR_INVALID_STATE);','s.material_policy.session_policy_complete=s.material_policy.observation_policy_complete=true;'),
 }
 
-def build_joint(folder,mutation=None,fixture_source=None,transforms=None):
+def build_joint(folder,mutation=None,fixture_source=None,transforms=None,port_transform=None,extra_wraps=()):
  data=ROOT/'scripts/testdata';meta=json.loads((data/'journal_native_baseline.json').read_text());oracle=[]
  assert meta['commit']=='b3ce42a7e9f4601675ff6d4a640bd3ec78687530'
  for name,pin in meta['dependencies'].items():
@@ -32,7 +32,7 @@ def build_joint(folder,mutation=None,fixture_source=None,transforms=None):
   oracle.append(path)
  sources=[]
  (folder/'journal_native_oracle.h').write_text((data/'journal_native_oracle.h').read_text())
- for name in ['recovery_native_state','recovery_journal','recovery_journal_source','recovery_word_context','recovery_material_policy']:
+ for name in ['recovery_native_state','recovery_journal','recovery_journal_source','recovery_word_context','recovery_material_policy','recovery_pack_source','recovery_content_binding']:
   text=(ROOT/'main/runtime'/(name+'.cpp')).read_text()
   if transforms:text=transforms(name,text)
   if name=='recovery_native_state' and mutation:
@@ -54,9 +54,13 @@ namespace {
  old='Test(path==primary||path==backup,"only fixed primary/backup paths");'
  assert fixture.count(old)==1
  fixture=fixture.replace(old,'Test(path==primary||path==backup||std::strcmp(path,"/storage/wout.v1")==0||std::strcmp(path,"/storage/wout.bak")==0||std::strcmp(path,"/storage/nout.v1")==0||std::strcmp(path,"/storage/nout.bak")==0,"only fixed joint primary/backup paths");')
- (folder/'source_ports.cpp').write_text(fixture)
+ (folder/'source_ports.cpp').write_text(port_transform(fixture) if port_transform else fixture)
  fixture=folder/'fixture.cpp';fixture.write_text(fixture_source or (data/'recovery_native_state.cpp').read_text())
- return build(folder,None,fixture,[*sources,*oracle])
+ # Content binding uses the actual SDK DOM parser even when a particular
+ # fixture exercises only the existing material/native-only entry.
+ cjson=sdk/'components/json/cJSON';(folder/'cJSON.h').write_bytes((cjson/'cJSON.h').read_bytes())
+ subprocess.run(['gcc','-std=c11','-O1','-g','-fsanitize=address,undefined','-fno-sanitize-recover=all','-fno-pie','-c',str(cjson/'cJSON.c'),'-o',str(folder/'json.o')],check=True,timeout=30)
+ return build(folder,None,fixture,[*sources,*oracle,folder/'json.o'],extra_wraps=extra_wraps)
 
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('--mutation',choices=MUTATIONS);args=p.parse_args()

@@ -218,6 +218,7 @@ int main(int argc,char** argv){
             if(word)Expect(std::strcmp(row.word.data(),"apple")==0,"native spelling retained");
         }
         Expect(output->Find("ABCDEFAB-ABCD-ABCD-ABCD-ABCDEFABCDEF")==nullptr,"no UUID alias substitution");
+        if(count)Expect(output->FindUuid("ABCDEFAB-ABCD-ABCD-ABCD-ABCDEFABCDEF")==output->entries,"logical lookup exposes alias for explicit rejection");
         Expect(output->Find("invalid")==nullptr,"invalid lookup held");
         const bool aliases=scenario=="identical-aliases"||scenario=="reverse-aliases";
         const bool prefixes=scenario=="prefix-candidates"||scenario=="reverse-candidates";

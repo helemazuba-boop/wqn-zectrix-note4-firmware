@@ -47,6 +47,19 @@ esp_err_t Fingerprint(const RecoveryNativeState& state,uint8_t mode,bool recheck
         const auto& w=rechecked?state.rechecked_word_context:state.word_context;
         bytes(w.fingerprint.data(),w.fingerprint.size());
     }
+    if(state.content_binding.content_complete){
+        constexpr char content_tag[]="WQN-R08-CONTENT-1";bytes(content_tag,sizeof(content_tag)-1);
+        const auto& content=state.content_binding;
+        number(content.pack_count);number(content.candidates);number(content.source_observations);
+        number(content.matching);number(content.other_sessions);
+        for(size_t i=0;i<content.pack_count;++i){
+            const auto& pack=content.packs[i];const auto& request=pack.requested_content;
+            number(static_cast<uint8_t>(request.domain));bytes(request.scope_id.data(),request.scope_id.size());
+            number(request.content_revision);number(pack.session_pack_revision);bytes(request.sha256.data(),request.sha256.size());
+            bytes(pack.source.selected_basename.data(),pack.source.selected_basename.size());
+            number(pack.source.bytes);bytes(pack.source.sha256.data(),pack.source.sha256.size());number(pack.entry_count);
+        }
+    }
     if(error==0)error=mbedtls_sha256_finish(&hash,result->data());
     mbedtls_sha256_free(&hash);return error==0?ESP_OK:ESP_FAIL;
 }
@@ -62,13 +75,13 @@ esp_err_t Context(bool word,StorageRecoveryDomainContext* context) {
 void RecoveryNativeStateDeleter::operator()(RecoveryNativeState* p) const {
     if(p){p->~RecoveryNativeState();heap_caps_free(p);}
 }
-esp_err_t ReadRecoveryNativeStateOnOwner(const RecoveryNativeStateRequest& request,
-    const RecoverySessionSourceBudget& budget,RecoveryNativeStateOwner* output,RecoveryNativeStateProof* proof) {
+static esp_err_t ReadStateOnOwner(const RecoveryNativeStateRequest& request,
+    const RecoverySessionSourceBudget& budget,RecoveryNativeStateOwner* output,RecoveryNativeStateProof* proof,bool verify_content) {
     if(!output || !proof)return ESP_ERR_INVALID_ARG;
     if(g_reading.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;
     Release release;const auto retained=request;const auto retained_budget=budget;
     *proof={};const auto fail=[&](esp_err_t e){
-        proof->native_state_complete=proof->contexts_rechecked=false;proof->fingerprint={};return proof->error=e;
+        proof->native_state_complete=proof->contexts_rechecked=proof->content_source_complete=false;proof->fingerprint={};return proof->error=e;
     };
     const bool word=retained.domain==RecoveryJournalDomain::kWord;
     if((!word && retained.domain!=RecoveryJournalDomain::kNote) || retained.journal.domain!=retained.domain ||
@@ -107,6 +120,12 @@ esp_err_t ReadRecoveryNativeStateOnOwner(const RecoveryNativeStateRequest& reque
         ValidateRecoveryNoteMaterial(*s.note,s.journal,replay_budget,&s.material_policy);
     if(error!=ESP_OK)return fail(error);
     if(!s.material_policy.session_policy_complete || !s.material_policy.observation_policy_complete)return fail(ESP_ERR_INVALID_STATE);
+    if(verify_content){
+        error=word?BindRecoveryWordContentOnOwner(*s.word,s.journal,retained_budget,&s.content_binding):
+            BindRecoveryNoteContentOnOwner(*s.note,s.journal,retained_budget,&s.content_binding);
+        if(error!=ESP_OK)return fail(error);
+        if(!s.content_binding.content_complete)return fail(ESP_ERR_INVALID_STATE);
+    }
     if(word){
         BoundedWordSessionOwner replayed;
         error=ReplayRecoveryWordJournal(s.journal,*s.word,replay_budget,&replayed,&s.replay);
@@ -134,6 +153,11 @@ esp_err_t ReadRecoveryNativeStateOnOwner(const RecoveryNativeStateRequest& reque
     if(before!=after)return fail(ESP_ERR_INVALID_STATE);
     error=Check(retained_budget);if(error!=ESP_OK)return fail(error);
     *output=std::move(candidate);proof->fingerprint=before;
+    proof->content_source_complete=verify_content;
     proof->contexts_rechecked=proof->native_state_complete=true;return proof->error=ESP_OK;
 }
+esp_err_t ReadRecoveryNativeStateOnOwner(const RecoveryNativeStateRequest& r,const RecoverySessionSourceBudget& b,
+    RecoveryNativeStateOwner* o,RecoveryNativeStateProof* p){return ReadStateOnOwner(r,b,o,p,false);}
+esp_err_t ReadRecoveryContentStateOnOwner(const RecoveryNativeStateRequest& r,const RecoverySessionSourceBudget& b,
+    RecoveryNativeStateOwner* o,RecoveryNativeStateProof* p){return ReadStateOnOwner(r,b,o,p,true);}
 } // namespace wqn::runtime

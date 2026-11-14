@@ -228,10 +228,14 @@ esp_err_t Read(const char* path,const RecoverySessionSourceBudget& budget,
 }
 void RecoveryPackIndexDeleter::operator()(RecoveryPackIndex* p) const {if(p){heap_caps_free(p->workspace);p->~RecoveryPackIndex();heap_caps_free(p);}}
 const RecoveryPackEntry* RecoveryPackIndex::Find(std::string_view id) const {
+    const auto* entry=FindUuid(id);
+    return entry && id==entry->id.data()?entry:nullptr;
+}
+const RecoveryPackEntry* RecoveryPackIndex::FindUuid(std::string_view id) const {
     if(!hash_capacity || !protocol::outbox::values::Uuid(id))return nullptr;
     size_t slot=IdHash(id)&(hash_capacity-1);
-    for(size_t probes=0;probes<hash_capacity;++probes){const auto at=id_index[slot];if(!at)return nullptr;if(id==entries[at-1].id.data())return entries+at-1;slot=(slot+1)&(hash_capacity-1);}
-    return nullptr; // Preserve exact ID bytes; do not normalize an alias.
+    for(size_t probes=0;probes<hash_capacity;++probes){const auto at=id_index[slot];if(!at)return nullptr;if(protocol::outbox::values::SameUuid(id,entries[at-1].id.data()))return entries+at-1;slot=(slot+1)&(hash_capacity-1);}
+    return nullptr;
 }
 esp_err_t ReadRecoveryPackOnOwner(const RecoveryPackSourceRequest& request,const RecoverySessionSourceBudget& budget,
     RecoveryPackIndexOwner* output,RecoveryPackSourceProof* proof){
