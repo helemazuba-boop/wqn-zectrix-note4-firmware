@@ -71,7 +71,18 @@ esp_err_t Read(const char* path,RecoveryJournalDomain domain,const RecoverySessi
         }
         offset+=got;
     }
-    if(decode==ESP_OK)decode=used?ESP_ERR_INVALID_SIZE:parsed.Finish();
+    if(decode==ESP_OK){
+        if(used)decode=ESP_ERR_INVALID_SIZE;
+        else{
+            decode=parsed.Finish();
+            // Complete canonical rows exceeding this runtime's live capacity
+            // are unsupported material, not corrupt bytes authorizing backup.
+            // Preserve the native decoder's size result for its other callers.
+            const auto& summary=parsed.summary();
+            const size_t live_capacity=domain==RecoveryJournalDomain::kWord?kWordObservationOutboxCapacity:kNoteObservationOutboxCapacity;
+            if(decode==ESP_ERR_INVALID_SIZE&&summary.pending+summary.suspended>live_capacity)decode=ESP_ERR_INVALID_STATE;
+        }
+    }
     struct stat after{},named{};
     if(fstat(file.fd,&after)!=0||stat(path,&named)!=0||!Same(before,after)||!Same(before,named))return fail(ESP_FAIL);
     if(!file.Close())return fail(ESP_FAIL);

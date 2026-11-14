@@ -21,6 +21,8 @@ MUTATIONS={
  'allow-future-backup':('journal','if(Number(p+4,2)>1)return ESP_ERR_INVALID_STATE;','/* wrong: a future format can masquerade as corrupt */',1),
  'ignore-owner':('source','if(!services::IsStorageServiceTask())return fail(ESP_ERR_INVALID_STATE);','if(false&&!services::IsStorageServiceTask())return fail(ESP_ERR_INVALID_STATE);',1),
  'allow-source-reentry':('source','if(g_reading.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;','if(false&&g_reading.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;',1),
+ 'allow-capacity-backup':('source','if(decode==ESP_ERR_INVALID_SIZE&&summary.pending+summary.suspended>live_capacity)','if(false&&decode==ESP_ERR_INVALID_SIZE&&summary.pending+summary.suspended>live_capacity)',1),
+ 'ignore-suspended-capacity':('source','summary.pending+summary.suspended>live_capacity','summary.pending>live_capacity',1),
 }
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('--mutation',choices=MUTATIONS);p.add_argument('--source',action='store_true');args=p.parse_args()

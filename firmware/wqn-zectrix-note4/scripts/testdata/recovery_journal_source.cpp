@@ -81,6 +81,15 @@ void SourceCases(){
  label=prefix+"wrong-size";Init(good);++jr.expected_bytes;SourceRun(ESP_ERR_INVALID_CRC);
  label=prefix+"partial-native-tail";Init(good);files[primary].push_back(1);jr.expected_bytes=files[primary].size();jr.expected_sha256=Digest(files[primary]);SourceRun(ESP_ERR_INVALID_SIZE);J(jp.primary.bytes_read,"partial tail remains full raw source proof");
  label=prefix+"cap";Init(good,true);files[primary].resize((word?kRecoveryWordRecordBytes:kRecoveryNoteRecordBytes)*kRecoveryJournalMaxRecords+1);SourceRun(ESP_ERR_INVALID_SIZE);
+ Bytes over_capacity;const unsigned live_capacity=word?kWordObservationOutboxCapacity:kNoteObservationOutboxCapacity;
+ for(unsigned i=0;i<=live_capacity;++i)Append(over_capacity,Row(i,1,0,i,1));
+ for(bool parked:{false,true})for(bool use_backup:{false,true}){
+  auto held=over_capacity;if(parked)Append(held,Row(0,3,0,0,0));
+  label=prefix+(use_backup?"canonical-over-capacity-holds-backup":"canonical-over-capacity-held")+(parked?"-including-suspended":"");Init(good,use_backup);files[primary]=held;
+  if(!use_backup){jr.expected_bytes=held.size();jr.expected_sha256=Digest(held);}
+  SourceRun(ESP_ERR_INVALID_STATE);
+  J(jp.primary.bytes_read&&jp.primary.read_error==ESP_OK&&jp.primary.decode_error==ESP_ERR_INVALID_STATE&&jp.primary.sha256==Digest(held),"complete unsupported-capacity primary is preserved and hashed, never corruption permission");
+ }
  for(const auto& entry:std::vector<std::pair<std::string,int>>{{"stat-error",ESP_FAIL},{"directory",ESP_ERR_INVALID_SIZE},{"open-error",ESP_FAIL},{"open-oom",ESP_ERR_NO_MEM},{"disappear-open",ESP_FAIL},{"fstat-error",ESP_FAIL},{"opened-drift",ESP_FAIL},{"fd-drift",ESP_FAIL},{"named-drift",ESP_FAIL},{"disappear-named",ESP_FAIL},{"read-error",ESP_FAIL},{"tail-error",ESP_FAIL},{"early-zero",ESP_FAIL},{"extra-byte",ESP_FAIL},{"close-error",ESP_FAIL},{"always-eintr",ESP_ERR_TIMEOUT},{"deadline-read",ESP_ERR_TIMEOUT},{"cancel-read",ESP_ERR_INVALID_STATE},{"deadline-sha",ESP_ERR_TIMEOUT},{"cancel-sha",ESP_ERR_INVALID_STATE},{"oom",ESP_ERR_NO_MEM}}){
   for(unsigned lane=0;lane<3;++lane){
    label=prefix+entry.first+"/"+std::to_string(lane);Init(good,lane!=0);fault=entry.first;
