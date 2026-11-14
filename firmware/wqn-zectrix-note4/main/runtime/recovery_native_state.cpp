@@ -103,6 +103,10 @@ esp_err_t ReadRecoveryNativeStateOnOwner(const RecoveryNativeStateRequest& reque
     if(error!=ESP_OK)return fail(error);
     if(!s.journal_source.source_bytes_decoded || !s.journal.complete())return fail(ESP_ERR_INVALID_STATE);
     const RecoveryJournalReplayBudget replay_budget{retained_budget.deadline_us,retained_budget.cancelled,retained_budget.context};
+    error=word?ValidateRecoveryWordMaterial(*s.word,s.journal,replay_budget,&s.material_policy):
+        ValidateRecoveryNoteMaterial(*s.note,s.journal,replay_budget,&s.material_policy);
+    if(error!=ESP_OK)return fail(error);
+    if(!s.material_policy.session_policy_complete || !s.material_policy.observation_policy_complete)return fail(ESP_ERR_INVALID_STATE);
     if(word){
         BoundedWordSessionOwner replayed;
         error=ReplayRecoveryWordJournal(s.journal,*s.word,replay_budget,&replayed,&s.replay);

@@ -1,10 +1,32 @@
 #define main UnusedSourceMain
 #define Run UnusedSourceRun
+#define Good LegacySourceGood
 #include "source_ports.cpp"
+#undef Good
 #undef Run
 #undef main
 #include "runtime/recovery_native_state.h"
 #include "journal_native_oracle.h"
+
+// The source-reader oracle deliberately accepts wider native values. This
+// joint fixture supplies actual repair-policy shapes without changing it.
+Bytes Good(unsigned mode,unsigned count=1){
+ const auto raw=LegacySourceGood(mode,count);
+ if(word){PersistedWordSession s;
+  if(DecodeRetainedWordSessionBytes(raw.data(),raw.size(),&s)!=ESP_OK)std::abort();
+  s.remote.ordering=static_cast<protocol::word_study_v1::Ordering>(mode);
+  s.remote.purpose=mode==2?protocol::word_study_v1::Purpose::kLookup:protocol::word_study_v1::Purpose::kStudy;
+  StoredWordPackSnapshot pin;std::strcpy(pin.deck_id,s.remote.deck_ids[0].value);pin.pack_revision=1;std::memset(pin.sha256,'a',64);s.remote.snapshot.push_back(pin);
+  for(unsigned i=1;i<count;++i)std::snprintf(s.remote.items[i].item_id,37,"44444444-4444-4444-4444-%012x",i);
+  return EncodeWordForTest(s);
+ }
+ PersistedNoteSession s;
+ if(DecodeRetainedNoteSessionBytes(raw.data(),raw.size(),&s)!=ESP_OK)std::abort();
+ s.remote.ordering=static_cast<protocol::note_study_v1::Ordering>(mode);
+ StoredNotePackSnapshot pin;std::strcpy(pin.notebook_id,s.remote.notebook_id.c_str());pin.pack_revision=1;std::memset(pin.sha256,'a',64);s.remote.snapshot.push_back(pin);
+ for(unsigned i=1;i<count;++i)std::snprintf(s.remote.items[i].item_id,37,"44444444-4444-4444-4444-%012x",i);
+ return EncodeNoteForTest(s);
+}
 
 RecoveryNativeStateRequest nr;
 RecoveryNativeStateOwner no;
@@ -119,7 +141,7 @@ void Run(esp_err_t expected){
  N(standard_allocations==0,"joint sources/context/replay perform zero application standard C++ allocations");
  if(expected==ESP_OK){
   N(np.native_state_complete&&np.contexts_rechecked&&no&&context_calls==2,"complete state requires repeat context observation");
-  if(no){N(no->session_source.source_bytes_decoded&&no->journal_source.source_bytes_decoded&&no->replay.native_replay_complete&&no->replay.all_groups_covered,"all native stages complete");N(bool(no->word)==word&&bool(no->note)!=word,"only the selected domain model is owned");}
+  if(no){N(no->session_source.source_bytes_decoded&&no->journal_source.source_bytes_decoded&&no->replay.native_replay_complete&&no->replay.all_groups_covered&&no->material_policy.session_policy_complete&&no->material_policy.observation_policy_complete,"all native and policy stages complete");N(bool(no->word)==word&&bool(no->note)!=word,"only the selected domain model is owned");}
   N(word?word_calls==2:word_calls==0,"Word context derived from actual source; Note independent");
  }else{
   N(!np.native_state_complete&&!np.contexts_rechecked&&np.fingerprint==std::array<uint8_t,32>{},"failure publishes no complete proof or fingerprint");
@@ -193,14 +215,24 @@ void Matrix(){
   if(label=="journal-domain"){nr.journal.domain=word?RecoveryJournalDomain::kNote:RecoveryJournalDomain::kWord;expected=ESP_ERR_INVALID_ARG;}
   Run(expected);
  }
+ label="policy-hidden-reuse-conflict";Init();auto conflicting=Fact(0,1);const auto ack=Fact(0,0,0,2);
+ conflicting.insert(conflicting.end(),ack.begin(),ack.end());const auto reused=Fact(1,1);conflicting.insert(conflicting.end(),reused.begin(),reused.end());conflicting.insert(conflicting.end(),ack.begin(),ack.end());
+ files[word?"/storage/wout.v1":"/storage/nout.v1"]=conflicting;nr.journal.expected_bytes=conflicting.size();nr.journal.expected_sha256=Digest(conflicting);Run(ESP_ERR_INVALID_STATE);
+ label="policy-unsafe-source-progress";Init();Bytes unsupported;
+ if(word){PersistedWordSession source;if(DecodeRetainedWordSessionBytes(files[primary].data(),files[primary].size(),&source)!=ESP_OK)std::abort();source.remote.progress_revision=UINT64_MAX;unsupported=EncodeWordForTest(source);}
+ else{PersistedNoteSession source;if(DecodeRetainedNoteSessionBytes(files[primary].data(),files[primary].size(),&source)!=ESP_OK)std::abort();source.remote.progress_revision=UINT64_MAX;unsupported=EncodeNoteForTest(source);}
+ files[primary]=unsupported;nr.session.expected_bytes=unsupported.size();nr.session.expected_sha256=Digest(unsupported);Run(ESP_ERR_INVALID_RESPONSE);
  label="enumerate-allocations";Init();Run(ESP_OK);const auto count=allocations;
  for(unsigned n=1;n<=count;++n){label="checked-allocation-"+std::to_string(n);Init();fail_allocation=n;Run(ESP_ERR_NO_MEM);N(allocations>=n,"each real checked allocation fault reached");}
  label="enumerate-sha";Init();Run(ESP_OK);const auto hashes=hash_calls;
  for(unsigned n=1;n<=hashes;++n){label="sha-failure-"+std::to_string(n);Init();fail_hash=n;Run(ESP_FAIL);N(hash_calls>=n,"every real source/context/fingerprint SHA fault reached");}
 }
+#ifndef WQN_RECOVERY_NATIVE_STATE_HELPERS_ONLY
 int main(int argc,char**){
  if(argc!=2)return 2;
  for(unsigned domain=0;domain<2;++domain){word=domain==0;Matrix();no.reset();}
  std::printf("Recovery native state: %u cases, %u checks, %u failures; production source/context/replay, NVS/VFS ports; NOT HIL\n",cases,checks,failures);
  return failures?1:0;
 }
+
+#endif

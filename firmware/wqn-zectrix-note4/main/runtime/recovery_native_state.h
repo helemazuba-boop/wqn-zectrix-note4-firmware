@@ -1,6 +1,7 @@
 #pragma once
 #include "runtime/recovery_journal_source.h"
 #include "runtime/recovery_word_context.h"
+#include "runtime/recovery_material_policy.h"
 
 namespace wqn::runtime {
 struct RecoveryNativeStateRequest {
@@ -20,6 +21,7 @@ struct RecoveryNativeState {
     BoundedWordSessionOwner word;
     BoundedNoteSessionOwner note;
     RecoveryJournalReplayProof replay;
+    RecoveryMaterialPolicyProof material_policy;
 };
 struct RecoveryNativeStateDeleter { void operator()(RecoveryNativeState*) const; };
 using RecoveryNativeStateOwner=std::unique_ptr<RecoveryNativeState,RecoveryNativeStateDeleter>;
@@ -38,9 +40,10 @@ struct RecoveryNativeStateProof {
 // default scope, committed generation, pending marker, pairing-token hash and
 // actual Word pause context. Re-run the whole check after network work and
 // compare fingerprints; this is neither a filesystem freeze nor a MAC.
-// This stage does NOT validate pack contents/pins, descriptor/eligibility,
+// Enforces retained session/observation policy before replay. This stage does
+// NOT validate actual pack contents/pins, descriptor/eligibility,
 // default-deck-to-session semantics, authenticated server actors/receipts or
-// fact policy. Native success does not grant repair/installation authority.
+// full domain admission. Native success does not grant repair/installation authority.
 esp_err_t ReadRecoveryNativeStateOnOwner(const RecoveryNativeStateRequest&,
     const RecoverySessionSourceBudget&,RecoveryNativeStateOwner*,RecoveryNativeStateProof*);
 } // namespace wqn::runtime

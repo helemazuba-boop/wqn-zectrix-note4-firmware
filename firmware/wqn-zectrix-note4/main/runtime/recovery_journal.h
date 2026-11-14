@@ -53,6 +53,14 @@ public:
     size_t record_bytes() const;
     const RecoveryJournalSummary& summary() const { return summary_; }
     const RecoveryJournalRecord* record(RecoveryJournalGroup, size_t at) const;
+    // Complete retained observation history, including facts displaced from
+    // all current groups by later markers/reuse. Identical pending duplicates
+    // already matched byte-for-byte in Feed. Never reencode the original file
+    // from these observations: marker bytes remain in the original source.
+    size_t source_observation_count() const { return complete_?facts_size_:0; }
+    const RecoveryJournalRecord* source_observation(size_t at) const {
+        return complete_ && at<facts_size_?facts_+at:nullptr;
+    }
     uint16_t suspend_reason(size_t at) const;
     void Swap(RecoveryJournal&) noexcept;
 private:

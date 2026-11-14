@@ -27,6 +27,17 @@ class Case:
 
 def cases():
     result = []
+    result.append(Case('recovery_material_policy', 'R-08: complete retained observation history, source/fact policy, hidden lifecycle conflicts and preserved wide native codecs',
+                       'runtime', ('test_recovery_material_policy.py',)))
+    for mutation in ('skip-source-policy','allow-unsafe-counter','allow-duplicate-items','skip-time',
+                     'skip-request-conflict','skip-sequence-conflict','only-current-partitions','skip-membership',
+                     'skip-checkpoint','allow-case-alias','borrow-budget','ignore-deadline','allocate-in-policy'):
+        result.append(Case(f'material-policy-{mutation}', 'R-08: all original observation history and exact native source bindings must pass bounded repair policy',
+                           'controls', ('test_recovery_material_policy.py','--mutation',mutation),r'^FAIL native-state:',
+                           r'Recovery material policy: \d+ cases, \d+ checks, [1-9]\d* failures; actual policy/native producers/SDK CRC; NOT HIL'))
+    result.append(Case('native-state-skip-material-policy', 'R-08: owner source assembly actually invokes material policy before replay or publication',
+                       'controls', ('test_recovery_native_state.py','--mutation','skip-material-policy'),r'^FAIL native-state:',
+                       r'Recovery native state: \d+ cases, \d+ checks, [1-9]\d* failures; production source/context/replay, NVS/VFS ports; NOT HIL'))
     result.append(Case('recovery_domain_context', 'R-08: actual SDK NVS default scope, full generation, pending marker and pairing hash without writes or credential disclosure',
                        'runtime', ('test_recovery_domain_context.py',)))
     for mutation in ('readwrite','prefix-only','erase-secret-wipe','ignore-pack-lease','token-error-as-absence',
