@@ -147,7 +147,8 @@ extern "C" ssize_t __wrap_read(int fd,void* out,size_t count){
   if(fault=="partial")count=std::min<size_t>(count,7);
  }
  const auto& bytes=files.at(h.path);const size_t got=std::min(count,bytes.size()-h.offset);
- std::memcpy(out,bytes.data()+h.offset,got);h.offset+=got;return got;
+ if(got!=0)std::memcpy(out,bytes.data()+h.offset,got);
+ h.offset+=got;return got;
 }
 extern "C" ssize_t __wrap___read_chk(int fd,void* out,size_t count,size_t capacity){
  Test(count<=capacity,"fortified read bounds");return __wrap_read(fd,out,count);
