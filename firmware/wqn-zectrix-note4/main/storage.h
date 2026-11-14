@@ -78,6 +78,29 @@ struct WordRecoveryNvsSnapshot {
 // maintenance freeze, filesystem snapshot, device identity or repair permission.
 esp_err_t InspectWordRecoveryNvsOnStorageOwner(WordRecoveryNvsSnapshot* snapshot);
 
+// Fixed read-only recovery observations; the token itself never leaves the
+// owner's internal stack. Hash is the existing local-eligibility actor binding,
+// not a server actor identity or repair permission. Missing and present-empty
+// default scopes stay distinguishable; both mean "all decks" to native code.
+struct StorageRecoveryDomainContext {
+    esp_err_t error=ESP_FAIL;
+    bool read_complete=false,namespace_found=false,word_scope_requested=false;
+    bool default_deck_found=false;
+    std::array<char,37> default_deck{};
+    bool scope_generation_found=false;
+    uint64_t scope_generation=0;
+    bool pending_marker_found=false;
+    size_t pending_marker_bytes=0;
+    bool pairing_binding_found=false;
+    std::array<uint8_t,32> pairing_binding{};
+};
+// Recovery/current schema/mounted/no temp or pack-stream lease, storage owner,
+// caller's transaction only. No NVS initialization, migration, cache changes,
+// WiFi reads, writes or credential disclosure. Note callers pass false and do
+// not depend on unrelated Word metadata. Requires ESP_OK AND read_complete.
+esp_err_t InspectStorageRecoveryDomainContextOnOwner(bool include_word_scope,
+    StorageRecoveryDomainContext* output);
+
 struct DeviceControlState {
     uint64_t config_revision = 0;
     uint64_t sync_cursor = 0;

@@ -27,6 +27,20 @@ class Case:
 
 def cases():
     result = []
+    result.append(Case('recovery_domain_context', 'R-08: actual SDK NVS default scope, full generation, pending marker and pairing hash without writes or credential disclosure',
+                       'runtime', ('test_recovery_domain_context.py',)))
+    for mutation in ('readwrite','prefix-only','erase-secret-wipe','ignore-pack-lease','token-error-as-absence',
+                     'truncate-generation','allocate-in-reader','allocate-nothrow-in-reader'):
+        result.append(Case(f'domain-context-{mutation}', 'R-08: typed observations preserve hidden bytes, errors, full generations, secret wiping and standard allocation observation',
+                           'controls', ('test_recovery_domain_context.py','--mutation',mutation),r'^FAIL domain-context:',
+                           r'Recovery domain context total: \d+ cases, \d+ checks, [1-9]\d* failures; actual SDK NVS/read-only/token wipe; NOT HIL'))
+    result.append(Case('recovery_native_state', 'R-08: actual pinned session and complete journal, derived Word context, native replay then pause overlay and NVS recheck',
+                       'runtime', ('test_recovery_native_state.py',)))
+    for mutation in ('skip-overlay','skip-recheck','omit-primary-fingerprint','borrow-request','borrow-budget',
+                     'allow-reentry','ignore-pairing','ignore-context-complete','allocate-in-state'):
+        result.append(Case(f'native-state-{mutation}', 'R-08: joint read preserves prior owners and requires complete immutable source/context binding before publication',
+                           'controls', ('test_recovery_native_state.py','--mutation',mutation),r'^FAIL native-state:',
+                           r'Recovery native state: \d+ cases, \d+ checks, [1-9]\d* failures; production source/context/replay, NVS/VFS ports; NOT HIL'))
     result.append(Case('recovery_journal', 'R-08: checked bounded journal partitions and native replay parity with full profile capacity',
                        'runtime', ('test_recovery_journal.py',)))
     for mutation in ('ignore-crc','keep-ack-pending','lose-suspend-reason','ignore-word-coverage',

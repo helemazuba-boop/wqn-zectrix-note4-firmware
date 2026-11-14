@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Joint native recovery source/context/replay; explicit NVS/VFS ports, NOT HIL."""
+from pathlib import Path
+import argparse,hashlib,json,os,re,subprocess,tempfile
+from test_recovery_session_source import ROOT,build
+from test_outbox_forensics import function
+MUTATIONS={
+ 'skip-overlay':('if(s.word_context.overlay_present)replayed->paused=s.word_context.paused;','/* wrong: discard authoritative pause */'),
+ 'skip-recheck':('if(before!=after)return fail(ESP_ERR_INVALID_STATE);','if(false && before!=after)return fail(ESP_ERR_INVALID_STATE);'),
+ 'omit-primary-fingerprint':('source(state.session_source.primary);','/* wrong: omit original primary */'),
+ 'borrow-request':('const auto retained=request;','const auto& retained=request;'),
+ 'borrow-budget':('const auto retained_budget=budget;','const auto& retained_budget=budget;'),
+ 'allow-reentry':('if(g_reading.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;','if(false && g_reading.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;'),
+ 'ignore-pairing':('!context->pairing_binding_found','false'),
+ 'ignore-context-complete':('!context->read_complete','false'),
+ 'allocate-in-state':('s.domain=retained.domain;','s.domain=retained.domain;std::string unintended(512,char(120));volatile char observed=unintended[0];(void)observed;'),
+}
+
+def main():
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('--mutation',choices=MUTATIONS);args=p.parse_args()
+ data=ROOT/'scripts/testdata';meta=json.loads((data/'journal_native_baseline.json').read_text());oracle=[]
+ assert meta['commit']=='b3ce42a7e9f4601675ff6d4a640bd3ec78687530'
+ for name,pin in meta['dependencies'].items():
+  if hashlib.sha256((ROOT/name).read_bytes()).hexdigest()!=pin:raise RuntimeError('record producer dependency changed: '+name)
+ sdk=Path(os.environ.get('IDF_PATH','/home/unknow/esp/esp-idf-v5.5'))
+ for name,pin in meta['SDK_dependencies'].items():
+  if hashlib.sha256((sdk/name).read_bytes()).hexdigest()!=pin:raise RuntimeError('record producer SDK changed: '+name)
+ # The frozen producers are independent of the new state assembler.
+ for name,info in meta['files'].items():
+  path=data/name
+  if hashlib.sha256(path.read_bytes()).hexdigest()!=info['fixture_sha256']:raise RuntimeError('frozen record producer changed')
+  oracle.append(path)
+ with tempfile.TemporaryDirectory(prefix='wqn-native-state-') as temporary:
+  folder=Path(temporary);sources=[]
+  (folder/'journal_native_oracle.h').write_text((data/'journal_native_oracle.h').read_text())
+  for name in ['recovery_native_state','recovery_journal','recovery_journal_source','recovery_word_context']:
+   text=(ROOT/'main/runtime'/(name+'.cpp')).read_text()
+   if name=='recovery_native_state' and args.mutation:
+    old,new=MUTATIONS[args.mutation]
+    if text.count(old)!=1:raise RuntimeError('native state mutation boundary drift')
+    text=text.replace(old,new)
+   path=folder/(name+'.cpp');path.write_text(text);sources.append(path)
+  source=(ROOT/'main/word_study_store.cpp').read_text()
+  cursor='''#include <algorithm>
+#include <cstring>
+#include "word_study_store.h"
+#include "esp_rom_crc.h"
+namespace {
+'''+function(source,'uint32_t Crc32(')+'\n'+function(source,'struct SessionCursorRecord {')+';\n'+'\n'.join(re.search(r'constexpr [^\n]+\b'+n+r' = [^\n]+;',source)[0] for n in ['kSessionCursorMagic','kSessionCursorVersion'])+'\n}\nnamespace wqn {\n'+function(source,'bool IsRetainedWordSessionId(')+'\n'+function(source,'esp_err_t DecodeRetainedWordCursor(')+'\n}\n'
+  path=folder/'cursor.cpp';path.write_text(cursor);sources.append(path)
+  # Adapt only the host VFS port to the joint operation's four fixed names.
+  fixture=(data/'recovery_session_source.cpp').read_text()
+  fixture=fixture.replace('bool Inject(const std::string& path){return path==(target=="B"?backup:primary);}', 'extern std::string fault_path;\nbool Inject(const std::string& path){return path==(fault_path.empty()?(target=="B"?backup:primary):fault_path);}')
+  old='Test(path==primary||path==backup,"only fixed primary/backup paths");'
+  assert fixture.count(old)==1
+  fixture=fixture.replace(old,'Test(path==primary||path==backup||std::strcmp(path,"/storage/wout.v1")==0||std::strcmp(path,"/storage/wout.bak")==0||std::strcmp(path,"/storage/nout.v1")==0||std::strcmp(path,"/storage/nout.bak")==0,"only fixed joint primary/backup paths");')
+  (folder/'source_ports.cpp').write_text(fixture)
+  fixture=folder/'fixture.cpp';fixture.write_text((data/'recovery_native_state.cpp').read_text())
+  binary=build(folder,None,fixture,[*sources,*oracle]);storage=folder/'storage';storage.mkdir()
+  done=subprocess.run([str(binary),str(storage)],capture_output=True,text=True,timeout=45,env={**os.environ,'ASAN_OPTIONS':'detect_leaks=1:halt_on_error=1','UBSAN_OPTIONS':'halt_on_error=1'})
+  print(done.stdout,end='',flush=True)
+  if done.stderr or done.returncode not in (0,1):raise RuntimeError('joint state infrastructure: '+done.stderr[:3500])
+  if not re.search(r'Recovery native state: \d+ cases, \d+ checks, \d+ failures; production source/context/replay, NVS/VFS ports; NOT HIL',done.stdout):raise RuntimeError('native state assertions incomplete')
+  return done.returncode
+if __name__=='__main__':raise SystemExit(main())

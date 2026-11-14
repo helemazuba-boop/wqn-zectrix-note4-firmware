@@ -21,6 +21,8 @@
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_spiffs.h"
+#include "mbedtls/sha256.h"
+#include "runtime/pack_stream_path_lease.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -2108,6 +2110,89 @@ esp_err_t InspectWordRecoveryNvsOnStorageOwner(WordRecoveryNvsSnapshot* snapshot
     snapshot->error = result;
     snapshot->read_complete = result == ESP_OK;
     return result;
+}
+
+esp_err_t InspectStorageRecoveryDomainContextOnOwner(bool include_word_scope,
+    StorageRecoveryDomainContext* output)
+{
+    if(output==nullptr)return ESP_ERR_INVALID_ARG;
+    *output={};output->word_scope_requested=include_word_scope;
+    const auto fail=[&](esp_err_t error){
+        output->read_complete=false;output->pairing_binding_found=false;
+        output->pairing_binding={};return output->error=error;
+    };
+    if(!services::IsStorageServiceTask())return fail(ESP_ERR_INVALID_STATE);
+    runtime::StorageEvidenceBootContext boot;
+    esp_err_t result=runtime::ReadStorageEvidenceBootContextOnOwner(&boot);
+    if(result!=ESP_OK)return fail(result);
+    if(boot.preservation_only||boot.observed_generation!=runtime::kStorageSchemaGeneration||
+       !esp_spiffs_mounted("storage")||runtime::HasActiveStorageTempFileLease()||
+       runtime::HasActivePackStreamPath())return fail(ESP_ERR_INVALID_STATE);
+    NvsHandle nvs;
+    result=nvs_open(WQN_NVS_NAMESPACE,NVS_READONLY,&nvs.handle);
+    if(result==ESP_ERR_NVS_NOT_FOUND){output->read_complete=true;return output->error=ESP_OK;}
+    if(result!=ESP_OK)return fail(result);
+    output->namespace_found=true;
+    const auto text=[&](const char* key,char* raw,size_t capacity,bool* found)->esp_err_t {
+        *found=false;
+        auto error=runtime::ReadNvsTypedPresence(nvs.handle,key,NVS_TYPE_STR,found);
+        if(error!=ESP_OK||!*found)return error;
+        size_t measured=0;
+        error=nvs_get_str(nvs.handle,key,nullptr,&measured);
+        if(error!=ESP_OK)return error;
+        if(measured==0||measured>capacity)return ESP_ERR_INVALID_SIZE;
+        size_t copied=measured;
+        error=nvs_get_str(nvs.handle,key,raw,&copied);
+        if(error!=ESP_OK)return error;
+        if(copied!=measured||raw[measured-1]!=0||std::memchr(raw,0,measured-1)!=nullptr)
+            return ESP_ERR_INVALID_SIZE;
+        return ESP_OK;
+    };
+    if(include_word_scope){
+        std::array<char,37> deck{}; // SDK destinations stay on the internal owner stack.
+        result=text(kDefaultWordDeckKey,deck.data(),deck.size(),&output->default_deck_found);
+        if(result!=ESP_OK)return fail(result);
+        const size_t length=std::strlen(deck.data());
+        if(!IsDeckScopeId(deck.data(),length))return fail(ESP_ERR_INVALID_RESPONSE);
+        output->default_deck=deck;
+        result=runtime::ReadNvsTypedPresence(nvs.handle,kDeckScopeGenKey,NVS_TYPE_U64,
+            &output->scope_generation_found);
+        if(result!=ESP_OK)return fail(result);
+        if(output->scope_generation_found){
+            uint64_t generation=0;
+            result=nvs_get_u64(nvs.handle,kDeckScopeGenKey,&generation);
+            if(result!=ESP_OK)return fail(result);
+            output->scope_generation=generation;
+        }
+        result=runtime::ReadNvsTypedPresence(nvs.handle,kDeckScopeMarkerKey,NVS_TYPE_STR,
+            &output->pending_marker_found);
+        if(result!=ESP_OK)return fail(result);
+        if(output->pending_marker_found){
+            size_t size=0;result=nvs_get_str(nvs.handle,kDeckScopeMarkerKey,nullptr,&size);
+            if(result!=ESP_OK)return fail(result);
+            output->pending_marker_bytes=size;
+        }
+    }
+    struct Secret {
+        std::array<char,65> bytes{};
+        ~Secret(){volatile char* p=bytes.data();for(size_t i=0;i<bytes.size();++i)p[i]=0;}
+    } token;
+    bool found=false;
+    result=text(WQN_NVS_ACCESS_TOKEN_KEY,token.bytes.data(),token.bytes.size(),&found);
+    if(result!=ESP_OK)return fail(result);
+    if(found){
+        // Same byte policy as IsValidAccessToken, without constructing a string.
+        if(std::strlen(token.bytes.data())!=kAccessTokenLength)return fail(ESP_ERR_INVALID_RESPONSE);
+        for(size_t i=0;i<kAccessTokenLength;++i){const char c=token.bytes[i];
+            if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')||(c>='A'&&c<='F')))
+                return fail(ESP_ERR_INVALID_RESPONSE);
+        }
+        std::array<uint8_t,32> digest{};
+        if(mbedtls_sha256(reinterpret_cast<const uint8_t*>(token.bytes.data()),kAccessTokenLength,
+            digest.data(),0)!=0)return fail(ESP_FAIL);
+        output->pairing_binding=digest;output->pairing_binding_found=true;
+    }
+    output->read_complete=true;return output->error=ESP_OK;
 }
 
 std::string AutoSyncIntervalLabel(uint32_t minutes)
