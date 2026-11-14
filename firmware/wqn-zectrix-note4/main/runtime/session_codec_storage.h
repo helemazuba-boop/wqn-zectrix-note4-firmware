@@ -32,6 +32,10 @@ public:
         values_[size_++] = value;
     }
     size_t size() const { return size_; }
+    T* begin() { return values_.data(); }
+    T* end() { return values_.data()+size_; }
+    T& operator[](size_t at) { return values_[at]; }
+    bool empty() const { return size_==0; }
     const T* begin() const { return values_.data(); }
     const T* end() const { return values_.data()+size_; }
     const T& operator[](size_t at) const { return values_[at]; }

@@ -27,6 +27,25 @@ class Case:
 
 def cases():
     result = []
+    result.append(Case('recovery_journal', 'R-08: checked bounded journal partitions and native replay parity with full profile capacity',
+                       'runtime', ('test_recovery_journal.py',)))
+    for mutation in ('ignore-crc','keep-ack-pending','lose-suspend-reason','ignore-word-coverage',
+                     'ignore-note-pins','normalize-hidden-bytes','ignore-replay-deadline','borrow-replay-budget'):
+        result.append(Case(f'recovery-journal-{mutation}', 'R-08: native journal/replay must preserve raw facts, cursor, pins and cooperative budget',
+                           'controls', ('test_recovery_journal.py','--mutation',mutation),r'^FAIL bounded-journal:',
+                           r'Recovery bounded journal: \d+ cases, \d+ checks, [1-9]\d* failures; frozen native oracle/SDK; NOT HIL'))
+    result.append(Case('recovery_journal_source', 'R-08: actual read-only owner journal source, complete SHA, primary precedence and failure preservation',
+                       'runtime', ('test_recovery_journal.py','--source')))
+    for mutation in ('ignore-source-pin','allow-io-backup','borrow-source-request','borrow-source-budget',
+                     'ignore-close','allow-future-backup','ignore-owner','allow-source-reentry'):
+        result.append(Case(f'journal-source-{mutation}', 'R-08: caller, I/O, future format, source identity and owner failures cannot admit a backup or publish',
+                           'controls', ('test_recovery_journal.py','--source','--mutation',mutation),r'^FAIL bounded-journal:',
+                           r'Recovery journal source: \d+ cases, \d+ checks, [1-9]\d* failures; production reader/SDK; NOT HIL'))
+    for name,args,completion in (
+        ('journal-standard-allocation-observer',(),r'Recovery bounded journal: \d+ cases, \d+ checks, [1-9]\d* failures'),
+        ('journal-source-standard-allocation-observer',('--source',),r'Recovery journal source: \d+ cases, \d+ checks, [1-9]\d* failures')):
+        result.append(Case(name, 'R-08: actual standard allocation observation must include native scanning and owner source calls',
+                           'controls', ('test_recovery_journal.py',*args,'--mutation','allocate-in-scanner'),r'^FAIL bounded-journal:',completion))
     result.append(Case('bounded_session_codec_parity', 'R-08: frozen d56e782 native wire producer/parser against current bounded source, including every truncated payload',
                        'runtime', ('test_bounded_session_codec_parity.py',)))
     result.append(Case('recovery_session_source', 'R-08: bounded native Word/Note source bytes, checked PSRAM, zero C++ allocations, SHA pin and independent primary precedence',

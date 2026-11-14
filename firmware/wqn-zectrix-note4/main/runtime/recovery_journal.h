@@ -1,0 +1,88 @@
+#pragma once
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include "esp_err.h"
+#include "runtime/bounded_session.h"
+
+namespace wqn::runtime {
+enum class RecoveryJournalDomain : uint8_t { kWord = 1, kNote = 2 };
+enum class RecoveryJournalGroup : uint8_t { kPending, kAcknowledged, kSuspended };
+// Matches the current export/analysis profile. Larger originals stay held;
+// neither a prefix nor a truncated record can stand in for the complete file.
+constexpr size_t kRecoveryJournalMaxRecords = 16448;
+constexpr size_t kRecoveryWordRecordBytes = 200, kRecoveryNoteRecordBytes = 206;
+struct RecoveryJournalRecord {
+    std::array<uint8_t,kRecoveryNoteRecordBytes> raw{};
+    uint8_t kind() const { return raw[6]; }
+    uint8_t action() const { return raw[7]; }
+    uint8_t mode() const { return raw[8]; }
+    uint64_t sequence(RecoveryJournalDomain) const;
+    uint64_t next_sequence(RecoveryJournalDomain) const;
+    uint32_t next_position(RecoveryJournalDomain) const;
+    uint8_t next_phase() const { return raw[9]; }
+    uint16_t reason(RecoveryJournalDomain) const;
+    const char* request_id(RecoveryJournalDomain) const;
+    const char* session_id(RecoveryJournalDomain) const;
+    const char* item_id(RecoveryJournalDomain) const;
+    const char* occurred_at(RecoveryJournalDomain) const;
+};
+struct RecoveryJournalSummary {
+    size_t records = 0, acknowledgements = 0, suspensions = 0;
+    size_t orphan_acknowledgements = 0, orphan_suspensions = 0;
+    size_t pending = 0, acknowledged = 0, suspended = 0;
+};
+
+// One checked PSRAM workspace; no std::string/vector allocation, exceptions or
+// legacy-container conversion. All original observation bytes remain owned.
+// Feed is discardable scratch and latches failures. Finish is mandatory. This
+// is a native decode/replay input, never actor/pack/receipt or repair authority.
+// Fixed wire validation mirrors native scanners; future/reserved/noncanonical
+// padding is held rather than normalized into a candidate checkpoint.
+class RecoveryJournal {
+public:
+    RecoveryJournal() = default;
+    ~RecoveryJournal();
+    RecoveryJournal(const RecoveryJournal&) = delete;
+    RecoveryJournal& operator=(const RecoveryJournal&) = delete;
+    esp_err_t Begin(RecoveryJournalDomain, size_t declared_records);
+    esp_err_t Feed(const uint8_t* record, size_t bytes);
+    esp_err_t Finish();
+    bool complete() const { return complete_; }
+    RecoveryJournalDomain domain() const { return domain_; }
+    size_t record_bytes() const;
+    const RecoveryJournalSummary& summary() const { return summary_; }
+    const RecoveryJournalRecord* record(RecoveryJournalGroup, size_t at) const;
+    uint16_t suspend_reason(size_t at) const;
+    void Swap(RecoveryJournal&) noexcept;
+private:
+    esp_err_t Fail(esp_err_t);
+    RecoveryJournalDomain domain_ = RecoveryJournalDomain::kWord;
+    void* workspace_ = nullptr;
+    RecoveryJournalRecord* facts_ = nullptr;
+    std::array<uint32_t*,3> groups_{};
+    uint16_t* reasons_ = nullptr;
+    size_t capacity_ = 0, facts_size_ = 0;
+    RecoveryJournalSummary summary_;
+    esp_err_t error_ = ESP_ERR_INVALID_STATE;
+    bool begun_ = false, complete_ = false;
+};
+struct RecoveryJournalReplayBudget {
+    int64_t deadline_us=0;
+    bool (*cancelled)(void*)=nullptr;
+    void* context=nullptr;
+};
+struct RecoveryJournalReplayProof {
+    esp_err_t error = ESP_FAIL;
+    bool native_replay_complete = false, changed = false, all_groups_covered = false;
+};
+// Clone into checked PSRAM; output owner is unchanged on failure. Preserves
+// native partition order, Word ordinal/phase/completion and Note latest-opened
+// pins across ALL partitions. Copies the cooperative budget; recursive calls
+// leave the active proof untouched. Check cancellation/deadline every <=64 rows. Word pause overlay belongs AFTER replay. Source
+// session must come from the canonical bounded decoder. No storage/network I/O.
+esp_err_t ReplayRecoveryWordJournal(const RecoveryJournal&, const BoundedWordSession&,
+    const RecoveryJournalReplayBudget&,BoundedWordSessionOwner*, RecoveryJournalReplayProof*);
+esp_err_t ReplayRecoveryNoteJournal(const RecoveryJournal&, const BoundedNoteSession&,
+    const RecoveryJournalReplayBudget&,BoundedNoteSessionOwner*, RecoveryJournalReplayProof*);
+} // namespace wqn::runtime

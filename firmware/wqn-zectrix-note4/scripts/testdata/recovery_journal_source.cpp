@@ -1,0 +1,116 @@
+#define HashFault SessionSourceHashFault
+#define WQN_RECOVERY_JOURNAL_HELPERS_ONLY
+#include "recovery_journal.cpp"
+#undef HashFault
+#include "runtime/recovery_journal_source.h"
+RecoveryJournalSourceRequest jr;
+RecoveryJournalSourceProof jp;
+RecoveryJournal jo;
+esp_err_t JournalCall(){return ReadRecoveryJournalOnOwner(jr,budget,&jo,&jp);}
+void JournalReenter(){
+ if(nested)return;
+ nested=true;const auto before=jp;
+ J(JournalCall()==ESP_ERR_INVALID_STATE,"recursive source admission rejected");
+ J(jp.error==before.error&&jp.source_bytes_decoded==before.source_bytes_decoded&&jp.selected.sha256==before.selected.sha256,"recursive source leaves active proof untouched");
+}
+bool HashFault(){
+ const bool failure=SessionSourceHashFault();
+ if(fault=="journal-reentry-sha")JournalReenter();
+ return failure;
+}
+bool JournalCancel(void*){
+ if(!mutated){mutated=true;
+  if(fault=="journal-mutate-request"){jr.domain=static_cast<Domain>(0);jr.backup=!jr.backup;jr.expected_bytes=0;jr.expected_sha256={};}
+  if(fault=="journal-mutate-budget")budget.deadline_us=1;
+ }
+ if(fault=="journal-reentry")JournalReenter();
+ return cancelled;
+}
+Bytes Snapshot(const RecoveryJournal& journal){
+ Bytes output;const auto& s=journal.summary();
+ for(auto value:{s.records,s.acknowledgements,s.suspensions,s.orphan_acknowledgements,s.orphan_suspensions,s.pending,s.acknowledged,s.suspended})for(unsigned n=0;n<8;++n)output.push_back(value>>(8*n));
+ for(unsigned group=0;group<3;++group){const auto count=group==0?s.pending:(group==1?s.acknowledged:s.suspended);
+  for(size_t at=0;at<count;++at){const auto* row=journal.record(static_cast<Group>(group),at);output.insert(output.end(),row->raw.begin(),row->raw.end());}}
+ return output;
+}
+void Init(const Bytes& selected,bool use_backup=false){
+ J(handles.empty(),"previous call left no open descriptor");files.clear();
+ primary=word?"/storage/wout.v1":"/storage/nout.v1";backup=word?"/storage/wout.bak":"/storage/nout.bak";
+ files[primary]=selected;files[backup]=selected;
+ fault.clear();target="P";owner=mounted=recovery=true;preservation=temp_lease=pack_lease=cancelled=false;generation=3;now=10;mutated=nested=false;
+ opens=backup_opens=closes=reads=hash_calls=fail_hash=allocations=fail_allocation=standard_allocations=0;
+ jr={};jr.domain=word?Domain::kWord:Domain::kNote;jr.backup=use_backup;jr.expected_bytes=selected.size();jr.expected_sha256=Digest(selected);
+ budget={1000,JournalCancel,nullptr};jp={};jp.source_bytes_decoded=true;
+ if(FeedAll(jo,Row(99,1,0,99,1))!=ESP_OK)std::abort();
+ allocations=0;
+}
+void SourceRun(esp_err_t expected,bool backup_expected=false){
+ ++cases;const auto before=files;const auto snapshot=Snapshot(jo);const auto* prior=jo.record(Group::kPending,0);const bool was_complete=jo.complete();const auto prior_domain=jo.domain();
+ const auto retained=jr;
+ standard_allocations=0;measuring=true;const auto got=JournalCall();measuring=false;
+ J(got==expected,"source error identity");J(files==before,"all raw originals retained byte for byte");
+ const bool open_failed=(fault=="open-error"||fault=="open-oom"||fault=="disappear-open")&&opens!=0;
+ J(handles.empty()&&closes+unsigned(open_failed)==opens,"all successful opens closed");J(standard_allocations==0,"source/read/hash/scan has zero firmware standard C++ allocations");
+ J((backup_opens!=0)==backup_expected,"backup eligibility independent of requested pin");
+ if(expected!=ESP_OK){J(!jp.source_bytes_decoded,"failed source cannot publish valid proof");J(Snapshot(jo)==snapshot&&jo.record(Group::kPending,0)==prior&&jo.complete()==was_complete&&jo.domain()==prior_domain,"failed source retains previous workspace and complete bytes");}
+ else{
+  J(jp.source_bytes_decoded&&jo.complete(),"source proof and complete native scan required together");
+  J(jp.selected.bytes_read&&jp.selected.size==retained.expected_bytes&&jp.selected.sha256==retained.expected_sha256,"actual full bytes and SHA pin proof");
+  J(jp.selected.sha256==Digest(before.at(retained.backup?backup:primary)),"actual captured source bytes hashed");
+ }
+}
+void SourceCases(){
+ Bytes good;for(unsigned i=0;i<4;++i)Append(good,Row(i,1,0,i,i%3));
+ const std::string prefix=word?"word-source/":"note-source/";
+ label=prefix+"positive";Init(good);SourceRun(ESP_OK);
+ label=prefix+"empty";Init({});SourceRun(ESP_OK);J(allocations==0,"empty source uses no workspace");
+ label=prefix+"empty-primary-holds-backup";Init(good,true);files[primary]={};SourceRun(ESP_ERR_INVALID_STATE);
+ label=prefix+"missing-primary";Init(good);files.erase(primary);SourceRun(ESP_ERR_NOT_FOUND);
+ label=prefix+"missing-primary-explicit-backup";Init(good,true);files.erase(primary);SourceRun(ESP_OK,true);
+ label=prefix+"valid-primary-holds-backup";Init(good,true);SourceRun(ESP_ERR_INVALID_STATE);
+ auto bad=good;bad[0]^=1;
+ label=prefix+"corrupt-primary-backup";Init(good,true);files[primary]=bad;SourceRun(ESP_OK,true);J(jp.primary.bytes_read&&jp.primary.sha256==Digest(bad),"corrupt primary fully hashed before backup");
+ for(const auto kind:{"future","reserved","hidden"}){
+  label=prefix+kind;auto held=Row(1,1,0,1,1);
+  if(std::strcmp(kind,"future")==0)held[4]=2;
+  if(std::strcmp(kind,"reserved")==0)held[word?10:9]=1;
+  if(std::strcmp(kind,"hidden")==0)held[word?24+40:30+40]=1;
+  Recrc(held);Init(good,true);files[primary]=held;SourceRun(ESP_ERR_INVALID_STATE);J(jp.primary.bytes_read,"future or hidden primary fully read, never normalized");
+ }
+ label=prefix+"wrong-pin";Init(good);jr.expected_sha256.fill(0);SourceRun(ESP_ERR_INVALID_CRC);
+ label=prefix+"wrong-size";Init(good);++jr.expected_bytes;SourceRun(ESP_ERR_INVALID_CRC);
+ label=prefix+"partial-native-tail";Init(good);files[primary].push_back(1);jr.expected_bytes=files[primary].size();jr.expected_sha256=Digest(files[primary]);SourceRun(ESP_ERR_INVALID_SIZE);J(jp.primary.bytes_read,"partial tail remains full raw source proof");
+ label=prefix+"cap";Init(good,true);files[primary].resize((word?kRecoveryWordRecordBytes:kRecoveryNoteRecordBytes)*kRecoveryJournalMaxRecords+1);SourceRun(ESP_ERR_INVALID_SIZE);
+ for(const auto& entry:std::vector<std::pair<std::string,int>>{{"stat-error",ESP_FAIL},{"directory",ESP_ERR_INVALID_SIZE},{"open-error",ESP_FAIL},{"open-oom",ESP_ERR_NO_MEM},{"disappear-open",ESP_FAIL},{"fstat-error",ESP_FAIL},{"opened-drift",ESP_FAIL},{"fd-drift",ESP_FAIL},{"named-drift",ESP_FAIL},{"disappear-named",ESP_FAIL},{"read-error",ESP_FAIL},{"tail-error",ESP_FAIL},{"early-zero",ESP_FAIL},{"extra-byte",ESP_FAIL},{"close-error",ESP_FAIL},{"always-eintr",ESP_ERR_TIMEOUT},{"deadline-read",ESP_ERR_TIMEOUT},{"cancel-read",ESP_ERR_INVALID_STATE},{"deadline-sha",ESP_ERR_TIMEOUT},{"cancel-sha",ESP_ERR_INVALID_STATE},{"oom",ESP_ERR_NO_MEM}}){
+  for(unsigned lane=0;lane<3;++lane){
+   label=prefix+entry.first+"/"+std::to_string(lane);Init(good,lane!=0);fault=entry.first;
+   if(lane==2){files.erase(primary);target="B";}
+   SourceRun(entry.second,lane==2&&entry.first!="stat-error"&&entry.first!="directory");
+  }
+ }
+ for(const auto kind:{"partial","read-eintr","journal-mutate-request","journal-mutate-budget","journal-reentry","journal-reentry-sha"}){
+  label=prefix+kind;Init(good);fault=kind;SourceRun(ESP_OK);
+ }
+ // Caller-wide admission, not merely a successful filesystem read.
+ for(const auto kind:{"owner","boot","schema","preservation","mount","temp-lease","pack-lease","cancel","deadline","domain"}){
+  label=prefix+kind;Init(good);
+  if(std::strcmp(kind,"owner")==0)owner=false;
+  if(std::strcmp(kind,"boot")==0)recovery=false;
+  if(std::strcmp(kind,"schema")==0)generation=99;
+  if(std::strcmp(kind,"preservation")==0)preservation=true;
+  if(std::strcmp(kind,"mount")==0)mounted=false;
+  if(std::strcmp(kind,"temp-lease")==0)temp_lease=true;
+  if(std::strcmp(kind,"pack-lease")==0)pack_lease=true;
+  if(std::strcmp(kind,"cancel")==0)cancelled=true;
+  if(std::strcmp(kind,"deadline")==0)now=2000;
+  if(std::strcmp(kind,"domain")==0)jr.domain=static_cast<Domain>(9);
+  SourceRun(std::strcmp(kind,"deadline")==0?ESP_ERR_TIMEOUT:(std::strcmp(kind,"domain")==0?ESP_ERR_INVALID_ARG:ESP_ERR_INVALID_STATE));
+ }
+ for(unsigned n=1;n<=8;++n){label=prefix+"primary-backup-SHA-failure-"+std::to_string(n);Init(good,true);files[primary]=bad;fail_hash=n;SourceRun(ESP_FAIL,n>=5);J(hash_calls>=n,"each primary/backup SHA failure site exercised");}
+ for(unsigned n=1;n<=2;++n){label=prefix+"primary-backup-workspace-oom-"+std::to_string(n);Init(good,true);files[primary]=bad;fail_allocation=n;SourceRun(ESP_ERR_NO_MEM,n==2);J(allocations>=n,"each checked workspace allocation reached");}
+}
+int main(){
+ for(unsigned domain=0;domain<2;++domain){word=domain==0;SourceCases();}
+ std::printf("Recovery journal source: %u cases, %u checks, %u failures; production reader/SDK; NOT HIL\n",cases,checks,failures);
+ return failures?1:0;
+}
