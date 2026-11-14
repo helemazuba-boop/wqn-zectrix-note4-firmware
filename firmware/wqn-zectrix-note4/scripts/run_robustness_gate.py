@@ -27,6 +27,14 @@ class Case:
 
 def cases():
     result = []
+    result.append(Case('recovery_pack_source', 'R-08: actual read-only managed pack files, complete SHA, bounded native members, every allocation/hash fault and original-byte retention',
+                       'runtime', ('test_recovery_pack_source.py',)))
+    for mutation in ('prefix-shadows-valid','skip-final-hash','ignore-close','skip-count','skip-lexemes',
+                     'skip-utf8','skip-duplicate-ids','borrow-request','borrow-budget','allow-reentry',
+                     'readwrite','ignore-pack-lease','allocate-in-reader'):
+        result.append(Case(f'pack-source-{mutation}', 'R-08: full hashes and all rows are required; resource, ownership, lease and identity failures preserve existing output',
+                           'controls', ('test_recovery_pack_source.py','--mutation',mutation),r'^FAIL pack-source:',
+                           r'Recovery pack source total: \d+ cases, \d+ checks, [1-9]\d* failures; real POSIX/production reader/SDK cJSON; NOT HIL'))
     result.append(Case('recovery_material_policy', 'R-08: complete retained observation history, source/fact policy, hidden lifecycle conflicts and preserved wide native codecs',
                        'runtime', ('test_recovery_material_policy.py',)))
     for mutation in ('skip-source-policy','allow-unsafe-counter','allow-duplicate-items','skip-time',

@@ -36,6 +36,7 @@ idf_component_register(
         "runtime/recovery_journal_source.cpp"
         "runtime/recovery_native_state.cpp"
         "runtime/recovery_material_policy.cpp"
+        "runtime/recovery_pack_source.cpp"
         "runtime/pack_stream_path_lease.cpp"
         "runtime/memory_diagnostics.cpp"
         "runtime/wall_clock.cpp"
