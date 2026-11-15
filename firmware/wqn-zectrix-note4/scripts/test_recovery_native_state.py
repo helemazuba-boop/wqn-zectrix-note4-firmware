@@ -32,7 +32,7 @@ def build_joint(folder,mutation=None,fixture_source=None,transforms=None,port_tr
   oracle.append(path)
  sources=[]
  (folder/'journal_native_oracle.h').write_text((data/'journal_native_oracle.h').read_text())
- for name in ['recovery_native_state','recovery_journal','recovery_journal_source','recovery_word_context','recovery_material_policy','recovery_pack_source','recovery_content_binding','recovery_descriptor_binding']:
+ for name in ['recovery_native_state','recovery_journal','recovery_journal_source','recovery_word_context','recovery_material_policy','recovery_pack_source','recovery_content_binding','recovery_descriptor_binding','recovery_word_traversal']:
   text=(ROOT/'main/runtime'/(name+'.cpp')).read_text()
   if transforms:text=transforms(name,text)
   if name=='recovery_native_state' and mutation:

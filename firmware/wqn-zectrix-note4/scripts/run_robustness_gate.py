@@ -27,6 +27,15 @@ class Case:
 
 def cases():
     result = []
+    result.append(Case('recovery_word_traversal', 'R-08: full pinned universe/global duplicates/native segment order and immutable round bitmap before native replay',
+                       'runtime', ('test_recovery_word_traversal.py',)))
+    for mutation in ('skip-total','wrong-start','skip-item-order','skip-global-duplicates','raw-word-case','skip-sort-index',
+                     'skip-shuffle-rank','skip-bitmap','logical-itemset-order','skip-itemset-sha','skip-actor','skip-round',
+                     'skip-generation','skip-progress','borrow-options','omit-round-primary','omit-universe-source-name',
+                     'borrow-binding-budget','allow-binding-reentry','allocate-in-binding'):
+        result.append(Case(f'word-traversal-{mutation}', 'R-08: native full-scope bitmap/rank/order/total and complete source identity cannot be bypassed',
+                           'controls', ('test_recovery_word_traversal.py','--mutation',mutation),r'^FAIL traversal-state:',
+                           r'Recovery word traversal: \d+ cases, \d+ checks, [1-9]\d* failures; frozen native sequence/WQEL, real source/replay, NVS/VFS ports; NOT HIL'))
     result.append(Case('recovery_eligibility_source', 'R-08: immutable native WQEL round, bounded canonical bytes/full identity and independent primary authority',
                        'runtime', ('test_recovery_eligibility_source.py',)))
     for mutation in ('ignore-round','allow-future','skip-crc','skip-canonical','unsupported-as-corrupt',

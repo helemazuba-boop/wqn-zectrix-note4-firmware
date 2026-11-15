@@ -148,6 +148,9 @@ def main():
         for name in ('word_local_session.h', 'word_local_session.cpp',
                      'word_study_store.h'):
             shutil.copy(root / 'main' / name, d / name)
+        (d / 'runtime').mkdir()
+        shutil.copy(root / 'main/runtime/session_codec_storage.h',
+                    d / 'runtime/session_codec_storage.h')
         (d / 'policy.cpp').write_text(POLICY_STUB, encoding='utf-8')
         (d / 'extend.cpp').write_text(
             '#include "word_study_store.h"\n'

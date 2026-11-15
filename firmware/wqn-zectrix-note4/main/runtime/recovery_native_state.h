@@ -5,6 +5,8 @@
 #include "runtime/recovery_content_binding.h"
 #include "runtime/recovery_descriptor_source.h"
 #include "runtime/recovery_descriptor_binding.h"
+#include "runtime/recovery_eligibility_source.h"
+#include "runtime/recovery_word_traversal.h"
 
 namespace wqn::runtime {
 struct RecoveryNativeStateRequest {
@@ -29,6 +31,9 @@ struct RecoveryNativeState {
     BoundedWordDescriptorOwner descriptor;
     RecoverySessionSourceProof descriptor_source;
     RecoveryDescriptorBindingProof descriptor_binding;
+    BoundedWordEligibilityOwner eligibility;
+    RecoverySessionSourceProof eligibility_source;
+    RecoveryWordTraversalProof word_traversal;
 };
 struct RecoveryNativeStateDeleter { void operator()(RecoveryNativeState*) const; };
 using RecoveryNativeStateOwner=std::unique_ptr<RecoveryNativeState,RecoveryNativeStateDeleter>;
@@ -36,6 +41,7 @@ struct RecoveryNativeStateProof {
     esp_err_t error=ESP_FAIL;
     bool native_state_complete=false, contexts_rechecked=false, content_source_complete=false;
     bool local_descriptor_complete=false;
+    bool word_traversal_complete=false;
     std::array<uint8_t,32> fingerprint{};
 };
 // Caller holds one StorageService transaction in recovery mode. Actual pinned
@@ -77,4 +83,14 @@ esp_err_t ReadRecoveryContentStateOnOwner(const RecoveryNativeStateRequest&,
 // recheck, UI-sized checkpoint construction and repair authority remain due.
 esp_err_t ReadRecoveryLocalWordStateOnOwner(const RecoveryNativeStateRequest&,const RecoveryDescriptorPin&,
     const RecoverySessionSourceBudget&,RecoveryNativeStateOwner*,RecoveryNativeStateProof*);
+// Stronger local consistency: full pinned universe/global duplicates, immutable
+// shuffle bitmap and original native traversal/segment/total before replay and
+// NVS recheck. Mode5 requires a pinned immutable eligibility source, whose full
+// round UUID is derived from the ORIGINAL descriptor seed. Mode0 rejects that
+// extra pin. All five flags are required. Fingerprint includes complete actual
+// traversal sources and primary/selected eligibility observations. Historical
+// scope/order/origin/actor/READY proof, post-network recheck, final96 checkpoint,
+// controlled repair/publication/rollback and HIL remain independent requirements.
+esp_err_t ReadRecoveryWordTraversalStateOnOwner(const RecoveryNativeStateRequest&,const RecoveryDescriptorPin&,
+    const RecoveryWordTraversalOptions&,const RecoverySessionSourceBudget&,RecoveryNativeStateOwner*,RecoveryNativeStateProof*);
 } // namespace wqn::runtime

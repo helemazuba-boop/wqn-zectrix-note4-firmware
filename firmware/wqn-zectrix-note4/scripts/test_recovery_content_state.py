@@ -23,6 +23,11 @@ MUTATIONS={
 def transform(mutation,name,text):
  if mutation and name==MUTATIONS[mutation][0]:
   _,old,new=MUTATIONS[mutation]
+  if mutation=='omit-content-name':
+   from test_outbox_forensics import function
+   block=function(text,'if(state.content_binding.content_complete){')
+   if block.count(old)!=1:raise RuntimeError('content-only fingerprint mutation boundary drift')
+   return text.replace(block,block.replace(old,new))
   if text.count(old)!=1:raise RuntimeError('content state mutation boundary drift')
   return text.replace(old,new)
  return text

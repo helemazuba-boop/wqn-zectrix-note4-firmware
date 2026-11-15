@@ -67,6 +67,21 @@ esp_err_t Fingerprint(const RecoveryNativeState& state,uint8_t mode,bool recheck
         number(d.window_first);number(d.window_items);number(d.segment_items);number(d.segment_position);
         number(d.start_index);number(d.total_count);
     }
+    if(state.word_traversal.traversal_complete){
+        constexpr char traversal_tag[]="WQN-R08-WORD-TRAVERSAL-1";bytes(traversal_tag,sizeof(traversal_tag)-1);
+        const auto& t=state.word_traversal;number(t.eligibility_bound);number(t.universe_items);number(t.eligibility_items);
+        number(t.selected_items);number(t.eligible_selected);number(t.segment_start);number(t.segment_items);
+        bytes(t.item_set_sha256.data(),t.item_set_sha256.size());number(t.pack_count);
+        if(t.eligibility_bound){
+            number(state.eligibility_source.backup);source(state.eligibility_source.primary);source(state.eligibility_source.selected);
+        }
+        for(size_t i=0;i<t.pack_count;++i){
+            const auto& pack=t.packs[i];const auto& pin=pack.requested_content;
+            bytes(pin.scope_id.data(),pin.scope_id.size());number(pin.content_revision);number(pack.session_pack_revision);
+            bytes(pin.sha256.data(),pin.sha256.size());bytes(pack.source.selected_basename.data(),pack.source.selected_basename.size());
+            number(pack.source.bytes);bytes(pack.source.sha256.data(),pack.source.sha256.size());number(pack.entry_count);
+        }
+    }
     if(error==0)error=mbedtls_sha256_finish(&hash,result->data());
     mbedtls_sha256_free(&hash);return error==0?ESP_OK:ESP_FAIL;
 }
@@ -84,19 +99,22 @@ void RecoveryNativeStateDeleter::operator()(RecoveryNativeState* p) const {
 }
 static esp_err_t ReadStateOnOwner(const RecoveryNativeStateRequest& request,
     const RecoverySessionSourceBudget& budget,RecoveryNativeStateOwner* output,RecoveryNativeStateProof* proof,bool verify_content,
-    const RecoveryDescriptorPin* descriptor=nullptr) {
+    const RecoveryDescriptorPin* descriptor=nullptr,const RecoveryWordTraversalOptions* traversal=nullptr) {
     if(!output || !proof)return ESP_ERR_INVALID_ARG;
     if(g_reading.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;
     Release release;const auto retained=request;const auto retained_budget=budget;
     const bool verify_descriptor=descriptor!=nullptr;
     const RecoveryDescriptorPin descriptor_pin=descriptor?*descriptor:RecoveryDescriptorPin{};
+    const RecoveryWordTraversalOptions traversal_options=traversal?*traversal:RecoveryWordTraversalOptions{};
+    const bool verify_traversal=traversal!=nullptr;
     *proof={};const auto fail=[&](esp_err_t e){
-        proof->native_state_complete=proof->contexts_rechecked=proof->content_source_complete=proof->local_descriptor_complete=false;proof->fingerprint={};return proof->error=e;
+        proof->native_state_complete=proof->contexts_rechecked=proof->content_source_complete=proof->local_descriptor_complete=false;proof->word_traversal_complete=false;proof->fingerprint={};return proof->error=e;
     };
     const bool word=retained.domain==RecoveryJournalDomain::kWord;
     if((!word && retained.domain!=RecoveryJournalDomain::kNote) || retained.journal.domain!=retained.domain ||
         retained_budget.deadline_us<=0 || (verify_descriptor&&(!word||!verify_content||
-            (retained.session.mode!=0&&retained.session.mode!=5))))return fail(ESP_ERR_INVALID_ARG);
+            (retained.session.mode!=0&&retained.session.mode!=5)))||
+       (verify_traversal&&(!verify_descriptor||traversal_options.has_eligibility_pin!=(retained.session.mode==5))))return fail(ESP_ERR_INVALID_ARG);
     if(!services::IsStorageServiceTask())return fail(ESP_ERR_INVALID_STATE);
     auto error=Check(retained_budget);if(error!=ESP_OK)return fail(error);
     StorageEvidenceBootContext boot;
@@ -152,6 +170,23 @@ static esp_err_t ReadStateOnOwner(const RecoveryNativeStateRequest& request,
         if(error!=ESP_OK)return fail(error);
         if(!s.content_binding.content_complete)return fail(ESP_ERR_INVALID_STATE);
     }
+    if(verify_traversal){
+        if(traversal_options.has_eligibility_pin){
+            RecoveryEligibilitySourceRequest eligibility_request;
+            const auto seed=storage_codec::View(s.descriptor->remote.seed);
+            if(seed.size()!=36)return fail(ESP_ERR_INVALID_STATE);
+            std::memcpy(eligibility_request.round_id.data(),seed.data(),seed.size());
+            eligibility_request.backup=traversal_options.eligibility_backup;
+            eligibility_request.expected_bytes=traversal_options.eligibility_bytes;
+            eligibility_request.expected_sha256=traversal_options.eligibility_sha256;
+            error=ReadRecoveryWordEligibilityOnOwner(eligibility_request,retained_budget,&s.eligibility,&s.eligibility_source);
+            if(error!=ESP_OK)return fail(error);
+            if(!s.eligibility_source.source_bytes_decoded||!s.eligibility)return fail(ESP_ERR_INVALID_STATE);
+        }
+        error=BindRecoveryWordTraversalOnOwner(*s.descriptor,s.eligibility.get(),s.context.pairing_binding,s.content_binding,retained_budget,&s.word_traversal);
+        if(error!=ESP_OK)return fail(error);
+        if(!s.word_traversal.traversal_complete)return fail(ESP_ERR_INVALID_STATE);
+    }
     if(word){
         BoundedWordSessionOwner replayed;
         error=ReplayRecoveryWordJournal(s.journal,*s.word,replay_budget,&replayed,&s.replay);
@@ -181,6 +216,7 @@ static esp_err_t ReadStateOnOwner(const RecoveryNativeStateRequest& request,
     *output=std::move(candidate);proof->fingerprint=before;
     proof->content_source_complete=verify_content;
     proof->local_descriptor_complete=verify_descriptor;
+    proof->word_traversal_complete=verify_traversal;
     proof->contexts_rechecked=proof->native_state_complete=true;return proof->error=ESP_OK;
 }
 esp_err_t ReadRecoveryNativeStateOnOwner(const RecoveryNativeStateRequest& r,const RecoverySessionSourceBudget& b,
@@ -189,4 +225,6 @@ esp_err_t ReadRecoveryContentStateOnOwner(const RecoveryNativeStateRequest& r,co
     RecoveryNativeStateOwner* o,RecoveryNativeStateProof* p){return ReadStateOnOwner(r,b,o,p,true);}
 esp_err_t ReadRecoveryLocalWordStateOnOwner(const RecoveryNativeStateRequest& r,const RecoveryDescriptorPin& d,
     const RecoverySessionSourceBudget& b,RecoveryNativeStateOwner* o,RecoveryNativeStateProof* p){return ReadStateOnOwner(r,b,o,p,true,&d);}
+esp_err_t ReadRecoveryWordTraversalStateOnOwner(const RecoveryNativeStateRequest& r,const RecoveryDescriptorPin& d,
+    const RecoveryWordTraversalOptions& t,const RecoverySessionSourceBudget& b,RecoveryNativeStateOwner* o,RecoveryNativeStateProof* p){return ReadStateOnOwner(r,b,o,p,true,&d,&t);}
 } // namespace wqn::runtime
