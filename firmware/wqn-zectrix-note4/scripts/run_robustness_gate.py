@@ -27,6 +27,13 @@ class Case:
 
 def cases():
     result = []
+    result.append(Case('recovery_eligibility_source', 'R-08: immutable native WQEL round, bounded canonical bytes/full identity and independent primary authority',
+                       'runtime', ('test_recovery_eligibility_source.py',)))
+    for mutation in ('ignore-round','allow-future','skip-crc','skip-canonical','unsupported-as-corrupt',
+                     'allow-pin-alias','borrow-round-request','allocate-in-decoder'):
+        result.append(Case(f'eligibility-source-{mutation}', 'R-08: latest cache, unsupported round material and short-token collisions cannot authorize immutable round admission',
+                           'controls', ('test_recovery_eligibility_source.py','--mutation',mutation),r'^FAIL eligibility-source:',
+                           r'Recovery eligibility source: \d+ cases, \d+ checks, [1-9]\d* failures; frozen WQEL producer/SDK CRC, explicit VFS ports; NOT HIL'))
     result.append(Case('descriptor_family_preservation', 'R-08: ordinary descriptor primary authority, full-SID family GC/pin preservation and legitimate backup recovery',
                        'runtime', ('test_descriptor_family_preservation.py',)))
     for mutation in ('io-fallback','unknown-header-backup','format-as-corrupt','payload-as-corrupt','oversize-as-corrupt',

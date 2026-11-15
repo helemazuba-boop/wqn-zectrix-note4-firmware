@@ -100,12 +100,15 @@ esp_err_t Ordinary{domain}ForTest(const char* path,Persisted{domain}Session* s){
   if runtime.count(old)!=1:raise RuntimeError('runtime mutation boundary drift')
   runtime=runtime.replace(old,new)
  (directory/'runtime.cpp').write_text(runtime)
+ eligibility=(ROOT/'main/runtime/bounded_word_eligibility.cpp').read_text()
+ if source_transform:eligibility=source_transform('bounded_word_eligibility',eligibility)
+ (directory/'eligibility.cpp').write_text(eligibility)
  flags=['-O1','-g','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-sanitize-recover=all','-fno-omit-frame-pointer','-fno-pie']
  subprocess.run(['gcc',*flags,'-I'+str(sdk/'components/esp_rom/include'),'-c',str(sdk/'components/esp_rom/linux/esp_rom_crc.c'),'-o',str(directory/'crc.o')],check=True,timeout=30)
  binary=directory/'native'
  subprocess.run(['g++','-std=c++17',*flags,'-no-pie','-DWQN_WORD_STUDY_SCHEMA_SHA256="host"','-DWQN_NOTE_STUDY_SCHEMA_SHA256="host"','-DWQN_DEVICE_CONTROL_SCHEMA_SHA256="host"','-DWQN_PROBLEM_STUDY_SCHEMA_SHA256="host"',
   '-I'+str(directory),'-I'+str(ROOT/'main'),'-I'+str(ROOT/'components/device_protocol/include'),'-I'+str(sdk/'components/esp_common/include'),'-I'+str(sdk/'components/esp_rom/include'),
-  *codecs,str(directory/'runtime.cpp'),str(fixture or ROOT/'scripts/testdata/recovery_session_source.cpp'),*[str(p) for p in extra_sources],str(ROOT/'scripts/testdata/session_allocation_monitor.cpp'),str(directory/'crc.o'),'-lcrypto','-o',str(binary),
+  *codecs,str(directory/'runtime.cpp'),str(directory/'eligibility.cpp'),str(fixture or ROOT/'scripts/testdata/recovery_session_source.cpp'),*[str(p) for p in extra_sources],str(ROOT/'scripts/testdata/session_allocation_monitor.cpp'),str(directory/'crc.o'),'-lcrypto','-o',str(binary),
   *['-Wl,--wrap='+n for n in ['open','read','__read_chk','fstat','stat','close',*extra_wraps]]],check=True,timeout=90)
  return binary
 

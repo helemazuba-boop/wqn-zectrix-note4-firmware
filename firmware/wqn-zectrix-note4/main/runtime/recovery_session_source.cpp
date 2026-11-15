@@ -1,5 +1,6 @@
 #include "runtime/recovery_session_source.h"
 #include "runtime/recovery_descriptor_source.h"
+#include "runtime/recovery_eligibility_source.h"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -112,6 +113,12 @@ bool Corrupt(const RecoverySessionSourceObservation& primary) {
     return primary.decode_error == ESP_ERR_INVALID_VERSION || primary.decode_error == ESP_ERR_INVALID_CRC ||
         primary.decode_error == ESP_ERR_INVALID_RESPONSE || primary.decode_error == ESP_ERR_INVALID_SIZE;
 }
+template<class Session> bool SourceIdentity(const Session& parsed,uint8_t mode){
+    return static_cast<unsigned>(parsed.remote.mode)==mode&&Uuid(storage_codec::View(parsed.remote.session_id));
+}
+bool SourceIdentity(const BoundedWordEligibility& parsed,uint8_t mode){
+    return mode==0&&Uuid(storage_codec::View(parsed.round_id));
+}
 template<class Session>
 esp_err_t Run(const RecoverySessionSourceRequest& request, const RecoverySessionSourceBudget& budget,
     BoundedSessionOwner<Session>* session, RecoverySessionSourceProof* proof, unsigned modes, size_t cap,
@@ -144,7 +151,7 @@ esp_err_t Run(const RecoverySessionSourceRequest& request, const RecoverySession
     if (e != ESP_OK) return fail(e);
     if (proof->selected.size != retained.expected_bytes || proof->selected.sha256 != retained.expected_sha256)
         return fail(ESP_ERR_INVALID_CRC);
-    if (static_cast<unsigned>(parsed->remote.mode) != retained.mode || !Uuid(storage_codec::View(parsed->remote.session_id)))
+    if (!SourceIdentity(*parsed,retained.mode))
         return fail(ESP_ERR_INVALID_STATE);
     e = Check(retained_budget); if (e != ESP_OK) return fail(e);
     *session = std::move(parsed);
@@ -183,6 +190,29 @@ esp_err_t ReadRecoveryWordDescriptorOnOwner(const RecoveryDescriptorSourceReques
         valid?primary:nullptr,valid?backup:nullptr,DecodeBoundedWordDescriptorBytes);
     if(error!=ESP_OK)return error;
     if(storage_codec::View(candidate->remote.session_id)!=sid){
+        proof->source_bytes_decoded=false;return proof->error=ESP_ERR_INVALID_STATE;
+    }
+    *output=std::move(candidate);return ESP_OK;
+}
+esp_err_t ReadRecoveryWordEligibilityOnOwner(const RecoveryEligibilitySourceRequest& request,
+    const RecoverySessionSourceBudget& budget,BoundedWordEligibilityOwner* output,RecoverySessionSourceProof* proof)
+{
+    if(!output||!proof)return ESP_ERR_INVALID_ARG;
+    const RecoveryEligibilitySourceRequest frozen=request;
+    const std::string_view round(frozen.round_id.data(),36);
+    const bool valid=frozen.round_id[36]==0&&Uuid(round);
+    char primary[40]="/storage/we",backup[40]="/storage/we";
+    if(valid){
+        size_t at=11;
+        for(char c:round){if(c!='-'&&at<35)primary[at]=backup[at]=c,++at;}
+        std::memcpy(primary+35,".v1",4);std::memcpy(backup+35,".bak",5);
+    }
+    const RecoverySessionSourceRequest pin{0,frozen.backup,frozen.expected_bytes,frozen.expected_sha256};
+    BoundedWordEligibilityOwner candidate;
+    const auto error=Run(pin,budget,&candidate,proof,1,RetainedWordEligibilityMaxBytes(),
+        valid?primary:nullptr,valid?backup:nullptr,DecodeBoundedWordEligibilityBytes);
+    if(error!=ESP_OK)return error;
+    if(storage_codec::View(candidate->round_id)!=round){
         proof->source_bytes_decoded=false;return proof->error=ESP_ERR_INVALID_STATE;
     }
     *output=std::move(candidate);return ESP_OK;
