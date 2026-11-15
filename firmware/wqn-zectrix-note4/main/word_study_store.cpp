@@ -2784,13 +2784,12 @@ struct LocalDescriptorFields {
 esp_err_t ParseLocalDescriptorHeader(
     const uint8_t* data, size_t size, LocalDescriptorFields* fields)
 {
-    if (fields == nullptr || size < kLocalDescriptorHeaderBytes) {
-        return ESP_ERR_INVALID_RESPONSE;
-    }
+    if (fields == nullptr || data == nullptr) return ESP_ERR_INVALID_ARG;
+    if (size < kLocalDescriptorHeaderBytes) return ESP_ERR_INVALID_SIZE;
     if (ReadLe(data, 4) != kLocalDescriptorMagic ||
         ReadLe(data + 4, 2) != kLocalDescriptorVersion ||
         ReadLe(data + 6, 2) != 0) {
-        return ESP_ERR_INVALID_CRC;
+        return ESP_ERR_INVALID_STATE;
     }
     const uint32_t crc = static_cast<uint32_t>(
         ReadLe(data + kLocalDescriptorCrcOffset, 4));
@@ -2804,7 +2803,7 @@ esp_err_t ParseLocalDescriptorHeader(
     const char* uuid = reinterpret_cast<const char*>(data + 20);
     size_t len = 0;
     while (len < 37 && uuid[len] != '\0') ++len;
-    if (len == 37) return ESP_ERR_INVALID_RESPONSE;
+    if (len != 36) return ESP_ERR_INVALID_STATE;
     fields->session_uuid.assign(uuid, len);
     return ESP_OK;
 }
@@ -2814,10 +2813,9 @@ esp_err_t DecodeLocalDescriptor(
     const std::string& expected_session_id,
     wqn::LocalWordSessionDescriptor* out)
 {
-    if (out == nullptr || bytes.size() < kLocalDescriptorHeaderBytes ||
-        bytes.size() > kLocalDescriptorMaxFileBytes) {
-        return ESP_ERR_INVALID_RESPONSE;
-    }
+    if (out == nullptr) return ESP_ERR_INVALID_ARG;
+    if (bytes.size() < kLocalDescriptorHeaderBytes) return ESP_ERR_INVALID_SIZE;
+    if (bytes.size() > kLocalDescriptorMaxFileBytes) return ESP_ERR_NOT_SUPPORTED;
     LocalDescriptorFields header;
     esp_err_t parsed = ParseLocalDescriptorHeader(bytes.data(), bytes.size(),
                                                   &header);
@@ -2826,11 +2824,11 @@ esp_err_t DecodeLocalDescriptor(
     // session's id (path-collision / mislabeled-file defence).
     if (!wqn::IsValidLocalSessionUuid(header.session_uuid) ||
         header.session_uuid != expected_session_id) {
-        return ESP_ERR_INVALID_RESPONSE;
+        return ESP_ERR_INVALID_STATE;
     }
     if (header.session_size > kMaxSessionPayloadBytes ||
         kLocalDescriptorHeaderBytes + header.session_size != bytes.size()) {
-        return ESP_ERR_INVALID_RESPONSE;  // strict length, no trailing bytes
+        return ESP_ERR_INVALID_SIZE;  // known framing length, no trailing bytes
     }
     std::vector<uint8_t> payload(
         bytes.begin() + kLocalDescriptorHeaderBytes, bytes.end());
@@ -2838,17 +2836,19 @@ esp_err_t DecodeLocalDescriptor(
         return ESP_ERR_INVALID_CRC;
     }
     wqn::PersistedWordSession session;
-    if (!DecodeSession(payload, &session)) return ESP_ERR_INVALID_RESPONSE;
+    if (!DecodeSession(payload, &session)) return ESP_ERR_INVALID_STATE;
+    wqn::storage_codec::Comparator canonical(payload.data(),payload.size());
+    if (!EncodeSessionInto(session,&canonical) || !canonical.matches()) return ESP_ERR_INVALID_STATE;
     if (!wqn::IsValidLocalSessionUuid(session.remote.session_id) ||
         session.remote.session_id != expected_session_id ||
         session.remote.session_id != header.session_uuid) {
-        return ESP_ERR_INVALID_RESPONSE;
+        return ESP_ERR_INVALID_STATE;
     }
     wqn::LocalWordSessionDescriptor descriptor;
     descriptor.session = std::move(session);
     descriptor.total_count = header.total_count;
     if (!LocalDescriptorSemanticsValid(descriptor)) {
-        return ESP_ERR_INVALID_RESPONSE;
+        return ESP_ERR_INVALID_STATE;
     }
     *out = std::move(descriptor);
     return ESP_OK;
@@ -2873,13 +2873,14 @@ esp_err_t ReadLocalDescriptorFile(
     while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
         if (bytes.size() + read > kLocalDescriptorMaxFileBytes) {
             std::fclose(file);
-            return ESP_ERR_INVALID_RESPONSE;  // oversize -> corrupt, NOT IO missing
+            return ESP_ERR_NOT_SUPPORTED;  // unknown complete material is held
         }
         bytes.insert(bytes.end(), buffer, buffer + read);
     }
     const bool io_error = std::ferror(file) != 0;
+    const bool at_eof = std::feof(file) != 0;
     const bool closed = std::fclose(file) == 0;
-    if (io_error || !closed) return ESP_FAIL;  // unknown IO -> conservative
+    if (io_error || !at_eof || !closed) return ESP_FAIL;  // unknown IO -> conservative
     if (raw != nullptr) *raw = bytes;
     return DecodeLocalDescriptor(bytes, expected_session_id, out);
 }
@@ -2892,6 +2893,10 @@ esp_err_t ReadLocalDescriptorFamily(
     if (!DeriveLocalDescriptorPaths(id, p, t, b)) return ESP_ERR_INVALID_ARG;
     const esp_err_t primary = ReadLocalDescriptorFile(p, id, out, raw);
     if (primary == ESP_OK) return ESP_OK;
+    // Explicit full-SID loads may recover only known absence/framing/CRC
+    // corruption. An unknown primary cannot authorize an older backup.
+    if (primary != ESP_ERR_NOT_FOUND && primary != ESP_ERR_INVALID_SIZE &&
+        primary != ESP_ERR_INVALID_CRC) return primary;
     const esp_err_t backup = ReadLocalDescriptorFile(b, id, out, raw);
     if (backup == ESP_OK) return ESP_OK;
     if (primary != ESP_ERR_NOT_FOUND) return primary;
@@ -2918,8 +2923,7 @@ esp_err_t ReadLocalDescriptorSessionId(const char* path, std::string* session_id
     LocalDescriptorFields fields;
     esp_err_t parsed = ParseLocalDescriptorHeader(
         header, sizeof(header), &fields);
-    if (parsed != ESP_OK) return parsed == ESP_ERR_INVALID_CRC
-        ? ESP_ERR_INVALID_CRC : ESP_FAIL;
+    if (parsed != ESP_OK) return parsed;
     if (!wqn::IsValidLocalSessionUuid(fields.session_uuid)) return ESP_FAIL;
     *session_id = fields.session_uuid;
     return ESP_OK;
@@ -2962,7 +2966,10 @@ esp_err_t ReadCanonicalLocalFamily(const std::string& canonical,
     const std::string backup = canonical.substr(0, canonical.size() - 3) + ".bak";
     std::string id;
     esp_err_t result = ReadLocalDescriptorSessionId(canonical.c_str(), &id);
-    if (result != ESP_OK) result = ReadLocalDescriptorSessionId(backup.c_str(), &id);
+    // GC/pin collection has no independently supplied full SID. A corrupt or
+    // unreadable primary header cannot be identified by a colliding backup.
+    // Explicit SID loads above still support known-corrupt primary recovery.
+    if (result == ESP_ERR_NOT_FOUND) result = ReadLocalDescriptorSessionId(backup.c_str(), &id);
     if (result != ESP_OK) return result;
     char p[40] = {}, t[40] = {}, b[40] = {};
     if (!DeriveLocalDescriptorPaths(id, p, t, b) || canonical != p)
@@ -3000,6 +3007,19 @@ esp_err_t LocalFamiliesBytes(
 // written directly by the sync worker after the cache was first loaded would be
 // invisible there). A read error is NOT proof of "no reference" -- the caller
 // refuses to clean anything when ScanOutbox fails.
+// Destructive GC acts on a shortened filename family. A different full SID
+// sharing that exact (case-preserving) token must protect the same files.
+bool LocalDescriptorSameFamily(std::string_view a,std::string_view b)
+{
+    if (!wqn::protocol::outbox::values::Uuid(a) || !wqn::protocol::outbox::values::Uuid(b)) return false;
+    size_t hex=0;
+    for (size_t i=0;i<a.size();++i) {
+        if (a[i]=='-') continue;
+        if (a[i]!=b[i]) return false;
+        if (++hex==kLocalDescriptorTokenChars) return true;
+    }
+    return false;
+}
 esp_err_t LocalDescriptorHasOutboxReference(
     const OutboxScan& scan,
     const std::string& session_id,
@@ -3009,8 +3029,11 @@ esp_err_t LocalDescriptorHasOutboxReference(
     if (referenced == nullptr || scan_ok == nullptr) return ESP_ERR_INVALID_ARG;
     *referenced = true;   // conservative default
     *scan_ok = false;
+    bool unknown=false;
     const auto references = [&](const OutboxRecord& record) {
-        return std::strcmp(record.session_id, session_id.c_str()) == 0;
+        const auto id=wqn::storage_codec::View(record.session_id);
+        if (!wqn::protocol::outbox::values::Uuid(id)) { unknown=true;return true; }
+        return LocalDescriptorSameFamily(id,session_id);
     };
     bool found =
         std::any_of(scan.pending.begin(), scan.pending.end(), references) ||
@@ -3028,6 +3051,7 @@ esp_err_t LocalDescriptorHasOutboxReference(
             if (blocked && references(pending)) { found = true; break; }
         }
     }
+    if (unknown) return ESP_ERR_INVALID_STATE;
     *referenced = found;
     *scan_ok = true;
     return ESP_OK;
@@ -3051,7 +3075,9 @@ esp_err_t LocalDescriptorIsResumableSlot(
         if (result != ESP_OK) return result;
         // Completed current slots carry the hand-off cursor until their
         // successor is durably published; active=false does not authorize GC.
-        if (parsed.remote.session_id == session_id) { *slots_ok = true; return ESP_OK; }
+        if (!parsed.remote.session_id.empty() &&
+            !wqn::protocol::outbox::values::Uuid(wqn::storage_codec::View(parsed.remote.session_id))) return ESP_ERR_INVALID_STATE;
+        if (LocalDescriptorSameFamily(parsed.remote.session_id,session_id)) { *slots_ok = true; return ESP_OK; }
     }
     *resumable = false;
     *slots_ok = true;
@@ -3131,6 +3157,7 @@ esp_err_t LoadLocalDescriptorTransaction(void* opaque)
 esp_err_t PruneLocalDescriptorsImpl(const std::string& active_session_id)
 {
     if (!wqn::IsWordDeckScopeReady()) return ESP_ERR_INVALID_STATE;
+    if (!active_session_id.empty() && !wqn::protocol::outbox::values::Uuid(active_session_id)) return ESP_ERR_INVALID_ARG;
     std::vector<std::string, wqn::WordStorePsramAllocator<std::string>> primaries;
     ESP_RETURN_ON_ERROR(ListLocalDescriptorPrimaries(&primaries), kTag, "list descriptor GC");
     OutboxScan fresh_scan;
@@ -3149,7 +3176,7 @@ esp_err_t PruneLocalDescriptorsImpl(const std::string& active_session_id)
         ESP_RETURN_ON_ERROR(LocalDescriptorIsResumableSlot(id, &retained, &slots_ok),
                             kTag, "descriptor slot proof");
         if (!outbox_ok || !slots_ok) return ESP_FAIL;
-        if (referenced || retained || id == active_session_id) continue;
+        if (referenced || retained || LocalDescriptorSameFamily(id,active_session_id)) continue;
         const std::string stem = canonical.substr(0, canonical.size() - 3);
         for (const char* ext : {".v1", ".bak", ".tmp"}) {
             if (std::remove((stem + ext).c_str()) != 0 && errno != ENOENT) return ESP_FAIL;

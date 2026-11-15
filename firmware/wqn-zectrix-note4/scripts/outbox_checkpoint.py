@@ -110,8 +110,9 @@ def decode_session(raw, domain):
 
 def descriptor_semantics(s, total):
     if not s['active'] or s['paused'] or s['position'] != 0 or s['phase'] != 0 or \
-            s['mode'] != 0 or s['purpose'] != 0 or s['ordering'] != 0 or not s['include'] or \
-            s['next_sequence'] != 0 or s['progress_revision'] != 0 or s['has_more'] or s['cursor'] or \
+            not ((s['mode'] == 0 and s['ordering'] == 0 and s['include']) or
+                 (s['mode'] == 5 and s['ordering'] == 5 and not s['include'])) or s['purpose'] != 0 or \
+            s['next_sequence'] != 0 or not 0 <= s['progress_revision'] <= MAX_SAFE or s['has_more'] or s['cursor'] or \
             not 1 <= s['optional_count'] <= 500 or not URL_SEED.fullmatch(s['seed']) or \
             not f.UUID.fullmatch(s['session_id']) or not s['items'] or \
             not s['start_index'] < total <= 10000 or len(s['items']) > total - s['start_index'] or \
@@ -129,16 +130,20 @@ def descriptor_semantics(s, total):
 
 
 def decode_descriptor(raw, expected_session_id):
-    if not 61 <= len(raw) <= 96 * 1024:
-        return {'native_error': 264}
+    if len(raw) < 61:
+        return {'native_error': 260}
+    if len(raw) > 96 * 1024:
+        return {'native_error': 262}
     magic, version, reserved, size, crc, total = struct.unpack_from('<IHHIII', raw)
-    if magic != 0x534C4457 or version != 1 or reserved or \
-            struct.unpack_from('<I', raw, 57)[0] != f.journal_crc(raw[:57]):
+    if magic != 0x534C4457 or version != 1 or reserved:
+        return {'native_error': 259}
+    if struct.unpack_from('<I', raw, 57)[0] != f.journal_crc(raw[:57]):
         return {'native_error': 265}
     sid = raw[20:57].split(b'\0', 1)[0].decode('latin1')
-    if not f.UUID.fullmatch(sid) or sid != expected_session_id or \
-            size > MAX_PAYLOAD['word'] or size + 61 != len(raw):
-        return {'native_error': 264}
+    if not f.UUID.fullmatch(sid) or sid != expected_session_id:
+        return {'native_error': 259}
+    if size > MAX_PAYLOAD['word'] or size + 61 != len(raw):
+        return {'native_error': 260}
     if f.journal_crc(raw[61:]) != crc:
         return {'native_error': 265}
     try:
@@ -147,7 +152,7 @@ def decode_descriptor(raw, expected_session_id):
             raise DecodeError('descriptor semantics')
         return {'native_error': 0, 'value': value, 'total_count': total}
     except DecodeError:
-        return {'native_error': 264}
+        return {'native_error': 259}
 
 
 def decode_cursor(raw, session_id):
@@ -199,7 +204,7 @@ class Material:
     def reference(self, name):
         return {'file': name, **{k: self.manifest['files'][name][k] for k in ('bytes', 'sha256')}}
 
-    def choose(self, stem, decoder, expected_mode=None):
+    def choose(self, stem, decoder, expected_mode=None, known_corruption=None):
         attempts = []
         for suffix in ('v1', 'bak'):
             name = stem + '.' + suffix
@@ -213,6 +218,10 @@ class Material:
                 if expected_mode is not None and parsed['value']['mode'] != expected_mode:
                     return None, None, attempts, 'session_slot_mode_mismatch'
                 return parsed['value'], name, attempts, None
+            if known_corruption is not None and parsed['native_error'] not in known_corruption:
+                # A complete unsupported descriptor or mismatched full SID
+                # cannot authorize an older backup, even in an offline plan.
+                return None, None, attempts, 'primary_material_unsupported'
         return None, None, attempts, 'session_material_missing_or_invalid'
 
     def validate(self, row):
@@ -250,13 +259,17 @@ class Material:
             descriptor_stem = 'wl' + s['session_id'].replace('-', '')[:24]
             if any(descriptor_stem + '.' + suffix in self.manifest['files'] for suffix in ('v1', 'bak', 'tmp')):
                 descriptor, descriptor_file, traces, error = self.choose(descriptor_stem,
-                    lambda raw: decode_descriptor(raw, s['session_id']))
+                    lambda raw: decode_descriptor(raw, s['session_id']), s['mode'], (260, 265))
                 result['descriptor_attempts'] = traces
                 if error:
                     return held('descriptor_missing_or_invalid')
                 result['descriptor_source'] = self.reference(descriptor_file)
+                if descriptor['mode'] == 5:
+                    # Raw native decoding supports shuffle, but this legacy
+                    # offline checker has no immutable round/origin admission.
+                    return held('descriptor_round_context_unverified')
                 if any(s[k] != descriptor[k] for k in ('session_id', 'mode', 'purpose', 'ordering', 'seed',
-                        'include', 'start_index', 'scope_generation', 'deck_ids', 'snapshot')) or \
+                        'include', 'optional_count', 'progress_revision', 'start_index', 'scope_generation', 'deck_ids', 'snapshot')) or \
                         any(item not in descriptor['items'] for item in s['items']):
                     return held('descriptor_session_binding_mismatch')
         checkpoint = row['local_checkpoint']

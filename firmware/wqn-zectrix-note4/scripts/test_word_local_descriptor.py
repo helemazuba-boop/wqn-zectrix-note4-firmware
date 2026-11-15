@@ -168,7 +168,8 @@ inline void WqnFixtureLog(const char*, const char*, ...) {}
 '''
 
 
-def main(fixture_source=None, *, source=None, mutation=None, real_protocol=False):
+def main(fixture_source=None, *, source=None, mutation=None, real_protocol=False,
+         extra_wraps=(), real_crc=False, sanitizers=False):
     root = Path(__file__).resolve().parents[1]
     gpp = shutil.which('g++')
     if not gpp:
@@ -220,14 +221,22 @@ const char* CandidatePolicyVersionName(Ordering o){
 }}
 ''', encoding='utf-8')
         extra_sources = []
+        if real_crc:
+            sdk = Path(os.environ.get('IDF_PATH', '/home/unknow/esp/esp-idf-v5.5'))
+            (d/'esp_rom_crc.h').write_bytes((sdk/'components/esp_rom/include/esp_rom_crc.h').read_bytes())
+            subprocess.run(['gcc','-O1','-I'+str(sdk/'components/esp_rom/include'),'-c',
+                            str(sdk/'components/esp_rom/linux/esp_rom_crc.c'),'-o',str(d/'crc.o')],
+                           check=True,timeout=30)
+            extra_sources += [str(d/'crc.o')]
         if real_protocol:
             cjson = Path(os.environ.get('IDF_PATH', '/home/unknow/esp/esp-idf-v5.5'))/'components/json/cJSON'
             (d / 'policy.cpp').write_text('', encoding='utf-8')
-            extra_sources = ['-I'+str(cjson), '-I'+str(root/'components/device_protocol/include'),
+            extra_sources += ['-I'+str(cjson), '-I'+str(root/'components/device_protocol/include'),
                              str(root/'components/device_protocol/word_study.cpp'),
                              str(cjson/'cJSON.c')]
         cmd = [
             gpp, '-std=c++17', '-Wall', '-Wextra', '-Werror',
+            *(['-O1','-g','-fsanitize=address,undefined','-fno-sanitize-recover=all','-fno-omit-frame-pointer','-fno-pie','-no-pie'] if sanitizers else []),
             '-include', str(d / 'wqn_macros.h'),
             '-I' + str(d), '-I' + str(root / 'main'),
             '-I' + str(root/'components/device_protocol/include'),
@@ -240,6 +249,7 @@ const char* CandidatePolicyVersionName(Ordering o){
             str(d / 'fixture.cpp'),
             *extra_sources,
             '-Wl,--wrap=fopen,--wrap=rename,--wrap=remove,--wrap=stat,--wrap=opendir',
+            *['-Wl,--wrap='+name for name in extra_wraps],
             '-lcrypto', '-o', str(d / 'test'),
         ]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)

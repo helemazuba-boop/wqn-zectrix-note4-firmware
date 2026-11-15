@@ -27,6 +27,13 @@ class Case:
 
 def cases():
     result = []
+    result.append(Case('descriptor_family_preservation', 'R-08: ordinary descriptor primary authority, full-SID family GC/pin preservation and legitimate backup recovery',
+                       'runtime', ('test_descriptor_family_preservation.py',)))
+    for mutation in ('io-fallback','unknown-header-backup','format-as-corrupt','payload-as-corrupt','oversize-as-corrupt',
+                     'ignore-eof','ignore-active-token','ignore-outbox-token','ignore-slot-token'):
+        result.append(Case(f'descriptor-family-{mutation}', 'R-08: unknown primary/header/EOF and shortened filename collisions cannot authorize backup or destructive family cleanup',
+                           'controls', ('test_descriptor_family_preservation.py','--mutation',mutation),r'^FAIL: family ',
+                           r'Descriptor family assertions: \d+ complete; real POSIX \+ production store \+ SDK CRC; NOT HIL\n\d+ PASS / [1-9]\d* FAIL \(real descriptor codec/files/seam; NOT HIL\)\nDescriptor family preservation complete; full production store/real POSIX/SDK CRC; NOT HIL'))
     result.append(Case('recovery_descriptor_source', 'R-08: actual native descriptor payload, full SID, bounded owner and independent backup admission',
                        'runtime', ('test_recovery_descriptor_source.py',)))
     for mutation in ('ignore-full-sid','ignore-header-sid','allow-future','payload-as-corrupt','ignore-semantics',
@@ -338,7 +345,8 @@ def cases():
         result.append(Case(f'reconcile-{mutation}', 'R-08 ongoing: exact payload, suspend intent and derived evidence', 'controls',
                            ('test_outbox_reconcile.py', '--mutation', mutation), r'^FAIL reconcile:',
                            r'Outbox reconciliation: \d+ scenarios, [1-9]\d* failures, 0 errors \(NOT HIL\)'))
-    for mutation in ('allow-window-mismatch', 'trust-legacy-nvs'):
+    for mutation in ('allow-window-mismatch', 'trust-legacy-nvs','allow-descriptor-unsupported-backup',
+                     'ignore-descriptor-config','admit-descriptor-shuffle'):
         result.append(Case(f'checkpoint-{mutation}', 'R-08 ongoing: representable checkpoint and unverified NVS context', 'controls',
                            ('test_outbox_checkpoint.py', '--mutation', mutation), r'^FAIL checkpoint:',
                            r'Outbox checkpoint: \d+ scenarios, [1-9]\d* failures, 0 errors \(NOT HIL\)'))

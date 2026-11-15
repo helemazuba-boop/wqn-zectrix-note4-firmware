@@ -160,6 +160,69 @@ class CheckpointTests(unittest.TestCase):
         wrong = '11111111-1111-1111-1111-111111111112'
         self.assertEqual(M.decode_descriptor(raw,wrong)['native_error'], self.native_error(raw,'word',True,wrong))
 
+    def descriptor_repack(self, raw, offset, value, kind='B'):
+        raw=bytearray(raw);struct.pack_into('<'+kind,raw,offset,value)
+        struct.pack_into('<I',raw,12,f.journal_crc(raw[61:]))
+        struct.pack_into('<I',raw,57,f.journal_crc(raw[:57]));return bytes(raw)
+
+    def test_descriptor_unknown_and_capacity_errors_match_native(self):
+        raw=(self.native/'word/checkpoint-descriptor.bin').read_bytes()
+        for changed,expected in (
+            (self.descriptor_repack(raw,4,2,'H'),259),
+            (self.descriptor_repack(raw,6,1,'H'),259),
+            (self.descriptor_repack(raw,16,0,'I'),259),
+            (self.descriptor_repack(raw,61,2),259),
+            (raw[:30],260),(raw+b'x',260),(raw+bytes(96*1024-len(raw)+1),262),
+        ):
+            self.assertEqual(M.decode_descriptor(changed,SID)['native_error'],expected)
+            self.assertEqual(self.native_error(changed,'word',True),expected)
+
+    def test_descriptor_shuffle_and_nonzero_progress_decode_without_admission(self):
+        raw=(self.native/'word/checkpoint-descriptor.bin').read_bytes()
+        progress=self.descriptor_repack(raw,len(raw)-8,7,'Q')
+        shuffle=self.descriptor_repack(self.descriptor_repack(self.descriptor_repack(progress,64,5),66,5),67,0)
+        for changed in (progress,shuffle):
+            self.assertEqual(M.decode_descriptor(changed,SID)['native_error'],0)
+            self.assertEqual(self.native_error(changed,'word',True),0)
+        source=self.session(local=True)
+        for offset,value in ((3,5),(5,5),(6,0)):
+            source=self.repack(source,offset,value)
+        source=self.repack(source,len(source)-24,7,'Q')
+        row=self.row();row['mode']=5
+        result=self.material({'wsh.v1':source,TOKEN+'.v1':shuffle}).validate(row)
+        self.assertEqual(result['state'],'held')
+        self.assertEqual(result['reason'],'descriptor_round_context_unverified')
+
+    def test_unsupported_descriptor_primary_never_authorizes_backup(self):
+        raw=(self.native/'word/checkpoint-descriptor.bin').read_bytes()
+        wrong=self.descriptor_repack(raw,55,ord('2'))
+        for changed in (self.descriptor_repack(raw,4,2,'H'),self.descriptor_repack(raw,16,0,'I'),wrong):
+            result=self.material({'wsq.v1':self.session(local=True),TOKEN+'.v1':changed,TOKEN+'.bak':raw}).validate(self.row())
+            self.assertEqual(result['state'],'held')
+            self.assertEqual(result['reason'],'descriptor_missing_or_invalid')
+            self.assertEqual(len(result['descriptor_attempts']),1)
+            self.assertEqual(result['descriptor_attempts'][0]['native_error'],259)
+
+    def test_known_descriptor_corruption_keeps_legitimate_backup_recovery(self):
+        raw=(self.native/'word/checkpoint-descriptor.bin').read_bytes()
+        damaged=bytearray(raw);damaged[-1]^=1
+        row=self.row();row['local_checkpoint']['next_position']=1
+        for changed in (bytes(damaged),raw[:30]):
+            result=self.material({'wsq.v1':self.session(local=True),TOKEN+'.v1':changed,TOKEN+'.bak':raw}).validate(row)
+            self.assertEqual(result['state'],'structurally_replayable')
+            self.assertEqual(result['descriptor_source']['file'],TOKEN+'.bak')
+
+    def test_descriptor_optional_count_and_progress_are_immutable_bindings(self):
+        raw=(self.native/'word/checkpoint-descriptor.bin').read_bytes()
+        progress=self.descriptor_repack(raw,len(raw)-8,7,'Q')
+        row=self.row();row['local_checkpoint']['next_position']=1
+        for changed in (progress,self.descriptor_repack(raw,77,1,'I')):
+            result=self.material({'wsq.v1':self.session(local=True),TOKEN+'.v1':changed}).validate(row)
+            self.assertEqual(result.get('reason'),'descriptor_session_binding_mismatch')
+        source=self.session(local=True);source=self.repack(source,len(source)-24,7,'Q')
+        result=self.material({'wsq.v1':source,TOKEN+'.v1':progress}).validate(row)
+        self.assertEqual(result['state'],'structurally_replayable')
+
     def test_valid_local_descriptor_binds_window_and_start_index(self):
         material = self.material({'wsq.v1':self.session(local=True), TOKEN+'.v1':(self.native/'word/checkpoint-descriptor.bin').read_bytes()})
         row=self.row(); row['local_checkpoint']['next_position']=1
@@ -279,7 +342,8 @@ class SemanticResult(unittest.TextTestResult):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--mutation',choices=('allow-window-mismatch','trust-legacy-nvs'))
+    parser.add_argument('--mutation',choices=('allow-window-mismatch','trust-legacy-nvs',
+        'allow-descriptor-unsupported-backup','ignore-descriptor-config','admit-descriptor-shuffle'))
     args=parser.parse_args()
     global M
     if args.mutation:
@@ -287,6 +351,9 @@ def main():
         old,new={
             'allow-window-mismatch':("return held('checkpoint_ordinal_outside_candidate_window')", "positions = [0]"),
             'trust-legacy-nvs':("'authoritative_nvs': False", "'authoritative_nvs': True"),
+            'allow-descriptor-unsupported-backup':("if known_corruption is not None and parsed['native_error'] not in known_corruption:", "if False and known_corruption is not None and parsed['native_error'] not in known_corruption:"),
+            'ignore-descriptor-config':("'include', 'optional_count', 'progress_revision', 'start_index'", "'include', 'start_index'"),
+            'admit-descriptor-shuffle':("if descriptor['mode'] == 5:", "if False:"),
         }[args.mutation]
         if body.count(old)!=1: raise ValueError('checkpoint mutation boundary drift')
         M=types.ModuleType('outbox_checkpoint_under_test');M.__file__=str(ROOT/'scripts/outbox_checkpoint.py')

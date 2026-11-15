@@ -14,6 +14,7 @@ ERR = '''#pragma once
 using esp_err_t = int;
 constexpr int ESP_OK=0, ESP_FAIL=-1, ESP_ERR_NO_MEM=257, ESP_ERR_INVALID_ARG=258;
 constexpr int ESP_ERR_INVALID_STATE=259, ESP_ERR_INVALID_SIZE=260, ESP_ERR_NOT_FOUND=261;
+constexpr int ESP_ERR_NOT_SUPPORTED=262;
 constexpr int ESP_ERR_INVALID_RESPONSE=264, ESP_ERR_INVALID_CRC=265;
 '''
 HEAP = '''#pragma once
