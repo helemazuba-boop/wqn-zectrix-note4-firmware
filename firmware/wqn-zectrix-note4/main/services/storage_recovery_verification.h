@@ -20,7 +20,7 @@ struct RecoveryVerificationFile {
 struct StorageRecoveryVerificationRequest {
     RecoveryVerificationKind kind = RecoveryVerificationKind::kServerWord;
     uint8_t mode = 0;
-    std::array<char,37> user_id{}, device_id{};
+    std::array<char,37> user_id{}, device_id{}, expected_session_id{};
     std::array<uint8_t,16> capture_id{};
     std::array<uint8_t,32> manifest_sha256{};
     RecoveryVerificationFile session, journal, descriptor, eligibility;

@@ -1,0 +1,191 @@
+#include "services/storage_recovery_plan.h"
+
+#include <algorithm>
+#include <cstring>
+#include <string_view>
+#include "device_protocol/receipt_values.h"
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "recovery_usb.h"
+#include "services/storage_service.h"
+
+namespace wqn::services {
+namespace {
+using namespace std::literals;
+constexpr size_t kMaxLine = 511;  // Including any optional carriage return, excluding LF.
+constexpr size_t kMaxInput = 8 * 1024;
+
+struct Budget {
+    bool (*cancelled)(void*);
+    void* context;
+    int64_t deadline;
+    esp_err_t Check() const {
+        if (cancelled && cancelled(context)) return ESP_ERR_INVALID_STATE;
+        return esp_timer_get_time() < deadline ? ESP_OK : ESP_ERR_TIMEOUT;
+    }
+};
+
+template<size_t N>
+std::array<char,2*N> Hex(const std::array<uint8_t,N>& value)
+{
+    constexpr char digits[] = "0123456789abcdef";
+    std::array<char,2*N> text;
+    for (size_t i = 0; i < N; ++i) {
+        text[i*2] = digits[value[i] >> 4];
+        text[i*2+1] = digits[value[i] & 15];
+    }
+    return text;
+}
+
+int Nibble(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+bool File(std::string_view text, RecoveryVerificationFile* file)
+{
+    if (text.size() != 73 || (text[0] != 'P' && text[0] != 'B')) return false;
+    file->backup = text[0] == 'B';
+    for (const auto digit : text.substr(1,8)) {
+        const int value = Nibble(digit);
+        if (value < 0) return false;
+        file->bytes = (file->bytes << 4) | static_cast<uint32_t>(value);
+    }
+    if (file->bytes > 16 * 1024 * 1024) return false;
+    for (size_t i = 0; i < file->sha256.size(); ++i) {
+        const int high = Nibble(text[9+i*2]), low = Nibble(text[10+i*2]);
+        if (high < 0 || low < 0) return false;
+        file->sha256[i] = static_cast<uint8_t>((high << 4) | low);
+    }
+    return std::any_of(file->sha256.begin(), file->sha256.end(), [](uint8_t byte) { return byte != 0; });
+}
+
+bool Uuid(std::string_view text, std::array<char,37>* output)
+{
+    if (!protocol::outbox::values::Uuid(text)) return false;
+    std::memcpy(output->data(),text.data(),text.size());
+    return true;
+}
+
+bool Decode(std::string_view line, StorageRecoveryVerificationRequest* request)
+{
+    // Nine space-delimited fields after the validated challenge.
+    std::array<std::string_view,9> fields;
+    for (size_t i = 0; i < fields.size(); ++i) {
+        const size_t delimiter = line.find(' ');
+        if ((delimiter == line.npos) != (i == fields.size()-1)) return false;
+        fields[i] = line.substr(0,delimiter);
+        if (fields[i].empty()) return false;
+        if (delimiter != line.npos) line.remove_prefix(delimiter+1);
+    }
+    if (fields[1].size() != 1 || fields[1][0] < '0' || fields[1][0] > '6') return false;
+    request->mode = fields[1][0] - '0';
+    if (fields[0] == "W") request->kind = RecoveryVerificationKind::kServerWord;
+    else if (fields[0] == "L") request->kind = RecoveryVerificationKind::kLocalWord;
+    else if (fields[0] == "N") request->kind = RecoveryVerificationKind::kNote;
+    else return false;
+    const bool local = request->kind == RecoveryVerificationKind::kLocalWord;
+    const bool shuffle = request->mode == 5;
+    if ((local && request->mode != 0 && !shuffle) ||
+        (request->kind == RecoveryVerificationKind::kNote && request->mode > 1)) return false;
+    return Uuid(fields[2], &request->user_id) && Uuid(fields[3], &request->device_id) &&
+        Uuid(fields[4], &request->expected_session_id) &&
+        File(fields[5], &request->session) && request->session.bytes != 0 &&
+        File(fields[6], &request->journal) &&
+        (local ? File(fields[7], &request->descriptor) && request->descriptor.bytes != 0 : fields[7] == "-") &&
+        (local && shuffle ? File(fields[8], &request->eligibility) && request->eligibility.bytes != 0 : fields[8] == "-");
+}
+
+esp_err_t Write(std::string_view line, const Budget& budget)
+{
+    while (!line.empty()) {
+        const auto error = budget.Check();
+        if (error != ESP_OK) return error;
+        const int bytes = recovery_usb::Write(reinterpret_cast<const uint8_t*>(line.data()),line.size(),50);
+        if (bytes < 0 || static_cast<size_t>(bytes) > line.size()) return ESP_FAIL;
+        line.remove_prefix(bytes);
+    }
+    return ESP_OK;
+}
+} // namespace
+
+esp_err_t ReceiveStorageRecoveryPlanOnOwner(const StorageRecoveryExportResult& exported,
+    bool (*cancelled)(void*), void* context, int64_t deadline, StorageRecoveryVerificationRequest* output)
+{
+    if (!output) return ESP_ERR_INVALID_ARG;
+    *output = {};
+    if (!IsStorageServiceTask() || !exported.logical_manifest_verified || !exported.identity_available ||
+        !exported.source_complete || !exported.commit_acknowledged || exported.error != ESP_OK ||
+        exported.source_error != ESP_OK || exported.transfer_error != ESP_OK)
+        return ESP_ERR_INVALID_STATE;
+    runtime::StorageEvidenceBootContext boot;
+    if (runtime::ReadStorageEvidenceBootContextOnOwner(&boot) != ESP_OK || boot.preservation_only)
+        return ESP_ERR_INVALID_STATE;
+    const Budget budget{cancelled,context,deadline};
+    auto error = budget.Check();
+    if (error != ESP_OK) return error;
+    error = recovery_usb::Reserve();
+    if (error != ESP_OK) return error;
+
+    std::array<uint8_t,16> nonce;
+    esp_fill_random(nonce.data(), nonce.size());
+    const auto challenge = Hex(nonce);
+    const auto capture = Hex(exported.capture_id);
+    const auto manifest = Hex(exported.manifest_sha256);
+    const auto mac = Hex(exported.mac);
+    const auto elf = Hex(exported.firmware_elf_sha256);
+    char text[kMaxLine];
+    size_t used=0;
+    const auto append = [&](std::string_view value) {
+        std::memcpy(text+used,value.data(),value.size());
+        used+=value.size();
+    };
+    append("\nWQVP1 O "sv);
+    append({challenge.data(),challenge.size()});
+    append(" "sv); append({capture.data(),capture.size()});
+    append(" "sv); append({mac.data(),mac.size()});
+    append(" "sv); append({elf.data(),elf.size()});
+    append(" "sv); append({manifest.data(),manifest.size()});
+    append("\n"sv);
+    error = Write({text,used},budget);
+    if (error != ESP_OK) return error;
+
+    used=0;
+    for (size_t consumed=0; consumed<kMaxInput;) {
+        error=budget.Check();
+        if (error != ESP_OK) return error;
+        uint8_t byte;
+        const int read = recovery_usb::Read(&byte,1,50);
+        if (read < 0 || read > 1) return ESP_FAIL;
+        if (read == 0) continue;
+        ++consumed;
+        if (byte != '\n') {
+            if (used == sizeof(text)) return ESP_ERR_INVALID_SIZE;
+            text[used++] = static_cast<char>(byte);
+            continue;
+        }
+        std::string_view line(text,used);
+        used=0;
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        constexpr auto prefix = "WQVP1 P "sv;
+        if (line.substr(0,prefix.size()) != prefix) continue;
+        line.remove_prefix(prefix.size());
+        if (line.size() <= challenge.size() || line[challenge.size()] != ' ' ||
+            line.substr(0,challenge.size()) != std::string_view(challenge.data(),challenge.size())) continue;
+        line.remove_prefix(challenge.size()+1);
+        StorageRecoveryVerificationRequest request;
+        if (!Decode(line,&request)) return ESP_ERR_INVALID_RESPONSE;
+        request.capture_id=exported.capture_id;
+        request.manifest_sha256=exported.manifest_sha256;
+        append("WQVP1 A "sv); append({challenge.data(),challenge.size()}); append("\n"sv);
+        error=Write({text,used},budget);
+        if (error != ESP_OK) return error;
+        if ((error=budget.Check()) != ESP_OK) return error;
+        *output=request;
+        return ESP_OK;
+    }
+    return ESP_ERR_INVALID_SIZE;
+}
+} // namespace wqn::services

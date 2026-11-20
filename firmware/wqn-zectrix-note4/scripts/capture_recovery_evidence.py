@@ -63,6 +63,18 @@ class ProcessLines:
         self.reader.join(timeout=1)
 
 
+def open_port(port):
+    if not re.fullmatch(r'COM[1-9][0-9]*', port, re.I):
+        raise ValueError('expected a Windows port such as COM7')
+    proxy = Path(__file__).resolve().with_name('recovery_serial_proxy.ps1')
+    proxy_path = str(proxy) if os.name == 'nt' else subprocess.check_output(
+        ['wslpath', '-w', str(proxy)], text=True, timeout=5).strip()
+    return ProcessLines(subprocess.Popen([
+        'powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-File', proxy_path, '-Port', port,
+    ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, bufsize=0))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--windows-port', required=True)
@@ -78,20 +90,11 @@ def main():
         parser.error('expected a Windows port such as COM7')
     if not 1 <= args.timeout <= 1800 or not 1 <= args.idle_timeout <= 180:
         parser.error('timeout outside bounds')
-    proxy = Path(__file__).resolve().with_name('recovery_serial_proxy.ps1')
-    if os.name == 'nt':
-        powershell, proxy_path = 'powershell.exe', str(proxy)
-    else:
-        powershell = 'powershell.exe'
-        proxy_path = subprocess.check_output(['wslpath', '-w', str(proxy)], text=True, timeout=5).strip()
     session = Session(args.output, args.mac, args.firmware_elf_sha256,
                       'R' if args.kind == 'raw' else 'L', args.sensitive_main_flash)
     io = None
     try:
-        process = subprocess.Popen([powershell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-            '-File', proxy_path, '-Port', args.windows_port], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=None, bufsize=0)
-        io = ProcessLines(process)
+        io = open_port(args.windows_port)
         result = session.run(io, args.timeout, args.idle_timeout)
         print(json.dumps(result, sort_keys=True))
         return 2 if not result['device_received_commit_ack'] else 0 if result['source_complete'] else 1

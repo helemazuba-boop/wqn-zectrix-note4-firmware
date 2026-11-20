@@ -297,6 +297,7 @@ esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationReques
     if(IsStorageServiceTask()||!IsStorageEvidenceBootModeActive())return fail(ESP_ERR_INVALID_STATE);
     if((request.kind!=RecoveryVerificationKind::kLocalWord&&request.kind!=RecoveryVerificationKind::kServerWord&&
         request.kind!=RecoveryVerificationKind::kNote)||!values::Uuid(View(request.user_id))||!values::Uuid(View(request.device_id))||
+        !values::Uuid(View(request.expected_session_id))||
         !Present(request.capture_id)||!Present(request.manifest_sha256)||!Present(request.session.sha256)||
         !Present(request.journal.sha256))return fail(ESP_ERR_INVALID_ARG);
     const bool local=request.kind==RecoveryVerificationKind::kLocalWord;
@@ -329,7 +330,7 @@ esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationReques
     query.elf_sha256=exported.firmware_elf_sha256;
     query.pairing_binding=round.native->context.pairing_binding;
     const auto sid=round.Word()?View(round.WordSession().session_id):View(round.native->note->remote.session_id);
-    if(!values::Uuid(sid))return fail(ESP_ERR_INVALID_STATE);
+    if(!values::SameUuid(sid,View(request.expected_session_id)))return fail(ESP_ERR_INVALID_STATE);
     std::memcpy(query.session_id.data(),sid.data(),sid.size());
     round.viewport_candidates=round.Word()?round.WordSession().items.size():round.native->note->remote.items.size();
     const auto& journal=round.native->journal;

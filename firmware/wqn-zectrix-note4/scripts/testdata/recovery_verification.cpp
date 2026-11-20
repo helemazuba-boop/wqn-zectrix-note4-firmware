@@ -36,7 +36,7 @@ constexpr unsigned kRemoteTotal = 35;
 constexpr unsigned kBytes = 9400;
 
 enum class Fault {
-    kNone, kWrongBoot, kOnOwner, kWrongCapture, kUnverifiedExport, kBudget, kMissingEligibility,
+    kNone, kWrongBoot, kOnOwner, kWrongCapture, kWrongSession, kUnverifiedExport, kBudget, kMissingEligibility,
     kExportDrift, kReadFailure, kNoNativeProof, kScope, kOrigin, kOrdering,
     kRegistry, kCandidate, kOmittedLastPage, kWrongReceiptId, kWrongReceiptItem,
     kReceiptTime, kReceiptSequence, kReceiptAction, kIncomplete, kCancelled, kTimeout,
@@ -398,6 +398,7 @@ void Test(std::string_view name, Fault injection, RecoveryVerificationKind domai
     request.mode = ModeByte();
     Set(request.user_id, kUser);
     Set(request.device_id, kDevice);
+    Set(request.expected_session_id, fault == Fault::kWrongSession ? kOtherSid : kSid);
     request.capture_id = exported.capture_id;
     if (fault == Fault::kWrongCapture) request.capture_id[1] = 1;
     request.manifest_sha256 = exported.manifest_sha256;
@@ -447,6 +448,8 @@ int main() {
     Test("boot required", Fault::kWrongBoot, K::kNote, ESP_ERR_INVALID_STATE, P::kExport);
     Test("network cannot run on storage owner", Fault::kOnOwner, K::kNote, ESP_ERR_INVALID_STATE, P::kExport);
     Test("capture mismatch", Fault::kWrongCapture, K::kNote, ESP_ERR_INVALID_STATE, P::kExport);
+    Test("confirmed session differs from original", Fault::kWrongSession, K::kNote,
+        ESP_ERR_INVALID_STATE, P::kOriginals);
     Test("unverified delivery", Fault::kUnverifiedExport, K::kNote, ESP_ERR_INVALID_STATE, P::kExport);
     Test("absolute budget", Fault::kBudget, K::kNote, ESP_ERR_INVALID_ARG, P::kExport);
     Test("export bytes changed", Fault::kExportDrift, K::kNote, ESP_ERR_INVALID_STATE, P::kExport);

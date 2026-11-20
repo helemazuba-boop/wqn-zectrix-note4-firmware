@@ -6,11 +6,12 @@
 #include "freertos/task.h"
 #include "runtime/storage_schema.h"
 #include "services/storage_recovery_export.h"
-#include "services/storage_recovery_verification.h"
+#include "services/storage_recovery_plan.h"
 
 namespace wqn::services {
 
-enum class StorageRecoveryOperation : uint8_t { kInspect, kAuthorizeReset, kExportLogical, kExportRaw, kVerifyHistory };
+enum class StorageRecoveryOperation : uint8_t { kInspect, kAuthorizeReset, kExportLogical, kExportRaw,
+    kVerifyHistory, kReceiveVerificationPlan };
 
 struct StorageRecoveryResult {
     uint32_t operation_id = 0;
@@ -31,9 +32,10 @@ bool SubmitStorageRecoveryReset(
 bool SubmitStorageRecoveryExport(StorageRecoveryExportKind kind, bool device_confirmed, uint32_t* operation_id);
 bool CancelStorageRecoveryExport(uint32_t operation_id);
 bool ReadStorageRecoveryExportProgress(uint32_t operation_id, uint32_t* persisted_bytes);
-bool SubmitStorageRecoveryVerification(const StorageRecoveryVerificationRequest&,
-    bool device_confirmed,uint32_t* operation_id);
-bool CancelStorageRecoveryVerification(uint32_t operation_id);
+bool SubmitStorageRecoveryPlanReceive(bool device_confirmed, uint32_t* operation_id);
+bool ReadStorageRecoveryPlan(uint32_t operation_id, StorageRecoveryPlanSummary*);
+bool SubmitStorageRecoveryVerification(uint32_t plan_id, bool device_confirmed, uint32_t* operation_id);
+bool CancelStorageRecoveryRead(uint32_t operation_id);
 bool ReadStorageRecoveryVerificationResult(uint32_t operation_id,StorageRecoveryVerificationResult*);
 
 // One UI consumer. Busy remains held through terminal result delivery until

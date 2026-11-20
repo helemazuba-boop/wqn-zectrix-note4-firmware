@@ -27,6 +27,14 @@ class Case:
 
 def cases():
     result = []
+    result.append(Case('recovery_plan', 'R-08: verified export to device USB plan and fresh challenge',
+                       'runtime', ('test_recovery_plan.py',)))
+    result.append(Case('recovery-plan-stale-challenge', 'R-08: a prior USB frame cannot bind to a fresh verification request',
+                       'controls', ('test_recovery_plan.py', '--mutation', 'ignore-challenge'), r'^FAIL recovery-plan ',
+                       r'Recovery plan wire: \d+ checks, [1-9]\d* failures \(host USB ports; NOT HIL\)'))
+    result.append(Case('recovery-plan-unpresented', 'R-08: failed panel presentation cannot authorize networking',
+                       'controls', ('test_storage_recovery.py', '--part', 'ui', '--mutation', 'unpresented-plan'),
+                       r'^FAIL recovery-ui:', r'Storage recovery UI: \d+ checks, [1-9]\d* failures'))
     result.append(Case('recovery_verification', 'R-08: one read-only admitted original, cloud history and final source recheck round',
                        'runtime', ('test_recovery_verification.py',)))
     for mutation in ('duplicate-receipts', 'skip-source-recheck', 'ignore-receipt-time', 'ignore-retained-candidate',

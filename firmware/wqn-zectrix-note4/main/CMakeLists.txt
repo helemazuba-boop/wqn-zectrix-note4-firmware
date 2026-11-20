@@ -52,6 +52,7 @@ idf_component_register(
         "services/storage_recovery_export.cpp"
         "services/storage_recovery_receipts.cpp"
         "services/storage_recovery_verification.cpp"
+        "services/storage_recovery_plan.cpp"
         "services/sync_service.cpp"
         "sse_chunk.cpp"
         "storage.cpp"

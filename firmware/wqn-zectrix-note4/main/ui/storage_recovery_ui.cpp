@@ -16,6 +16,29 @@ using Action = Model::Action;
 using Policy = wqn::runtime::StorageRecoveryResetPolicy;
 constexpr char kTag[] = "storage_recovery_ui";
 
+const char* VerificationScope(const wqn::services::StorageRecoveryPlanSummary& plan)
+{
+    using Kind = wqn::services::RecoveryVerificationKind;
+    static constexpr const char* word[] = {"Word 顺序", "Word 随机", "Word 查词",
+        "Word 复习", "Word 新词", "Word 洗牌", "Word 错词"};
+    if (plan.kind == Kind::kNote) return plan.mode == 0 ? "Note 顺序" : "Note 最近";
+    if (plan.kind == Kind::kLocalWord) return plan.mode == 0 ? "Word 离线顺序" : "Word 离线洗牌";
+    return plan.mode < sizeof(word)/sizeof(word[0]) ? word[plan.mode] : "Word";
+}
+
+const char* VerificationPhase(wqn::services::RecoveryVerificationPhase phase)
+{
+    using Phase = wqn::services::RecoveryVerificationPhase;
+    switch (phase) {
+        case Phase::kExport: return "导出清单";
+        case Phase::kOriginals: return "本地原件";
+        case Phase::kHistory: return "云端历史";
+        case Phase::kRecheck: return "原件复查";
+        case Phase::kComplete: return "结果交付";
+    }
+    return "核验";
+}
+
 void Hex16(const uint8_t* bytes, char (&text)[33])
 {
     constexpr char digits[] = "0123456789abcdef";
@@ -89,7 +112,9 @@ void BuildRecoveryFrame(const Model& model, esp_err_t boot_error, wqn::UiFrame* 
                 result.manifest_sha256[0], result.manifest_sha256[1], result.manifest_sha256[2], result.manifest_sha256[3]); line(text);
         } else line("导出未确认，电脑可能保留部分数据。", wqn::UiTextStyle::kWrappedBody);
         line("本地数据未清除。重启可恢复 USB 日志。");
-        line(result.identity_available ? "下键查看核对信息，短按确认返回。" : "短按确认返回。");
+        if (model.CanReceivePlan()) {
+            line("确认接收核验计划，下键查看摘要，上键返回。", wqn::UiTextStyle::kWrappedBody);
+        } else line(result.identity_available ? "下键查看核对信息，短按确认返回。" : "短按确认返回。");
     } else if (model.page() == Page::kExportIdentity) {
         const auto& result = model.export_result();
         if (!result.identity_available) {
@@ -118,6 +143,38 @@ void BuildRecoveryFrame(const Model& model, esp_err_t boot_error, wqn::UiFrame* 
         Hex16(result.manifest_sha256.data() + 16, hex); line(hex);
         line("请与电脑显示的完整摘要逐项核对。", wqn::UiTextStyle::kWrappedBody);
         line("摘要一致不代表数据已维修。", wqn::UiTextStyle::kWrappedBody);
+    } else if (model.page() == Page::kConfirmPlanReceive) {
+        line("接收本次导出的核验计划？");
+        line("连接 USB，启动电脑端核验计划工具。", wqn::UiTextStyle::kWrappedBody);
+        line("按住确认满 2 秒，再松开。上键返回。");
+    } else if (model.page() == Page::kReviewPlan) {
+        line("联网只读核验", wqn::UiTextStyle::kWarning);
+        line(VerificationScope(model.plan()));
+        line("会话编号");
+        const char* session = model.plan().session_id.data();
+        std::snprintf(text, sizeof(text), "%.18s", session); line(text);
+        line(session + 18);
+        line("按住确认满 2 秒，再松开。上键取消。");
+    } else if (model.page() == Page::kPlanError) {
+        line("核验计划接收失败、取消或已过期。", wqn::UiTextStyle::kWrappedBody);
+        std::snprintf(text, sizeof(text), "状态：%s", esp_err_to_name(model.error())); line(text);
+        line("确认返回导出结果，可重新接收。");
+    } else if (model.page() == Page::kVerificationResult) {
+        const auto& result = model.verification();
+        if (result.complete) {
+            line("只读核验完成");
+            std::snprintf(text, sizeof(text), "回执  已匹配 %u  缺失 %u  冲突 %u",
+                unsigned(result.found_receipts), unsigned(result.missing_receipts), unsigned(result.conflicting_receipts));
+            line(text);
+            std::snprintf(text, sizeof(text), "其他会话记录 %u", unsigned(result.other_session_observations));
+            line(text);
+            line("尚待处理的原始记录已保留。");
+        } else {
+            std::snprintf(text, sizeof(text), "%s未完成", VerificationPhase(result.phase)); line(text);
+            std::snprintf(text, sizeof(text), "%s  HTTP %d", esp_err_to_name(result.error), result.http_status); line(text);
+            line("请保留原始数据和导出证据。");
+        }
+        line("确认返回导出结果。");
     } else if (model.page() == Page::kDiagnostics) {
         std::snprintf(text, sizeof(text), "读取结果：%s", esp_err_to_name(model.error())); line(text);
         std::snprintf(text, sizeof(text), "数据版本：%lu / 固件支持：%lu",
@@ -128,9 +185,13 @@ void BuildRecoveryFrame(const Model& model, esp_err_t boot_error, wqn::UiFrame* 
         line("短按确认返回。");
     } else if (model.page() == Page::kBusy) {
         if (model.exporting()) {
-            line(model.export_cancel_requested() ? "正在停止导出…" : "等待电脑接收或正在导出…");
+            line(model.cancel_requested() ? "正在停止导出…" : "等待电脑接收或正在导出…");
             std::snprintf(text, sizeof(text), "电脑已落盘：%lu KiB", static_cast<unsigned long>(model.exported_bytes()/1024)); line(text);
             line("上键可停止；请保留电脑接收结果。");
+        } else if (model.reading()) {
+            line(model.cancel_requested() ? "正在停止…" :
+                model.operation() == Action::kReceivePlan ? "等待电脑发送核验计划…" : "正在只读核验…");
+            line("上键可停止。");
         } else line(model.operation() == Action::kInspect ? "正在读取诊断状态…" : "正在保存重置请求…");
         line("请等待处理结果。");
     } else if (model.page() == Page::kRecorded) {
@@ -157,6 +218,9 @@ void SubmitAction(Model* model, Action action, TaskHandle_t ui)
     if (action == Action::kCancelExport) {
         (void)wqn::services::CancelStorageRecoveryExport(model->operation_id()); return;
     }
+    if (action == Action::kCancelRead) {
+        (void)wqn::services::CancelStorageRecoveryRead(model->operation_id()); return;
+    }
     const esp_err_t error = wqn::services::StartStorageRecoveryService(ui);
     if (error != ESP_OK) { model->SubmissionFailed(error); return; }
     uint32_t id = 0;
@@ -166,6 +230,10 @@ void SubmitAction(Model* model, Action action, TaskHandle_t ui)
     else if (action == Action::kExportLogical || action == Action::kExportRaw)
         accepted = wqn::services::SubmitStorageRecoveryExport(action == Action::kExportRaw ?
             wqn::services::StorageRecoveryExportKind::kRaw : wqn::services::StorageRecoveryExportKind::kLogical, true, &id);
+    else if (action == Action::kReceivePlan)
+        accepted = wqn::services::SubmitStorageRecoveryPlanReceive(true, &id);
+    else if (action == Action::kVerifyHistory)
+        accepted = wqn::services::SubmitStorageRecoveryVerification(model->plan_id(), true, &id);
     if (accepted) model->Begin(action, id);
     else model->SubmissionFailed(ESP_ERR_INVALID_STATE);
 }
@@ -178,21 +246,32 @@ esp_err_t RunStorageRecoveryUi(esp_err_t boot_error, bool preservation_only)
     ESP_RETURN_ON_ERROR(wqn::StartButtonInputTask(ui), kTag, "start recovery buttons");
     Model model(boot_error, preservation_only);
     if (!preservation_only) SubmitAction(&model, Action::kInspect, ui);
-    // Keep the large UiFrame off the IDF main stack. Recovery is the only boot
-    // UI consumer and never coexists with DeviceUiTask; use one static frame.
+    // Recovery is the only boot UI consumer. Keep the frame and its storage
+    // result mailbox copy off the main task stack.
     static wqn::UiFrame frame;
+    static wqn::services::StorageRecoveryResult storage_result;
     wqn::display::DisplayRevision next_revision = 1, pending_revision = 0;
     uint64_t submitted_version = 0;
     bool dirty = true;
     while (true) {
-        wqn::services::StorageRecoveryResult storage_result;
         if (wqn::services::ReadStorageRecoveryResult(&storage_result)) {
             bool applied = false;
             if (storage_result.operation == wqn::services::StorageRecoveryOperation::kInspect)
                 applied = model.Inspected(storage_result.operation_id, storage_result.snapshot, storage_result.error);
             else if (storage_result.operation == wqn::services::StorageRecoveryOperation::kAuthorizeReset)
                 applied = model.ResetFinished(storage_result.operation_id, storage_result.reset);
-            else applied = model.ExportFinished(storage_result.operation_id, storage_result.exported, storage_result.error);
+            else if (storage_result.operation == wqn::services::StorageRecoveryOperation::kReceiveVerificationPlan) {
+                wqn::services::StorageRecoveryPlanSummary plan;
+                auto error = storage_result.error;
+                if (error == ESP_OK && !wqn::services::ReadStorageRecoveryPlan(storage_result.operation_id, &plan))
+                    error = ESP_ERR_INVALID_STATE;
+                applied = model.PlanFinished(storage_result.operation_id, plan, error);
+            } else if (storage_result.operation == wqn::services::StorageRecoveryOperation::kVerifyHistory) {
+                wqn::services::StorageRecoveryVerificationResult verified;
+                if (!wqn::services::ReadStorageRecoveryVerificationResult(storage_result.operation_id, &verified))
+                    verified.error = ESP_ERR_INVALID_STATE;
+                applied = model.VerificationFinished(storage_result.operation_id, verified);
+            } else applied = model.ExportFinished(storage_result.operation_id, storage_result.exported, storage_result.error);
             if (applied) wqn::services::AcknowledgeStorageRecoveryResult(storage_result.operation_id);
         }
         wqn::display::DisplayResult displayed;

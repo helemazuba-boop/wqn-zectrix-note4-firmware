@@ -65,7 +65,7 @@ def main():
     parser.add_argument('--part', choices=('model', 'service', 'ui', 'all'), default='all')
     parser.add_argument('--tick-hz', type=int, choices=(100, 1000), default=1000)
     parser.add_argument('--mutation', choices=('short-hold', 'unpresented-reset', 'forget-uncertain',
-                                             'unconfirmed-export-digest', 'truncated-export-digest'))
+                                             'unconfirmed-export-digest', 'truncated-export-digest', 'unpresented-plan'))
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix='wqn-recovery-') as temporary:
@@ -90,6 +90,8 @@ def main():
                                      'else if (result.outcome == Outcome::kUncertain) SetPage(Page::kError);'),
                 'unconfirmed-export-digest': ('page_ == Page::kExportIdentity && exported_.commit_acknowledged',
                                              'page_ == Page::kExportIdentity'),
+                'unpresented-plan': ('if (!presented_ || event.occurred_at_ms <= presented_at_ms_ || event.button != ButtonId::kConfirm)',
+                                     'if (event.occurred_at_ms <= presented_at_ms_ || event.button != ButtonId::kConfirm)'),
             }[args.mutation]
             body = headers['ui/storage_recovery_model.h']
             if body.count(old) != 1:

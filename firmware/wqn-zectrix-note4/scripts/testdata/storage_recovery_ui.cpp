@@ -1,4 +1,5 @@
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <string>
 #include <vector>
@@ -30,6 +31,8 @@ bool warning_presented = false, stale_warning = false, stale_outcome = false;
 bool saw_uncertain = false, saw_diagnostics = false, paused_probe = false;
 bool startup_failed = false, export_started = false, export_cancelled = false;
 bool saw_export_identity = false, saw_export_digest = false;
+bool review_presented = false, saw_verification = false, failed_review = false;
+uint32_t plan_id = 0;
 unsigned export_progress_polls = 0;
 esp_err_t input_error = ESP_OK, button_task_error = ESP_OK;
 unsigned restarts = 0;
@@ -65,13 +68,15 @@ esp_err_t StartStorageRecoveryService(TaskHandle_t target) {
     return ESP_OK;
 }
 bool SubmitStorageRecoveryExport(StorageRecoveryExportKind kind, bool confirmed, uint32_t* id) {
-    CHECK((scenario == 6 || scenario == 7 || scenario == 8) && !operation_pending && confirmed);
+    CHECK((scenario == 6 || scenario == 7 || scenario == 8 || scenario == 10) && !operation_pending && confirmed);
     CHECK(kind == ((scenario == 6 || scenario == 8) ? StorageRecoveryExportKind::kRaw : StorageRecoveryExportKind::kLogical));
     export_started = true; operation_pending = true; operation_ready = false;
     result = {}; *id = ++operation_count; result.operation_id = *id;
     result.operation = kind == StorageRecoveryExportKind::kRaw ? StorageRecoveryOperation::kExportRaw : StorageRecoveryOperation::kExportLogical;
-    result.error = (scenario == 6 || scenario == 8) ? ESP_OK : ESP_ERR_INVALID_STATE;
-    result.exported.commit_acknowledged = scenario == 6 || scenario == 8; result.exported.source_complete = scenario == 6 || scenario == 8;
+    result.error = scenario == 7 ? ESP_ERR_INVALID_STATE : ESP_OK;
+    result.exported.commit_acknowledged = scenario != 7; result.exported.source_complete = scenario != 7;
+    result.exported.logical_manifest_verified = scenario == 10;
+    result.exported.error = result.exported.source_error = result.exported.transfer_error = result.error;
     result.exported.identity_available = true;
     result.exported.mac = {0x20, 0x6e, 0xf1, 0xb4, 0x88, 0x58};
     for (unsigned i = 0; i < 16; ++i) result.exported.capture_id[i] = 0x10 + i;
@@ -85,12 +90,42 @@ bool CancelStorageRecoveryExport(uint32_t id) {
     CHECK(scenario == 7 && export_started && operation_pending && result.operation_id == id);
     export_cancelled = true; return true;
 }
+bool SubmitStorageRecoveryPlanReceive(bool confirmed, uint32_t* id) {
+    CHECK(scenario == 10 && confirmed && export_started && !operation_pending && plan_id == 0);
+    operation_pending = true; operation_ready = false;
+    result = {}; plan_id = *id = ++operation_count; result.operation_id = *id;
+    result.operation = StorageRecoveryOperation::kReceiveVerificationPlan; result.error = ESP_OK;
+    return true;
+}
+bool ReadStorageRecoveryPlan(uint32_t id, StorageRecoveryPlanSummary* summary) {
+    CHECK(scenario == 10 && operation_ready && id == plan_id && id != 0);
+    summary->kind = RecoveryVerificationKind::kNote;
+    summary->mode = 1;
+    std::memcpy(summary->session_id.data(), "11111111-1111-1111-1111-111111111111", 37);
+    return true;
+}
+bool SubmitStorageRecoveryVerification(uint32_t selected, bool confirmed, uint32_t* id) {
+    CHECK(scenario == 10 && review_presented && confirmed && selected == plan_id && !operation_pending);
+    operation_pending = true; operation_ready = false;
+    result = {}; *id = ++operation_count; result.operation_id = *id;
+    result.operation = StorageRecoveryOperation::kVerifyHistory; result.error = ESP_OK;
+    return true;
+}
+bool ReadStorageRecoveryVerificationResult(uint32_t id, StorageRecoveryVerificationResult* verification) {
+    CHECK(scenario == 10 && operation_ready && id == result.operation_id);
+    verification->complete = true;
+    verification->error = ESP_OK;
+    verification->found_receipts = 2;
+    verification->missing_receipts = 1;
+    return true;
+}
+bool CancelStorageRecoveryRead(uint32_t) { CHECK(false); return false; }
 bool ReadStorageRecoveryExportProgress(uint32_t id, uint32_t* bytes) {
     if (!export_started || !operation_pending || id != result.operation_id) return false;
     ++export_progress_polls; *bytes = 1024; return true;
 }
 bool SubmitStorageRecoveryInspect(uint32_t* id) {
-    CHECK(scenario < 8 && !operation_pending); ++inspect_count;
+    CHECK((scenario < 8 || scenario == 10) && !operation_pending); ++inspect_count;
     operation_pending = true; operation_ready = false;
     result = {}; *id = ++operation_count; result.operation_id = *id;
     result.operation = StorageRecoveryOperation::kInspect; result.error = ESP_OK;
@@ -148,6 +183,10 @@ DisplaySubmission RequestEpdUiRefresh(const UiFrame& input, const std::string& s
         CHECK(Contains("909192939495969798999a9b9c9d9e9f"));
         CHECK(frame.lines.size() <= 8);
     }
+    if (Contains("联网只读核验")) {
+        CHECK(Contains("Note 最近") && frame.lines.size() == 7);
+        CHECK(frame.lines[4].text + frame.lines[5].text == "11111111-1111-1111-1111-111111111111");
+    }
     return {true, revision, waveform, 0};
 }
 void AcknowledgeDisplayResult(DisplayRevision revision) {
@@ -178,8 +217,17 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay) {
             stale_outcome = true;
         }
         now += 50;
+        const bool plan_review = Contains("联网只读核验");
+        const bool fail_review = scenario == 10 && plan_review && !failed_review;
+        if (fail_review) {
+            CHECK(operation_count == 3);
+            failed_review = true;
+            Event(ButtonId::kConfirm, ButtonEventType::kPress, now);
+            now += 2500;
+            Event(ButtonId::kConfirm, ButtonEventType::kRelease, now, 2500);
+        }
         const bool fail = (scenario == 1 && warning && attempts++ == 0) ||
-                          (scenario == 4 && attempts++ < 4);
+                          (scenario == 4 && attempts++ < 4) || fail_review;
         if (fail) {
             recovery.Failed(now);
             results.push_back({outstanding, DisplayStatus::kFailed, 0, 0, ESP_FAIL});
@@ -187,6 +235,11 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay) {
             recovery.Presented();
             results.push_back({outstanding, DisplayStatus::kPresented, outstanding, 0, ESP_OK});
             if (warning) warning_presented = true;
+            if (plan_review) review_presented = true;
+            if (Contains("只读核验完成")) {
+                CHECK(Contains("已匹配 2") && Contains("缺失 1"));
+                saw_verification = true;
+            }
             if (Contains("重置请求可能已保存")) saw_uncertain = true;
             if (Contains("诊断状态已输出串口")) saw_diagnostics = true;
         }
@@ -230,13 +283,14 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay) {
     return 1;
 }
 int main() {
-    for (scenario = 0; scenario < 10; ++scenario) {
+    for (scenario = 0; scenario < 11; ++scenario) {
         now = 100; sequence = 0; operation_count = inspect_count = reset_count = steps = attempts = 0;
         outstanding = received = 0; frame.lines.clear(); buttons.clear(); results.clear(); waits.clear();
         operation_pending = operation_ready = display_pending = false;
         warning_presented = stale_warning = stale_outcome = saw_uncertain = saw_diagnostics = paused_probe = false;
         startup_failed = export_started = export_cancelled = false; export_progress_polls = 0;
         saw_export_identity = saw_export_digest = false;
+        review_presented = saw_verification = failed_review = false; plan_id = 0;
         recovery = {};
         if (scenario == 0) commands = {Confirm, Confirm, Down, Confirm, Press, Confirm};
         else if (scenario == 3) commands = {Down, Down, Down, Confirm, Up, Up, Confirm, Press, Confirm};
@@ -245,10 +299,12 @@ int main() {
         else if (scenario == 6) commands = {Down, Down, Confirm, Down, Press, Confirm, Hold, Down, Down, Down, Confirm, Up, Confirm, Press, Confirm};
         else if (scenario == 8) commands = {Confirm, Hold, Down, Down, Down, Confirm, Down, Confirm, Press, Confirm};
         else if (scenario == 9) commands = {Down, Confirm, Press, Confirm};
+        else if (scenario == 10) commands = {Down, Down, Confirm, Press, Confirm, Hold,
+            Press, Confirm, Hold, Hold, Confirm, Up, Up, Confirm, Press, Confirm};
         else if (scenario == 7) commands = {Down, Down, Confirm, Press, Confirm, Hold, Confirm, Up, Confirm, Press, Confirm};
         else commands = {Down, Down, Down, Confirm, Hold, Press, Confirm};
         const unsigned before = restarts;
-        try { RunStorageRecoveryUi(scenario == 8 ? ESP_OK : ESP_FAIL, scenario >= 8); CHECK(false); }
+        try { RunStorageRecoveryUi(scenario == 8 ? ESP_OK : ESP_FAIL, scenario == 8 || scenario == 9); CHECK(false); }
         catch (const Restart&) {}
         catch (const Exhausted&) { CHECK(false); }
         CHECK(restarts == before+1 && commands.empty());
@@ -261,7 +317,8 @@ int main() {
         CHECK(scenario != 7 || export_cancelled);
         CHECK((scenario != 6 && scenario != 8) || (saw_export_identity && saw_export_digest));
         CHECK(scenario != 7 || !saw_export_digest);
-        CHECK(scenario < 8 || (inspect_count == 0 && reset_count == 0));
+        CHECK((scenario != 8 && scenario != 9) || (inspect_count == 0 && reset_count == 0));
+        CHECK(scenario != 10 || (inspect_count == 1 && failed_review && review_presented && saw_verification));
         CHECK(scenario != 5 || (startup_failed && saw_diagnostics && inspect_count == 1));
     }
     const auto inspected = inspect_count;

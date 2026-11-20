@@ -1,0 +1,152 @@
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <string_view>
+#include "recovery_usb.h"
+#include "services/storage_recovery_plan.h"
+
+using namespace wqn::services;
+using namespace std::string_literals;
+namespace {
+constexpr char uuid[] = "00112233-4455-6677-8899-aabbccddeeff";
+constexpr int64_t deadline = 60000;
+const std::string nonce(32, '5');
+enum class Mode { kFixture, kInteractive };
+Mode mode;
+bool owner = true, preserve = false, stop = false, cancel_at_ack = false;
+unsigned opens = 0, checks = 0, failures = 0;
+int64_t now = 0;
+std::string input, written;
+size_t offset = 0;
+const char* scenario = "";
+#define CHECK(c) do { ++checks; if (!(c)) { ++failures; std::printf("FAIL recovery-plan [%s]:%d %s\n", scenario, __LINE__, #c); } } while(false)
+
+StorageRecoveryExportResult Export()
+{
+    StorageRecoveryExportResult result;
+    result.source_complete = result.commit_acknowledged = result.logical_manifest_verified =
+        result.identity_available = true;
+    result.error = result.source_error = result.transfer_error = ESP_OK;
+    result.capture_id.fill(0x11);
+    result.mac.fill(0x22);
+    result.firmware_elf_sha256.fill(0x33);
+    result.manifest_sha256.fill(0x44);
+    return result;
+}
+
+std::string Frame(std::string_view fields, std::string_view challenge)
+{
+    return "WQVP1 P " + std::string(challenge) + " " + std::string(fields) + "\n";
+}
+bool Cancelled(void*) { return stop || (cancel_at_ack && written.find("WQVP1 A ") != written.npos); }
+
+void Test(const char* name, const StorageRecoveryExportResult& exported, std::string data, esp_err_t expected)
+{
+    scenario = name;
+    input = std::move(data);
+    written.clear(); now = 0; opens = 0; offset = 0;
+    StorageRecoveryVerificationRequest plan;
+    plan.capture_id.fill(0xff);
+    const auto status = ReceiveStorageRecoveryPlanOnOwner(exported, Cancelled, nullptr, deadline, &plan);
+    CHECK(status == expected);
+    if (expected == ESP_OK) {
+        CHECK(opens == 1 && plan.capture_id == exported.capture_id && plan.manifest_sha256 == exported.manifest_sha256);
+        CHECK(plan.kind == RecoveryVerificationKind::kLocalWord && plan.mode == 5);
+        CHECK(std::string_view(plan.expected_session_id.data()) == uuid);
+        CHECK(plan.session.bytes == 18 && !plan.session.backup && plan.session.sha256[0] == 0xaa);
+        CHECK(plan.journal.bytes == 0 && plan.journal.backup && plan.journal.sha256[31] == 0xbb);
+        CHECK(plan.descriptor.bytes == 18 && plan.eligibility.bytes == 18);
+        const auto offer = "\nWQVP1 O " + nonce + " " + std::string(32,'1') + " " + std::string(12,'2') +
+            " " + std::string(64,'3') + " " + std::string(64,'4') + "\n";
+        CHECK(written == offer + "WQVP1 A " + nonce + "\n");
+    } else {
+        CHECK(plan.capture_id[0] == 0 && plan.expected_session_id[0] == 0);
+        if (!cancel_at_ack) CHECK(written.find("WQVP1 A ") == written.npos);
+        if (!owner || preserve || !exported.logical_manifest_verified || stop) CHECK(opens == 0);
+    }
+}
+} // namespace
+
+int64_t esp_timer_get_time() { return now; }
+void esp_fill_random(void* bytes, size_t size) { std::memset(bytes, 0x55, size); }
+namespace wqn::services {
+bool IsStorageServiceTask() { return owner; }
+}
+namespace wqn::runtime {
+esp_err_t ReadStorageEvidenceBootContextOnOwner(StorageEvidenceBootContext* result) {
+    result->preservation_only = preserve;
+    return ESP_OK;
+}
+}
+namespace wqn::recovery_usb {
+esp_err_t Reserve() { ++opens; return ESP_OK; }
+int Write(const uint8_t* data, size_t size, uint32_t) {
+    const auto count = size > 17 ? 17 : size;
+    if (mode == Mode::kInteractive) {
+        std::fwrite(data, 1, count, stdout);
+        std::fflush(stdout);
+    } else written.append(reinterpret_cast<const char*>(data), count);
+    return static_cast<int>(count);
+}
+int Read(uint8_t* data, size_t size, uint32_t) {
+    if (size != 1) return -1;
+    if (mode == Mode::kInteractive) {
+        const int byte = std::fgetc(stdin);
+        if (byte == EOF) return -1;
+        *data = static_cast<uint8_t>(byte);
+    } else {
+        if (offset == input.size()) { now += 10000; return 0; }
+        *data = static_cast<uint8_t>(input[offset++]);
+    }
+    return 1;
+}
+}
+
+int main(int argc, char** argv)
+{
+    auto exported = Export();
+    if (argc == 2) {
+        mode = Mode::kInteractive;
+        const std::string manifest(argv[1]);
+        if (manifest.size() != 64) return 3;
+        for (size_t i = 0; i < 32; ++i)
+            exported.manifest_sha256[i] = std::stoul(manifest.substr(i*2,2), nullptr, 16);
+        StorageRecoveryVerificationRequest result;
+        if (ReceiveStorageRecoveryPlanOnOwner(exported,nullptr,nullptr,deadline,&result) != ESP_OK) return 1;
+        if (result.kind != RecoveryVerificationKind::kLocalWord || result.mode != 5 ||
+            std::string_view(result.expected_session_id.data()) != uuid || result.session.bytes != 7 ||
+            result.journal.bytes != 0 || !result.descriptor.backup || result.eligibility.bytes != 5) return 2;
+        return 0;
+    }
+
+    const std::string pin = "P00000012" + std::string(64,'a');
+    const std::string journal = "B00000000" + std::string(64,'b');
+    const std::string fields = "L 5 " + std::string(uuid) + " " + uuid + " " + uuid +
+        " " + pin + " " + journal + " " + pin + " " + pin;
+    const auto accepted = Frame(fields, nonce);
+    Test("valid after old control and stale plan", exported,
+        "WQNT1 F discarded\n"+Frame(fields,std::string(32,'1'))+accepted,ESP_OK);
+    Test("stale challenge", exported,Frame(fields,std::string(32,'1')),ESP_ERR_TIMEOUT);
+    Test("embedded NUL", exported,Frame(fields.substr(0,2)+"\0"s+fields.substr(2),nonce),ESP_ERR_INVALID_RESPONSE);
+    Test("extra field", exported,Frame(fields+" extra",nonce),ESP_ERR_INVALID_RESPONSE);
+    Test("incomplete frame", exported,accepted.substr(0,accepted.size()-1),ESP_ERR_TIMEOUT);
+    Test("oversize line", exported,std::string(512,'x'),ESP_ERR_INVALID_SIZE);
+    Test("excess ignored bytes", exported,std::string(8200,'\n'),ESP_ERR_INVALID_SIZE);
+    Test("missing eligibility", exported,Frame(fields.substr(0,fields.size()-pin.size())+"-",nonce),ESP_ERR_INVALID_RESPONSE);
+    Test("unexpected descriptor", exported,Frame("W"+fields.substr(1),nonce),ESP_ERR_INVALID_RESPONSE);
+    Test("unrecognized mode", exported,Frame("L 7"+fields.substr(3),nonce),ESP_ERR_INVALID_RESPONSE);
+    cancel_at_ack = true;
+    Test("late cancel", exported,accepted,ESP_ERR_INVALID_STATE);
+    cancel_at_ack = false;
+    stop = true;
+    Test("early cancel", exported,accepted,ESP_ERR_INVALID_STATE);
+    stop = false;
+    owner = false;
+    Test("wrong owner", exported,accepted,ESP_ERR_INVALID_STATE);
+    owner = true; preserve = true;
+    Test("preservation only", exported,accepted,ESP_ERR_INVALID_STATE);
+    preserve = false; exported.logical_manifest_verified = false;
+    Test("raw only", exported,accepted,ESP_ERR_INVALID_STATE);
+    std::printf("Recovery plan wire: %u checks, %u failures (host USB ports; NOT HIL)\n",checks,failures);
+    return failures != 0;
+}
