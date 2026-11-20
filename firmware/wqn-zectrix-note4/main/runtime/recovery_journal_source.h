@@ -5,13 +5,14 @@
 namespace wqn::runtime {
 struct RecoveryJournalSourceRequest {
     RecoveryJournalDomain domain=RecoveryJournalDomain::kWord;
-    bool backup=false;
+    RecoveryJournalCopyRole role=RecoveryJournalCopyRole::kPrimary;
     uint32_t expected_bytes=0;
     std::array<uint8_t,32> expected_sha256{};
 };
 struct RecoveryJournalSourceProof {
     esp_err_t error=ESP_FAIL;
-    bool source_bytes_decoded=false,backup=false;
+    bool source_bytes_decoded=false;
+    RecoveryJournalCopyRole role=RecoveryJournalCopyRole::kPrimary;
     RecoverySessionSourceObservation primary,interrupted,selected;
 };
 struct RecoveryJournalCopies {
@@ -30,9 +31,9 @@ esp_err_t InspectRecoveryJournalCopiesOnOwner(RecoveryJournalDomain,
 // Fixed original paths only; no cache/backup promotion, repair or writes. Copies
 // request/budget and streams through internal scratch: one checked PSRAM journal
 // workspace, not a second whole-file buffer. Even malformed complete files are
-// fully read/hashed/closed before they can justify probing an explicit backup.
-// A valid or inadmissible primary or .rec blocks explicit backup selection.
-// A corrupt primary may still contain facts missing from backup: this proof is
+// fully read/hashed/closed before they can justify a later published copy.
+// A valid or inconclusive higher-priority copy blocks lower-priority selection.
+// A corrupt earlier copy may still contain facts missing from the selected one. This proof is
 // only selected-source decoding, NOT a disposition proof for other originals or
 // permission to install. Keep/reconcile every original in the eventual plan.
 // Cooperative deadline/cancel; recheck sources after networking. Prior output

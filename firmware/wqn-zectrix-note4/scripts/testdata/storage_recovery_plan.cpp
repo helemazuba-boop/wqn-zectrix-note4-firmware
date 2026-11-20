@@ -6,6 +6,7 @@
 #include "services/storage_recovery_plan.h"
 
 using namespace wqn::services;
+using Role = wqn::runtime::RecoveryJournalCopyRole;
 using namespace std::string_literals;
 namespace {
 constexpr char uuid[] = "00112233-4455-6677-8899-aabbccddeeff";
@@ -40,7 +41,7 @@ std::string Frame(std::string_view fields, std::string_view challenge)
 }
 bool Cancelled(void*) { return stop || (cancel_at_ack && written.find("WQVP1 A ") != written.npos); }
 
-void Test(const char* name, const StorageRecoveryExportResult& exported, std::string data, esp_err_t expected)
+void Test(const char* name, const StorageRecoveryExportResult& exported, std::string data, esp_err_t expected, Role role = Role::kBackup)
 {
     scenario = name;
     input = std::move(data);
@@ -54,7 +55,7 @@ void Test(const char* name, const StorageRecoveryExportResult& exported, std::st
         CHECK(plan.kind == RecoveryVerificationKind::kLocalWord && plan.mode == 5);
         CHECK(std::string_view(plan.expected_session_id.data()) == uuid);
         CHECK(plan.session.bytes == 18 && !plan.session.backup && plan.session.sha256[0] == 0xaa);
-        CHECK(plan.journal.bytes == 0 && plan.journal.backup && plan.journal.sha256[31] == 0xbb);
+        CHECK(plan.journal.bytes == 0 && plan.journal.role == role && plan.journal.sha256[31] == 0xbb);
         CHECK(plan.descriptor.bytes == 18 && plan.eligibility.bytes == 18);
         const auto offer = "\nWQVP1 O " + nonce + " " + std::string(32,'1') + " " + std::string(12,'2') +
             " " + std::string(64,'3') + " " + std::string(64,'4') + "\n";
@@ -105,7 +106,7 @@ int Read(uint8_t* data, size_t size, uint32_t) {
 int main(int argc, char** argv)
 {
     auto exported = Export();
-    if (argc == 2) {
+    if (argc == 3) {
         mode = Mode::kInteractive;
         const std::string manifest(argv[1]);
         if (manifest.size() != 64) return 3;
@@ -113,9 +114,12 @@ int main(int argc, char** argv)
             exported.manifest_sha256[i] = std::stoul(manifest.substr(i*2,2), nullptr, 16);
         StorageRecoveryVerificationRequest result;
         if (ReceiveStorageRecoveryPlanOnOwner(exported,nullptr,nullptr,deadline,&result) != ESP_OK) return 1;
+        const bool interrupted = argv[2][0] == 'R';
+        const auto expected_role = interrupted ? Role::kInterrupted : Role::kPrimary;
         if (result.kind != RecoveryVerificationKind::kLocalWord || result.mode != 5 ||
             std::string_view(result.expected_session_id.data()) != uuid || result.session.bytes != 7 ||
-            result.journal.bytes != 0 || !result.descriptor.backup || result.eligibility.bytes != 5) return 2;
+            result.journal.role != expected_role || result.journal.bytes != (interrupted ? 11u : 0u) ||
+            !result.descriptor.backup || result.eligibility.bytes != 5) return 2;
         return 0;
     }
 
@@ -126,6 +130,20 @@ int main(int argc, char** argv)
     const auto accepted = Frame(fields, nonce);
     Test("valid after old control and stale plan", exported,
         "WQNT1 F discarded\n"+Frame(fields,std::string(32,'1'))+accepted,ESP_OK);
+    const auto journal_offset = fields.find(journal);
+    const auto selected = [&](char token) {
+        auto body = fields;
+        body[journal_offset] = token;
+        return Frame(body,nonce);
+    };
+    Test("published primary remains accepted", exported,selected('P'),ESP_OK,Role::kPrimary);
+    Test("published interrupted journal", exported,selected('R'),ESP_OK,Role::kInterrupted);
+    Test("temporary journal refused", exported,selected('T'),ESP_ERR_INVALID_RESPONSE);
+    for (const auto offset : {fields.find(pin),fields.find(pin,journal_offset),fields.rfind(pin)}) {
+        auto body = fields;
+        body[offset] = 'R';
+        Test("interrupted tag limited to journal", exported,Frame(body,nonce),ESP_ERR_INVALID_RESPONSE);
+    }
     Test("stale challenge", exported,Frame(fields,std::string(32,'1')),ESP_ERR_TIMEOUT);
     Test("embedded NUL", exported,Frame(fields.substr(0,2)+"\0"s+fields.substr(2),nonce),ESP_ERR_INVALID_RESPONSE);
     Test("extra field", exported,Frame(fields+" extra",nonce),ESP_ERR_INVALID_RESPONSE);

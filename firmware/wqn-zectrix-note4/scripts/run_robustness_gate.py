@@ -68,8 +68,9 @@ def cases():
                        'runtime', ('test_recovery_word_traversal.py',)))
     result.append(Case('recovery_source_recheck', 'R-08: streaming checks of admitted originals after networking',
                        'runtime', ('test_recovery_word_traversal.py', '--source-recheck')))
-    for mutation in ('skip-recheck-digest','skip-recheck-primary','skip-recheck-pack','skip-recheck-pack-reopen','skip-recheck-nvs'):
-        result.append(Case(f'recovery-{mutation}', 'R-08: recheck includes pinned bytes, both roles, packs and NVS',
+    for mutation in ('skip-recheck-digest','skip-recheck-primary','skip-recheck-interrupted-primary',
+                     'skip-recheck-pack','skip-recheck-pack-reopen','skip-recheck-nvs'):
+        result.append(Case(f'recovery-{mutation}', 'R-08: recheck includes selected and higher-priority copies, packs and NVS',
                            'controls', ('test_recovery_word_traversal.py', '--source-recheck', '--mutation', mutation),
                            r'^FAIL traversal-state:',
                            r'Recovery source recheck: \d+ cases, \d+ checks, [1-9]\d* failures'))

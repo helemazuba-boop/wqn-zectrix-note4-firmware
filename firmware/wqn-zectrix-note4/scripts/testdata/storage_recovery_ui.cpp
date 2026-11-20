@@ -109,6 +109,7 @@ bool ReadStorageRecoveryPlan(uint32_t id, StorageRecoveryPlanSummary* summary) {
     CHECK(scenario == 10 && operation_ready && id == plan_id && id != 0);
     summary->kind = RecoveryVerificationKind::kNote;
     summary->mode = 1;
+    summary->journal_role = wqn::runtime::RecoveryJournalCopyRole::kInterrupted;
     std::memcpy(summary->session_id.data(), "11111111-1111-1111-1111-111111111111", 37);
     return true;
 }
@@ -200,7 +201,7 @@ DisplaySubmission RequestEpdUiRefresh(const UiFrame& input, const std::string& s
         CHECK(Contains("尚未与保全证据对齐") && !Contains("原件已保全"));
     }
     if (Contains("联网只读核验")) {
-        CHECK(Contains("Note 最近") && frame.lines.size() == 7);
+        CHECK(Contains("Note 最近") && Contains("记录来源：nout.rec") && frame.lines.size() == 8);
         CHECK(frame.lines[4].text + frame.lines[5].text == "11111111-1111-1111-1111-111111111111");
     }
     return {true, revision, waveform, 0};

@@ -44,22 +44,42 @@ int Nibble(char c)
     return -1;
 }
 
-bool File(std::string_view text, RecoveryVerificationFile* file)
+template<typename Pin>
+bool FilePin(std::string_view text, Pin* file)
 {
-    if (text.size() != 73 || (text[0] != 'P' && text[0] != 'B')) return false;
-    file->backup = text[0] == 'B';
-    for (const auto digit : text.substr(1,8)) {
+    if (text.size() != 72) return false;
+    for (const auto digit : text.substr(0,8)) {
         const int value = Nibble(digit);
         if (value < 0) return false;
         file->bytes = (file->bytes << 4) | static_cast<uint32_t>(value);
     }
     if (file->bytes > 16 * 1024 * 1024) return false;
     for (size_t i = 0; i < file->sha256.size(); ++i) {
-        const int high = Nibble(text[9+i*2]), low = Nibble(text[10+i*2]);
+        const int high = Nibble(text[8+i*2]), low = Nibble(text[9+i*2]);
         if (high < 0 || low < 0) return false;
         file->sha256[i] = static_cast<uint8_t>((high << 4) | low);
     }
     return std::any_of(file->sha256.begin(), file->sha256.end(), [](uint8_t byte) { return byte != 0; });
+}
+
+bool File(std::string_view text, RecoveryVerificationFile* file)
+{
+    if (text.empty() || (text.front() != 'P' && text.front() != 'B')) return false;
+    file->backup = text.front() == 'B';
+    return FilePin(text.substr(1), file);
+}
+
+bool Journal(std::string_view text, RecoveryVerificationJournal* file)
+{
+    using Role = runtime::RecoveryJournalCopyRole;
+    if (text.empty()) return false;
+    switch (text.front()) {
+        case 'P': file->role = Role::kPrimary; break;
+        case 'R': file->role = Role::kInterrupted; break;
+        case 'B': file->role = Role::kBackup; break;
+        default: return false;
+    }
+    return FilePin(text.substr(1), file);
 }
 
 bool Uuid(std::string_view text, std::array<char,37>* output)
@@ -93,7 +113,7 @@ bool Decode(std::string_view line, StorageRecoveryVerificationRequest* request)
     return Uuid(fields[2], &request->user_id) && Uuid(fields[3], &request->device_id) &&
         Uuid(fields[4], &request->expected_session_id) &&
         File(fields[5], &request->session) && request->session.bytes != 0 &&
-        File(fields[6], &request->journal) &&
+        Journal(fields[6], &request->journal) &&
         (local ? File(fields[7], &request->descriptor) && request->descriptor.bytes != 0 : fields[7] == "-") &&
         (local && shuffle ? File(fields[8], &request->eligibility) && request->eligibility.bytes != 0 : fields[8] == "-");
 }

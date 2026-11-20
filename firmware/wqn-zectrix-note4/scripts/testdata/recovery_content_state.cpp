@@ -142,7 +142,7 @@ void CapacityBackupCase(){
  label="over-capacity-primary-cannot-authorize-backup";ContentInit();Bytes rows;
  const unsigned limit=word?kWordObservationOutboxCapacity:kNoteObservationOutboxCapacity;
  for(unsigned i=0;i<=limit;++i){const auto request_id="over-capacity-request-"+std::to_string(i);Append(&rows,ContentFact(i,content_item,false,request_id.c_str()));}
- files[word?"/storage/wout.v1":"/storage/nout.v1"]=rows;nr.journal.backup=true;
+ files[word?"/storage/wout.v1":"/storage/nout.v1"]=rows;nr.journal.role=RecoveryJournalCopyRole::kBackup;
  ContentRun(ESP_ERR_INVALID_STATE);
 }
 void ContentMatrix(bool quick){

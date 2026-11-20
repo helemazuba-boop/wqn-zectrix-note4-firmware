@@ -248,7 +248,7 @@ bool ReadStorageRecoveryPlan(uint32_t id, StorageRecoveryPlanSummary* output)
     if (!output || id == 0 || g_state.load(std::memory_order_acquire) != State::kDone ||
         g_result.operation != StorageRecoveryOperation::kReceiveVerificationPlan ||
         g_result.operation_id != id || g_plan_id != id) return false;
-    *output = {g_received_plan.kind, g_received_plan.mode, g_received_plan.expected_session_id};
+    *output = {g_received_plan.kind, g_received_plan.mode, g_received_plan.expected_session_id, g_received_plan.journal.role};
     return true;
 }
 bool SubmitStorageRecoveryVerification(uint32_t plan_id, bool confirmed, uint32_t* id)

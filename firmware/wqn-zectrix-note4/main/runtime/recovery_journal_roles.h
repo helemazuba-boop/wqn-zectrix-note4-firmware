@@ -11,6 +11,9 @@ enum class RecoveryJournalCopyState : uint8_t {
 };
 constexpr size_t kRecoveryJournalCopies = static_cast<size_t>(RecoveryJournalCopyRole::kCount);
 constexpr uint8_t kWordJournalBootHold = 1, kNoteJournalBootHold = 2;
+inline constexpr bool IsPublishedRecoveryJournalCopy(RecoveryJournalCopyRole role) {
+    return role < RecoveryJournalCopyRole::kTemporary;
+}
 inline constexpr RecoveryJournalDomain kJournalDomains[]{RecoveryJournalDomain::kWord, RecoveryJournalDomain::kNote};
 inline const char* RecoveryJournalCopyPath(RecoveryJournalDomain domain, RecoveryJournalCopyRole role) {
     constexpr const char* paths[][kRecoveryJournalCopies] = {

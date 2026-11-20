@@ -51,6 +51,7 @@ std::string_view label;
 Fault fault;
 RecoveryVerificationKind kind;
 word::Mode word_mode;
+RecoveryJournalCopyRole journal_role;
 bool owner, cancelled;
 int64_t now;
 std::vector<std::string_view> steps;
@@ -156,7 +157,7 @@ esp_err_t Originals(const RecoveryNativeStateRequest& request, const RecoverySes
     RecoveryNativeStateOwner* output, RecoveryNativeStateProof* proof) {
     CHECK(owner && budget.deadline_us == kDeadline);
     CHECK(request.domain == (Word() ? RecoveryJournalDomain::kWord : RecoveryJournalDomain::kNote));
-    CHECK(request.session.mode == ModeByte());
+    CHECK(request.session.mode == ModeByte() && request.journal.role == journal_role);
     steps.push_back("native");
     if (fault == Fault::kReadFailure) return ESP_ERR_INVALID_CRC;
     RecoveryNativeStateOwner state(new RecoveryNativeState{});
@@ -375,12 +376,13 @@ esp_err_t FetchStorageRecoveryHistory(const RecoveryHistoryQuery& query, const R
 namespace {
 void Test(std::string_view name, Fault injection, RecoveryVerificationKind domain, esp_err_t expected,
     RecoveryVerificationPhase phase, bool history=false, bool recheck=false,
-    word::Mode mode=word::Mode::kSequential) {
+    word::Mode mode=word::Mode::kSequential, RecoveryJournalCopyRole role=RecoveryJournalCopyRole::kPrimary) {
     ++cases;
     label = name;
     fault = injection;
     kind = domain;
     word_mode = mode;
+    journal_role = role;
     now = 1000000;
     owner = fault == Fault::kOnOwner;
     cancelled = false;
@@ -403,6 +405,7 @@ void Test(std::string_view name, Fault injection, RecoveryVerificationKind domai
     if (fault == Fault::kWrongCapture) request.capture_id[1] = 1;
     request.manifest_sha256 = exported.manifest_sha256;
     request.session.sha256[0] = 10;
+    request.journal.role = role;
     request.journal.sha256[0] = 11;
     if (Local()) request.descriptor.sha256[0] = 12;
     if (Local() && word_mode == word::Mode::kShuffle && fault != Fault::kMissingEligibility)
@@ -445,6 +448,10 @@ int main() {
         false, false, word::Mode::kShuffle);
     Test("server dictionary", Fault::kNone, K::kServerWord, ESP_OK, P::kComplete, true, true, word::Mode::kDictionary);
     Test("note", Fault::kNone, K::kNote, ESP_OK, P::kComplete, true, true);
+    Test("note interrupted journal", Fault::kNone, K::kNote, ESP_OK, P::kComplete, true, true,
+        word::Mode::kSequential, RecoveryJournalCopyRole::kInterrupted);
+    Test("temporary role rejected", Fault::kNone, K::kNote, ESP_ERR_INVALID_ARG, P::kExport, false, false,
+        word::Mode::kSequential, RecoveryJournalCopyRole::kTemporary);
     Test("boot required", Fault::kWrongBoot, K::kNote, ESP_ERR_INVALID_STATE, P::kExport);
     Test("network cannot run on storage owner", Fault::kOnOwner, K::kNote, ESP_ERR_INVALID_STATE, P::kExport);
     Test("capture mismatch", Fault::kWrongCapture, K::kNote, ESP_ERR_INVALID_STATE, P::kExport);

@@ -8,6 +8,7 @@ struct StorageRecoveryPlanSummary {
     RecoveryVerificationKind kind = RecoveryVerificationKind::kServerWord;
     uint8_t mode = 0;
     std::array<char,37> session_id{};
+    runtime::RecoveryJournalCopyRole journal_role = runtime::RecoveryJournalCopyRole::kPrimary;
 };
 
 // Use the same StorageService task that reserved USB for logical export.

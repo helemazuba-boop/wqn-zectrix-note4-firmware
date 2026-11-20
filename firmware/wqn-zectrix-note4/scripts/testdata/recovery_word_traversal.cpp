@@ -201,16 +201,39 @@ void PrepareRecheck(unsigned mode=5,bool backed_up=false)
  recheck_reentered=false;
  if(backed_up){
   nr.session.backup=true;files.erase(primary);
-  nr.journal.backup=true;files["/storage/wout.v1"]={1};
+  nr.journal.role=RecoveryJournalCopyRole::kBackup;files["/storage/wout.v1"]={1};
   PublishDescriptor(true);PublishRound(true);
  }
  TraversalRun(ESP_OK);
+}
+
+void PrepareInterruptedRecheck(bool absent=true)
+{
+ TraversalInit(0);
+ recheck_reentered=false;
+ Journal(LocalFact(0,1,2));
+ files["/storage/wout.rec"]=files["/storage/wout.v1"];
+ nr.journal.role=RecoveryJournalCopyRole::kInterrupted;
+ if(absent)files.erase("/storage/wout.v1");
+ else files["/storage/wout.v1"]={1};
+ TraversalRun(ESP_OK,2);
 }
 
 int SourceRecheckCases(bool quick)
 {
  label="word-primary";PrepareRecheck();RecheckRun(ESP_OK,4,4);
  label="word-backups";PrepareRecheck(5,true);RecheckRun(ESP_OK,9,4);
+ label="selected-interrupted-journal";PrepareInterruptedRecheck();RecheckRun(ESP_OK,4,4);
+ label="selected-interrupted-journal-drift";PrepareInterruptedRecheck();
+ files["/storage/wout.rec"].back()^=1;RecheckRun(ESP_ERR_INVALID_CRC);
+ label="primary-appears-ahead-of-selected-interrupted";PrepareInterruptedRecheck();
+ files["/storage/wout.v1"]=files["/storage/wout.rec"];RecheckRun(ESP_ERR_INVALID_STATE);
+ label="primary-drift-ahead-of-selected-interrupted";PrepareInterruptedRecheck(false);
+ files["/storage/wout.v1"][0]^=2;RecheckRun(ESP_ERR_INVALID_CRC);
+ label="unselected-journal-backup-following-interrupted";PrepareInterruptedRecheck();
+ files["/storage/wout.bak"]={1};RecheckRun(ESP_OK,4,4);
+ label="changed-journal-role";PrepareInterruptedRecheck();
+ no->journal_source.role=RecoveryJournalCopyRole::kPrimary;RecheckRun(ESP_ERR_INVALID_STATE);
  label="interrupted-journal-appears";PrepareRecheck(5,true);
  files["/storage/wout.rec"]=files["/storage/wout.bak"];RecheckRun(ESP_ERR_INVALID_STATE);
  label="originally-missing-primary-reappears";PrepareRecheck(5,true);
@@ -267,6 +290,12 @@ int SourceRecheckCases(bool quick)
  label="note-recheck";word=false;ContentInit();ContentRun(ESP_OK);RecheckRun(ESP_OK,2,1);
  label="note-journal-last-byte";word=false;ContentInit();ContentRun(ESP_OK);files["/storage/nout.v1"].back()^=1;
  RecheckRun(ESP_ERR_INVALID_CRC);
+ label="note-selected-interrupted-journal";ContentInit();
+ files["/storage/nout.rec"]=files["/storage/nout.v1"];files.erase("/storage/nout.v1");
+ nr.journal.role=RecoveryJournalCopyRole::kInterrupted;
+ ContentRun(ESP_OK);RecheckRun(ESP_OK,3,1);
+ label="note-selected-interrupted-journal-drift";
+ files["/storage/nout.rec"].back()^=1;RecheckRun(ESP_ERR_INVALID_CRC);
  if(!quick){
   label="maximum-journal-allocation";TraversalInit(0);
   const auto row=LocalFact(0,1,2);

@@ -89,6 +89,7 @@ esp_err_t ReceiveStorageRecoveryPlanOnOwner(const StorageRecoveryExportResult& e
     result->kind = RecoveryVerificationKind::kNote;
     result->mode = 1;
     result->expected_session_id[0] = '1';
+    result->journal.role = wqn::runtime::RecoveryJournalCopyRole::kInterrupted;
     result->capture_id = exported.capture_id;
     result->manifest_sha256 = exported.manifest_sha256;
     return ESP_OK;
@@ -102,6 +103,7 @@ esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationReques
     owner_cv.wait(lock, [] { return !block_verification; });
     CHECK(request.capture_id[0] == 11 && request.manifest_sha256[0] == 42);
     CHECK(request.kind == RecoveryVerificationKind::kNote && request.mode == 1 && request.expected_session_id[0] == '1');
+    CHECK(request.journal.role == wqn::runtime::RecoveryJournalCopyRole::kInterrupted);
     if (exported.capture_id != request.capture_id || exported.manifest_sha256 != request.manifest_sha256 ||
         !exported.logical_manifest_verified) return ESP_ERR_INVALID_STATE;
     result->complete = true;
@@ -260,7 +262,8 @@ int main() {
         StorageRecoveryPlanSummary summary;
         CHECK(!ReadStorageRecoveryPlan(plan_id+1, &summary));
         CHECK(ReadStorageRecoveryPlan(plan_id, &summary) &&
-            summary.kind == RecoveryVerificationKind::kNote && summary.mode == 1 && summary.session_id[0] == '1');
+            summary.kind == RecoveryVerificationKind::kNote && summary.mode == 1 && summary.session_id[0] == '1' &&
+            summary.journal_role == wqn::runtime::RecoveryJournalCopyRole::kInterrupted);
         CHECK(!SubmitStorageRecoveryVerification(plan_id, true, &id)); // Intake result not yet consumed.
         CHECK(AcknowledgeStorageRecoveryResult(plan_id));
         CHECK(!ReadStorageRecoveryPlan(plan_id, &summary));

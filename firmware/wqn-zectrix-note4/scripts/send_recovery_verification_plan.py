@@ -54,8 +54,8 @@ def plan_from_bundle(args):
     files = {bytes.fromhex(row["name_hex"]).decode("utf-8", "surrogateescape"): row
         for row in manifest["entities"] if row["domain"] == 0 and row["presence"] == 1 and row["error"] == 0}
 
-    def file_pin(stem, backup, allow_empty=False):
-        name = stem + (".bak" if backup else ".v1")
+    def file_pin(stem, role, allow_empty=False):
+        name = stem + {"P": ".v1", "R": ".rec", "B": ".bak"}[role]
         if name not in files:
             raise ValueError(f"source missing from verified export: {name}")
         row = files[name]
@@ -64,13 +64,16 @@ def plan_from_bundle(args):
         if (len(raw) != row["captured_bytes"] or digest != row["sha256"] or
                 (not raw and not allow_empty)):
             raise ValueError(f"source bytes changed or are incomplete: {name}")
-        return f'{"B" if backup else "P"}{len(raw):08x}{digest}'
+        return f"{role}{len(raw):08x}{digest}"
+
+    def role(backup):
+        return "B" if backup else "P"
 
     fields = [kind, str(mode), args.user_id, args.device_id, args.session_id,
-        file_pin("nses" if kind == "N" else WORD_STEMS[mode], args.session_backup),
-        file_pin("nout" if kind == "N" else "wout", args.journal_backup, allow_empty=True),
-        file_pin("wl" + compact_uuid(args.session_id), args.descriptor_backup) if kind == "L" else "-",
-        file_pin("we" + compact_uuid(args.eligibility_round), args.eligibility_backup) if shuffle else "-"]
+        file_pin("nses" if kind == "N" else WORD_STEMS[mode], role(args.session_backup)),
+        file_pin("nout" if kind == "N" else "wout", args.journal_role, allow_empty=True),
+        file_pin("wl" + compact_uuid(args.session_id), role(args.descriptor_backup)) if kind == "L" else "-",
+        file_pin("we" + compact_uuid(args.eligibility_round), role(args.eligibility_backup)) if shuffle else "-"]
     return expected_offer, " ".join(fields).encode("ascii")
 
 
@@ -110,8 +113,14 @@ def main():
     parser.add_argument("--mode", required=True, choices=WORD_MODES + ("recent",))
     for name in ("user-id", "device-id", "session-id"):
         parser.add_argument("--" + name, required=True)
-    for name in ("session", "journal", "descriptor", "eligibility"):
+    for name in ("session", "descriptor", "eligibility"):
         parser.add_argument(f"--{name}-backup", action="store_true")
+    journal = parser.add_mutually_exclusive_group()
+    journal.add_argument("--journal-backup", dest="journal_role", action="store_const", const="B",
+                         help="select the published .bak journal")
+    journal.add_argument("--journal-recovery", dest="journal_role", action="store_const", const="R",
+                         help="select the published .rec journal")
+    parser.set_defaults(journal_role="P")
     parser.add_argument("--eligibility-round")
     args = parser.parse_args()
     identity, fields = plan_from_bundle(args)

@@ -15,6 +15,12 @@ struct RecoveryVerificationFile {
     std::array<uint8_t,32> sha256{};
 };
 
+struct RecoveryVerificationJournal {
+    runtime::RecoveryJournalCopyRole role = runtime::RecoveryJournalCopyRole::kPrimary;
+    uint32_t bytes = 0;
+    std::array<uint8_t,32> sha256{};
+};
+
 // Fixed source pins and expected cloud owner from the confirmed recovery
 // plan. Session ID and receipt IDs come exclusively from actual storage.
 struct StorageRecoveryVerificationRequest {
@@ -23,7 +29,8 @@ struct StorageRecoveryVerificationRequest {
     std::array<char,37> user_id{}, device_id{}, expected_session_id{};
     std::array<uint8_t,16> capture_id{};
     std::array<uint8_t,32> manifest_sha256{};
-    RecoveryVerificationFile session, journal, descriptor, eligibility;
+    RecoveryVerificationFile session, descriptor, eligibility;
+    RecoveryVerificationJournal journal;
 };
 
 struct StorageRecoveryVerificationResult {

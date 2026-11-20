@@ -40,10 +40,11 @@ esp_err_t Fingerprint(const RecoveryNativeState& state,const StorageRecoveryDoma
         bytes(s.basename.data(),s.basename.size());
         bytes(s.sha256.data(),s.sha256.size());number(s.read_error);number(s.decode_error);
     };
-    constexpr char tag[]="WQN-R08-NATIVE-STATE-3";bytes(tag,sizeof(tag)-1);
+    constexpr char tag[]="WQN-R08-NATIVE-STATE-4";bytes(tag,sizeof(tag)-1);
     number(static_cast<uint8_t>(state.domain));number(state.session_mode);
     number(state.session_source.backup);source(state.session_source.primary);source(state.session_source.selected);
-    number(state.journal_source.backup);source(state.journal_source.primary);source(state.journal_source.interrupted);
+    number(static_cast<uint8_t>(state.journal_source.role));
+    source(state.journal_source.primary);source(state.journal_source.interrupted);
     source(state.journal_source.selected);
     number(c.read_complete);number(c.namespace_found);number(c.word_scope_requested);
     number(c.default_deck_found);bytes(c.default_deck.data(),c.default_deck.size());
@@ -338,23 +339,26 @@ esp_err_t RecheckRecoverySourcesOnOwner(const RecoveryNativeState& state,const R
     if(fingerprint!=original.fingerprint)return fail(ESP_ERR_INVALID_STATE);
 
     uint16_t files=0,packs=0;
-    const auto recheck_pair=[&](const auto& source){
-        if(source.backup){
-            const auto status=RecheckOriginal(source.primary,budget);
-            if(status!=ESP_OK)return status;
-            ++files;
-        }
-        const auto status=RecheckOriginal(source.selected,budget);
+    const auto recheck=[&](const RecoverySessionSourceObservation& observed){
+        const auto status=RecheckOriginal(observed,budget);
         if(status==ESP_OK)++files;
         return status;
     };
-    if(state.journal_source.backup){
-        error=RecheckOriginal(state.journal_source.interrupted,budget);
-        if(error!=ESP_OK)return fail(error);
-        ++files;
-    }
-    if((error=recheck_pair(state.session_source))!=ESP_OK||
-        (error=recheck_pair(state.journal_source))!=ESP_OK)return fail(error);
+    const auto recheck_pair=[&](const auto& source){
+        if(source.backup){
+            const auto status=recheck(source.primary);
+            if(status!=ESP_OK)return status;
+        }
+        return recheck(source.selected);
+    };
+    const auto& journal=state.journal_source;
+    if(!IsPublishedRecoveryJournalCopy(journal.role))return fail(ESP_ERR_INVALID_STATE);
+    if((error=recheck_pair(state.session_source))!=ESP_OK)return fail(error);
+    if(journal.role!=RecoveryJournalCopyRole::kPrimary && (error=recheck(journal.primary))!=ESP_OK)
+        return fail(error);
+    if(journal.role==RecoveryJournalCopyRole::kBackup && (error=recheck(journal.interrupted))!=ESP_OK)
+        return fail(error);
+    if((error=recheck(journal.selected))!=ESP_OK)return fail(error);
     if(original.local_descriptor_complete&&(error=recheck_pair(state.descriptor_source))!=ESP_OK)return fail(error);
     if(traversal.eligibility_bound&&(error=recheck_pair(state.eligibility_source))!=ESP_OK)return fail(error);
     const auto recheck_packs=[&](const auto& binding){

@@ -106,7 +106,7 @@ esp_err_t ReadOriginals(void* context)
     const auto domain=round.Word()?RecoveryJournalDomain::kWord:RecoveryJournalDomain::kNote;
     const RecoveryNativeStateRequest source{domain,
         {request.mode,request.session.backup,request.session.bytes,request.session.sha256},
-        {domain,request.journal.backup,request.journal.bytes,request.journal.sha256}};
+        {domain,request.journal.role,request.journal.bytes,request.journal.sha256}};
     if(round.Local()){
         const RecoveryDescriptorPin descriptor{request.descriptor.backup,request.descriptor.bytes,request.descriptor.sha256};
         const RecoveryWordTraversalOptions options{request.mode==static_cast<uint8_t>(word::Mode::kShuffle),
@@ -299,7 +299,7 @@ esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationReques
         request.kind!=RecoveryVerificationKind::kNote)||!values::Uuid(View(request.user_id))||!values::Uuid(View(request.device_id))||
         !values::Uuid(View(request.expected_session_id))||
         !Present(request.capture_id)||!Present(request.manifest_sha256)||!Present(request.session.sha256)||
-        !Present(request.journal.sha256))return fail(ESP_ERR_INVALID_ARG);
+        !Present(request.journal.sha256)||!IsPublishedRecoveryJournalCopy(request.journal.role))return fail(ESP_ERR_INVALID_ARG);
     const bool local=request.kind==RecoveryVerificationKind::kLocalWord;
     const bool shuffle=request.mode==static_cast<uint8_t>(word::Mode::kShuffle);
     const bool has_descriptor=Present(request.descriptor.sha256);

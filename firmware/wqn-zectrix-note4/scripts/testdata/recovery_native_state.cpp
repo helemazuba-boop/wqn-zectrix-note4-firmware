@@ -112,7 +112,8 @@ void Init(unsigned mode=0,bool session_backup=false,bool journal_backup=false){
  if(journal_backup)files[word?"/storage/wout.v1":"/storage/nout.v1"][0]^=1;
  nr={};nr.domain=word?RecoveryJournalDomain::kWord:RecoveryJournalDomain::kNote;
  nr.session={static_cast<uint8_t>(mode),session_backup,static_cast<uint32_t>(bytes.size()),Digest(bytes)};
- nr.journal={nr.domain,journal_backup,static_cast<uint32_t>(rows.size()),Digest(rows)};
+ nr.journal={nr.domain,journal_backup?RecoveryJournalCopyRole::kBackup:RecoveryJournalCopyRole::kPrimary,
+             static_cast<uint32_t>(rows.size()),Digest(rows)};
  nc={};nc.error=ESP_OK;nc.read_complete=nc.namespace_found=nc.default_deck_found=nc.scope_generation_found=nc.pairing_binding_found=true;
  std::strcpy(nc.default_deck.data(),"33333333-3333-3333-3333-333333333333");nc.scope_generation=7;nc.pairing_binding.fill(0x34);
  wc={};wc.error=wc.namespace_error=wc.scope_error=wc.pending_marker_error=ESP_OK;wc.read_complete=wc.namespace_found=wc.scope_found=true;wc.committed_scope_generation=7;

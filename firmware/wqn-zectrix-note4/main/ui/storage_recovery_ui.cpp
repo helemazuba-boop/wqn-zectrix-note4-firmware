@@ -191,6 +191,13 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
         const char* session = model.plan().session_id.data();
         std::snprintf(text, sizeof(text), "%.18s", session); line(text);
         line(session + 18);
+        const auto domain = model.plan().kind == wqn::services::RecoveryVerificationKind::kNote
+            ? wqn::runtime::RecoveryJournalDomain::kNote : wqn::runtime::RecoveryJournalDomain::kWord;
+        const char* path = wqn::runtime::RecoveryJournalCopyPath(domain, model.plan().journal_role);
+        if (path) {
+            std::snprintf(text, sizeof(text), "记录来源：%s", path + sizeof("/storage/") - 1);
+            line(text);
+        }
         line("按住确认满 2 秒，再松开。上键取消。");
     } else if (model.page() == Page::kPlanError) {
         line("核验计划接收失败、取消或已过期。", wqn::UiTextStyle::kWrappedBody);

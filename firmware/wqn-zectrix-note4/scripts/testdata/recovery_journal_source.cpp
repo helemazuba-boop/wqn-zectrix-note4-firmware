@@ -3,6 +3,7 @@
 #include "recovery_journal.cpp"
 #undef HashFault
 #include "runtime/recovery_journal_source.h"
+using CopyRole=RecoveryJournalCopyRole;
 RecoveryJournalSourceRequest jr;
 RecoveryJournalSourceProof jp;
 RecoveryJournal jo;
@@ -20,7 +21,7 @@ bool HashFault(){
 }
 bool JournalCancel(void*){
  if(!mutated){mutated=true;
-  if(fault=="journal-mutate-request"){jr.domain=static_cast<Domain>(0);jr.backup=!jr.backup;jr.expected_bytes=0;jr.expected_sha256={};}
+  if(fault=="journal-mutate-request"){jr.domain=static_cast<Domain>(0);jr.role=CopyRole::kBackup;jr.expected_bytes=0;jr.expected_sha256={};}
   if(fault=="journal-mutate-budget")budget.deadline_us=1;
  }
  if(fault=="journal-reentry")JournalReenter();
@@ -39,7 +40,7 @@ void Init(const Bytes& selected,bool use_backup=false){
  files[primary]=selected;files[backup]=selected;
  fault.clear();target="P";owner=mounted=recovery=true;preservation=temp_lease=pack_lease=cancelled=false;generation=3;now=10;mutated=nested=false;
  opens=backup_opens=closes=reads=hash_calls=fail_hash=allocations=fail_allocation=standard_allocations=0;
- jr={};jr.domain=word?Domain::kWord:Domain::kNote;jr.backup=use_backup;jr.expected_bytes=selected.size();jr.expected_sha256=Digest(selected);
+ jr={};jr.domain=word?Domain::kWord:Domain::kNote;jr.role=use_backup?CopyRole::kBackup:CopyRole::kPrimary;jr.expected_bytes=selected.size();jr.expected_sha256=Digest(selected);
  budget={1000,JournalCancel,nullptr};jp={};jp.source_bytes_decoded=true;
  if(FeedAll(jo,Row(99,1,0,99,1))!=ESP_OK)std::abort();
  allocations=0;
@@ -56,7 +57,10 @@ void SourceRun(esp_err_t expected,bool backup_expected=false){
  else{
   J(jp.source_bytes_decoded&&jo.complete(),"source proof and complete native scan required together");
   J(jp.selected.bytes_read&&jp.selected.size==retained.expected_bytes&&jp.selected.sha256==retained.expected_sha256,"actual full bytes and SHA pin proof");
-  J(jp.selected.sha256==Digest(before.at(retained.backup?backup:primary)),"actual captured source bytes hashed");
+  const char* selected=RecoveryJournalCopyPath(retained.domain,retained.role);
+  J(jp.role==retained.role&&std::strcmp(jp.selected.basename.data(),selected+sizeof("/storage/")-1)==0,
+    "proof identifies the selected fixed role and file name");
+  J(jp.selected.sha256==Digest(before.at(selected)),"actual captured source bytes hashed");
  }
 }
 void SourceCases(){
@@ -75,6 +79,31 @@ void SourceCases(){
  SourceRun(ESP_ERR_INVALID_STATE);J(jp.interrupted.bytes_read&&jp.interrupted.decode_error==ESP_OK,"usable interrupted source precedes backup");
  label=prefix+"interrupted-corrupt";Init(good,true);files[primary]=bad;files[interrupted]=bad;
  SourceRun(ESP_OK,true);J(jp.interrupted.bytes_read&&jp.interrupted.sha256==Digest(bad),"bad interrupted source pinned before backup");
+ const auto select_interrupted=[&]{
+  Init(good);jr.role=CopyRole::kInterrupted;files[interrupted]=good;
+ };
+ label=prefix+"select-interrupted-after-primary-absent";select_interrupted();files.erase(primary);
+ SourceRun(ESP_OK);J(jp.primary.absent&&!jp.interrupted.checked,"absence proved before selecting interrupted source");
+ label=prefix+"select-interrupted-after-primary-corrupt";select_interrupted();files[primary]=bad;
+ files[backup]=bad;SourceRun(ESP_OK);
+ J(jp.primary.bytes_read&&jp.primary.sha256==Digest(bad),"corrupt primary pin precedes interrupted source");
+ label=prefix+"empty-primary-holds-interrupted";select_interrupted();files[primary]={};
+ SourceRun(ESP_ERR_INVALID_STATE);J(!jp.selected.checked,"readable primary stops interrupted admission");
+ label=prefix+"primary-io-holds-interrupted";select_interrupted();fault="read-error";
+ SourceRun(ESP_FAIL);J(!jp.selected.checked,"inconclusive primary stops interrupted admission");
+ label=prefix+"future-primary-holds-interrupted";select_interrupted();files[primary][4]=2;
+ Recrc(files[primary]);SourceRun(ESP_ERR_INVALID_STATE);
+ J(!jp.selected.checked,"future primary stops interrupted admission");
+ label=prefix+"interrupted-wrong-pin";select_interrupted();files.erase(primary);jr.expected_sha256[0]^=1;
+ SourceRun(ESP_ERR_INVALID_CRC);
+ label=prefix+"interrupted-missing-with-backup";select_interrupted();files.erase(primary);files.erase(interrupted);
+ SourceRun(ESP_ERR_NOT_FOUND);
+ label=prefix+"interrupted-corrupt-with-backup";select_interrupted();files.erase(primary);files[interrupted]=bad;
+ SourceRun(ESP_ERR_INVALID_CRC);
+ label=prefix+"unpublished-direct-request";select_interrupted();jr.role=CopyRole::kTemporary;
+ SourceRun(ESP_ERR_INVALID_ARG);J(opens==0,"unpublished source rejected before opening");
+ label=prefix+"unknown-direct-request";select_interrupted();jr.role=static_cast<CopyRole>(255);
+ SourceRun(ESP_ERR_INVALID_ARG);J(opens==0,"unknown source rejected before opening");
  for(const auto kind:{"future","reserved","hidden"}){
   label=prefix+kind;auto held=Row(1,1,0,1,1);
   if(std::strcmp(kind,"future")==0)held[4]=2;

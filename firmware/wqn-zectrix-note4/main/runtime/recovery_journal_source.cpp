@@ -215,27 +215,26 @@ esp_err_t ReadRecoveryJournalOnOwner(const RecoveryJournalSourceRequest& request
     if(!output||!proof)return ESP_ERR_INVALID_ARG;
     if(g_reading.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;
     Release release;const auto retained=request;const auto retained_budget=budget;
-    *proof={};proof->backup=retained.backup;
+    *proof={};proof->role=retained.role;
     const auto fail=[&](esp_err_t e){proof->source_bytes_decoded=false;return proof->error=e;};
     const bool word=retained.domain==RecoveryJournalDomain::kWord;
-    if((!word&&retained.domain!=RecoveryJournalDomain::kNote)||retained_budget.deadline_us<=0||
-       retained.expected_bytes>kRecoveryJournalMaxRecords*(word?kRecoveryWordRecordBytes:kRecoveryNoteRecordBytes))return fail(ESP_ERR_INVALID_ARG);
+    if((!word&&retained.domain!=RecoveryJournalDomain::kNote)||!IsPublishedRecoveryJournalCopy(retained.role)||
+       retained_budget.deadline_us<=0||retained.expected_bytes>kRecoveryJournalMaxRecords*(word?kRecoveryWordRecordBytes:kRecoveryNoteRecordBytes))return fail(ESP_ERR_INVALID_ARG);
     if(!services::IsStorageServiceTask())return fail(ESP_ERR_INVALID_STATE);
     auto e=Check(retained_budget);if(e!=ESP_OK)return fail(e);
     StorageEvidenceBootContext boot;
     if(ReadStorageEvidenceBootContextOnOwner(&boot)!=ESP_OK||boot.preservation_only||boot.observed_generation!=kStorageSchemaGeneration||
        !esp_spiffs_mounted("storage")||HasActiveStorageTempFileLease()||HasActivePackStreamPath())return fail(ESP_ERR_INVALID_STATE);
-    const char* primary=RecoveryJournalCopyPath(retained.domain,RecoveryJournalCopyRole::kPrimary);
-    const char* backup=RecoveryJournalCopyPath(retained.domain,RecoveryJournalCopyRole::kBackup);
-    if(retained.backup){
-        RecoveryJournal probe;e=Read(primary,retained.domain,retained_budget,&probe,&proof->primary);
-        if(!Corrupt(proof->primary))return fail(e==ESP_OK?ESP_ERR_INVALID_STATE:e);
-        e=Read(RecoveryJournalCopyPath(retained.domain,RecoveryJournalCopyRole::kInterrupted),
-            retained.domain,retained_budget,&probe,&proof->interrupted);
-        if(!Corrupt(proof->interrupted))return fail(e==ESP_OK?ESP_ERR_INVALID_STATE:e);
+    RecoverySessionSourceObservation* earlier[]{&proof->primary,&proof->interrupted};
+    for(size_t i=0;i<static_cast<size_t>(retained.role);++i){
+        const auto role=static_cast<RecoveryJournalCopyRole>(i);
+        auto& observed=*earlier[i];
+        e=Read(RecoveryJournalCopyPath(retained.domain,role),retained.domain,retained_budget,nullptr,&observed);
+        if(!Corrupt(observed))return fail(e==ESP_OK?ESP_ERR_INVALID_STATE:e);
     }
-    RecoveryJournal parsed;e=Read(retained.backup?backup:primary,retained.domain,retained_budget,&parsed,&proof->selected);
-    if(!retained.backup)proof->primary=proof->selected;
+    RecoveryJournal parsed;
+    e=Read(RecoveryJournalCopyPath(retained.domain,retained.role),retained.domain,retained_budget,&parsed,&proof->selected);
+    if(retained.role==RecoveryJournalCopyRole::kPrimary)proof->primary=proof->selected;
     if(e!=ESP_OK)return fail(e);
     if(proof->selected.size!=retained.expected_bytes||proof->selected.sha256!=retained.expected_sha256)return fail(ESP_ERR_INVALID_CRC);
     e=Check(retained_budget);if(e!=ESP_OK)return fail(e);

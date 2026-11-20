@@ -31,7 +31,8 @@ def bundle(directory):
 
     identity = bytes.fromhex(CAPTURE+MAC+ELF) + struct.pack("<iIIBiB", 0, 3, 0, 0, 0, 1)
     append(1, identity)
-    contents = {"wsh.v1": b"session", "wout.v1": b"", f"wl{STEM}.bak": b"descriptor", f"we{STEM}.v1": b"round"}
+    contents = {"wsh.v1": b"session", "wout.v1": b"", "wout.rec": b"interrupted",
+                f"wl{STEM}.bak": b"descriptor", f"we{STEM}.v1": b"round"}
     files = sorted(set(logical.FIXED) | contents.keys())
     entries = [(0, name, contents.get(name)) for name in files] + [(1, name, None) for name in sorted(logical.KEYS)]
     for number, (domain, name, body) in enumerate(entries, 1):
@@ -96,20 +97,24 @@ def main():
         output, digest = bundle(temp)
         arguments = SimpleNamespace(bundle=output, manifest_sha256=digest, kind="local-word", mode="shuffle",
             user_id=SID, device_id=SID, session_id=SID, eligibility_round=SID, session_backup=False,
-            journal_backup=False, descriptor_backup=True, eligibility_backup=False)
-        identity, fields = plan_from_bundle(arguments)
-        assert identity == tuple(part.encode() for part in (CAPTURE, MAC, ELF, digest))
-        assert len(fields)+42 <= 512
-        process = subprocess.Popen([str(binary), digest], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=None, bufsize=0, env=env)
-        io = ProcessLines(process)
-        try:
-            exchange(io, identity, fields, 4)
-        finally:
-            io.close()
-        assert process.returncode == 0
+            journal_role="P", descriptor_backup=True, eligibility_backup=False)
+        for role in ("P", "R"):
+            arguments.journal_role = role
+            identity, fields = plan_from_bundle(arguments)
+            assert identity == tuple(part.encode() for part in (CAPTURE, MAC, ELF, digest))
+            assert len(fields)+42 <= 512
+            if role == "R":
+                assert fields.split()[6] == b"R0000000b" + hashlib.sha256(b"interrupted").hexdigest().encode()
+            process = subprocess.Popen([str(binary), digest, role], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=None, bufsize=0, env=env)
+            io = ProcessLines(process)
+            try:
+                exchange(io, identity, fields, 4)
+            finally:
+                io.close()
+            assert process.returncode == 0
         wrong = (identity[0], b"33"*6, *identity[2:])
-        process = subprocess.Popen([str(binary), digest], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        process = subprocess.Popen([str(binary), digest, "R"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=None, bufsize=0, env=env)
         io = ProcessLines(process)
         try:
@@ -121,14 +126,14 @@ def main():
         finally:
             io.close()
         assert process.returncode == 1
-        (output/"files/wsh.v1").write_bytes(b"drift!!")
+        (output/"files/wout.rec").write_bytes(b"interrupteD")
         try:
             plan_from_bundle(arguments)
         except ValueError as error:
             assert "evidence bytes differ" in str(error)
         else:
             raise AssertionError("changed export admitted")
-    print("Recovery plan host: verified bundle to production receiver, wrong device and changed bundle rejected")
+    print("Recovery plan host: primary and interrupted bundle pins reach production receiver; wrong device and changed bundle rejected")
     return 0
 
 
