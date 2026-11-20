@@ -6,10 +6,11 @@
 #include "freertos/task.h"
 #include "runtime/storage_schema.h"
 #include "services/storage_recovery_export.h"
+#include "services/storage_recovery_verification.h"
 
 namespace wqn::services {
 
-enum class StorageRecoveryOperation : uint8_t { kInspect, kAuthorizeReset, kExportLogical, kExportRaw };
+enum class StorageRecoveryOperation : uint8_t { kInspect, kAuthorizeReset, kExportLogical, kExportRaw, kVerifyHistory };
 
 struct StorageRecoveryResult {
     uint32_t operation_id = 0;
@@ -21,8 +22,8 @@ struct StorageRecoveryResult {
 };
 
 // Boot recovery only. Starts the sole storage owner without business storage
-// initialization, cloud, audio or normal UI. The coordinator only waits; all
-// schema I/O runs on StorageService's internal stack with static request data.
+// initialization, cloud, audio or normal UI. Schema I/O runs on
+// StorageService's internal stack. Only a confirmed history request uses Wi-Fi.
 esp_err_t StartStorageRecoveryService(TaskHandle_t ui_task);
 bool SubmitStorageRecoveryInspect(uint32_t* operation_id);
 bool SubmitStorageRecoveryReset(
@@ -30,6 +31,10 @@ bool SubmitStorageRecoveryReset(
 bool SubmitStorageRecoveryExport(StorageRecoveryExportKind kind, bool device_confirmed, uint32_t* operation_id);
 bool CancelStorageRecoveryExport(uint32_t operation_id);
 bool ReadStorageRecoveryExportProgress(uint32_t operation_id, uint32_t* persisted_bytes);
+bool SubmitStorageRecoveryVerification(const StorageRecoveryVerificationRequest&,
+    bool device_confirmed,uint32_t* operation_id);
+bool CancelStorageRecoveryVerification(uint32_t operation_id);
+bool ReadStorageRecoveryVerificationResult(uint32_t operation_id,StorageRecoveryVerificationResult*);
 
 // One UI consumer. Busy remains held through terminal result delivery until
 // that consumer ACKs its exact operation; notifications carry no payload.

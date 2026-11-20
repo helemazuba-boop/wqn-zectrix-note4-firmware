@@ -147,7 +147,10 @@ esp_err_t Validate(const Source& source,const RecoveryJournal& journal,const Rec
                 if(same){
                     if(std::memcmp(old.raw.data(),row.raw.data(),journal.record_bytes())!=0)
                         return fail(ESP_ERR_INVALID_STATE,kind?Failure::kConflictingSequence:Failure::kConflictingRequest);
-                    if(kind==0)++proof->identical_duplicates;
+                    if(kind==0){
+                        ++proof->identical_duplicates;
+                        proof->duplicate_observations[flat]=true;
+                    }
                     break;
                 }
                 slot=(slot+1)&(capacity-1);

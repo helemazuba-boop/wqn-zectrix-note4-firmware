@@ -27,6 +27,13 @@ class Case:
 
 def cases():
     result = []
+    result.append(Case('recovery_verification', 'R-08: one read-only admitted original, cloud history and final source recheck round',
+                       'runtime', ('test_recovery_verification.py',)))
+    for mutation in ('duplicate-receipts', 'skip-source-recheck', 'ignore-receipt-time', 'ignore-retained-candidate',
+                     'use-policy-version-as-ordering'):
+        result.append(Case(f'recovery-verification-{mutation}', 'R-08: unchanged source, unique receipts and exact semantic binding',
+                           'controls', ('test_recovery_verification.py', '--mutation', mutation), r'^FAIL verification ',
+                           r'Recovery verification: \d+ cases, \d+ checks, [1-9]\d* failures \(host ports; NOT HIL\)'))
     result.append(Case('logical_manifest_binding', 'R-08: device-computed logical export manifest and repeated source binding',
                        'runtime', ('test_evidence_transfer.py', '--logical-only')))
     result.append(Case('logical-manifest-skip-binding', 'R-08: USB commit ACK requires a device-matching logical manifest',

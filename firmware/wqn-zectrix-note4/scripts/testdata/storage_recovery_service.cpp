@@ -30,6 +30,8 @@ std::atomic<bool> wrong_owner{false};
 int start_error = ESP_OK, delivery_error = ESP_OK;
 bool fail_alloc = false, fail_create = false, preservation_only = false;
 unsigned allocations = 0, frees = 0;
+bool block_verification = false;
+std::atomic<unsigned> verification_entered{0};
 void* allocation = nullptr;
 void* ui = reinterpret_cast<void*>(1);
 StorageRecoverySnapshot returned_snapshot;
@@ -70,7 +72,30 @@ esp_err_t RunStorageRecoveryExportOnOwner(StorageRecoveryExportKind kind, bool(*
     CHECK(storage_owner && deadline == 1801000000LL);
     CHECK(kind == StorageRecoveryExportKind::kRaw || kind == StorageRecoveryExportKind::kLogical);
     progress(1234, context); result->persisted_data_bytes = 1234;
-    return result->error = cancelled(context) ? ESP_ERR_INVALID_STATE : ESP_OK;
+    if (cancelled(context)) return result->error = ESP_ERR_INVALID_STATE;
+    result->capture_id[0] = kind == StorageRecoveryExportKind::kLogical ? 11 : 12;
+    result->manifest_sha256[0] = 42;
+    result->logical_manifest_verified = kind == StorageRecoveryExportKind::kLogical;
+    result->source_complete = result->commit_acknowledged = true;
+    return result->error = ESP_OK;
+}
+esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationRequest& request,
+    const StorageRecoveryExportResult& exported, bool(*cancelled)(void*), void* context,
+    int64_t deadline, StorageRecoveryVerificationResult* result) {
+    CHECK(!storage_owner && deadline == 91000000LL);
+    verification_entered.fetch_add(1);
+    std::unique_lock<std::mutex> lock(owner_mutex);
+    owner_cv.wait(lock, [] { return !block_verification; });
+    CHECK(request.capture_id[0] == 11 && request.manifest_sha256[0] == 42);
+    if (exported.capture_id != request.capture_id || exported.manifest_sha256 != request.manifest_sha256 ||
+        !exported.logical_manifest_verified) return ESP_ERR_INVALID_STATE;
+    result->complete = true;
+    result->phase = RecoveryVerificationPhase::kComplete;
+    result->manifest_sha256 = exported.manifest_sha256;
+    // Return successful work even if cancelled to exercise the race at the
+    // coordinator's publication boundary.
+    if (cancelled(context)) result->found_receipts = 123;
+    return ESP_OK;
 }
 esp_err_t StartStorageService() { return start_error; }
 bool IsStorageServiceTask() { return storage_owner; }
@@ -192,6 +217,56 @@ int main() {
     CHECK(AcknowledgeStorageRecoveryResult(id));
     CHECK(inspect_calls == 1 && reset_calls == 3 && !wrong_owner);
     CHECK(Wait([] { return ui_notifications.load() == 11; }));
+    preservation_only = false;
+    CHECK(SubmitStorageRecoveryExport(StorageRecoveryExportKind::kLogical, true, &id));
+    CHECK(Wait([&] { return ReadStorageRecoveryResult(&result); }));
+    CHECK(result.exported.logical_manifest_verified);
+    StorageRecoveryVerificationRequest plan;
+    plan.capture_id = result.exported.capture_id;
+    plan.manifest_sha256 = result.exported.manifest_sha256;
+    CHECK(AcknowledgeStorageRecoveryResult(id));
+    CHECK(SubmitStorageRecoveryExport(StorageRecoveryExportKind::kRaw, true, &id));
+    CHECK(Wait([&] { return ReadStorageRecoveryResult(&result); }));
+    CHECK(result.exported.capture_id != plan.capture_id);
+    CHECK(AcknowledgeStorageRecoveryResult(id));
+
+    CHECK(!SubmitStorageRecoveryVerification(plan, false, &id));
+    CHECK(!SubmitStorageRecoveryVerification(plan, true, nullptr));
+    const auto owner_before = owner_entered.load();
+    uint32_t cancelled_id = 0;
+    for (bool cancel : {true, false}) {
+        { std::lock_guard<std::mutex> lock(owner_mutex); block_verification = true; }
+        auto temporary = plan;
+        CHECK(SubmitStorageRecoveryVerification(temporary, true, &id));
+        temporary = {};
+        CHECK(Wait([&] { return verification_entered.load() == (cancel ? 1u : 2u); }));
+        StorageRecoveryVerificationResult verified;
+        CHECK(!ReadStorageRecoveryVerificationResult(id, &verified));
+        CHECK(!CancelStorageRecoveryVerification(id+1));
+        CHECK(!CancelStorageRecoveryExport(id));
+        CHECK(!AcknowledgeStorageRecoveryResult(id));
+        if (cancel) {
+            CHECK(CancelStorageRecoveryVerification(id));
+            CHECK(!CancelStorageRecoveryVerification(id));
+            cancelled_id = id;
+        } else {
+            CHECK(!CancelStorageRecoveryVerification(cancelled_id));
+        }
+        { std::lock_guard<std::mutex> lock(owner_mutex); block_verification = false; owner_cv.notify_all(); }
+        CHECK(Wait([&] { return ReadStorageRecoveryVerificationResult(id, &verified); }));
+        CHECK(!ReadStorageRecoveryVerificationResult(id+1, &verified));
+        CHECK(!CancelStorageRecoveryVerification(id));
+        CHECK(ReadStorageRecoveryResult(&result) && result.operation_id == id &&
+            result.operation == StorageRecoveryOperation::kVerifyHistory && result.error == verified.error);
+        CHECK(cancel ? (!verified.complete && verified.error == ESP_ERR_INVALID_STATE &&
+            verified.found_receipts == 0 && verified.manifest_sha256[0] == 0) :
+            (verified.complete && verified.error == ESP_OK && verified.manifest_sha256 == plan.manifest_sha256));
+        CHECK(!AcknowledgeStorageRecoveryResult(id+1));
+        CHECK(AcknowledgeStorageRecoveryResult(id));
+        CHECK(!ReadStorageRecoveryVerificationResult(id, &verified));
+    }
+    CHECK(owner_entered.load() == owner_before);
+    CHECK(Wait([] { return ui_notifications.load() == 15; }));
     { std::lock_guard<std::mutex> lock(task.mutex); task.stop = true; task.cv.notify_all(); }
     task.thread.join(); heap_caps_free(allocation);
     CHECK(allocations == frees);

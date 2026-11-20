@@ -1,0 +1,373 @@
+#include "services/storage_recovery_verification.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <string_view>
+#include "device_protocol/receipt_values.h"
+#include "esp_timer.h"
+#include "runtime/recovery_native_state.h"
+#include "services/storage_recovery_history.h"
+#include "services/storage_service.h"
+
+namespace wqn::services {
+namespace {
+using namespace runtime;
+using namespace protocol::outbox;
+namespace word = protocol::word_study_v1;
+namespace note = protocol::note_study_v1;
+using namespace std::literals::string_view_literals;
+
+constexpr int64_t kRoundBudgetUs = 90LL * 1000000;
+std::atomic_flag g_verifying = ATOMIC_FLAG_INIT;
+struct Release {
+    ~Release() { g_verifying.clear(std::memory_order_release); }
+};
+
+template <class Text>
+std::string_view View(const Text& text) {
+    return {text.data(),strnlen(text.data(),text.size())};
+}
+template <size_t N>
+std::string_view View(const char (&text)[N]) {
+    return {text,strnlen(text,N)};
+}
+template <class Bytes>
+bool Present(const Bytes& bytes) {
+    return std::any_of(bytes.begin(),bytes.end(),[](uint8_t b){return b!=0;});
+}
+bool HexMatches(std::string_view text,const std::array<uint8_t,32>& bytes) {
+    constexpr char digits[]="0123456789abcdef";
+    if(text.size()!=2*bytes.size())return false;
+    for(size_t i=0;i<bytes.size();++i)
+        if(text[2*i]!=digits[bytes[i]>>4]||text[2*i+1]!=digits[bytes[i]&15])return false;
+    return true;
+}
+
+// Postgres renders accepted timestamps with a UTC offset and may normalize
+// fractional digits. Compare the instant without reading or changing TZ.
+int64_t Seconds(std::string_view t,size_t* fraction_end) {
+    const auto two=[&](size_t at){return (t[at]-'0')*10+t[at+1]-'0';};
+    const int month=two(5),day=two(8);
+    const int year=two(0)*100+two(2)-(month<=2);
+    const int era=(year<0?year-399:year)/400;
+    const int in_era=year-era*400;
+    const int days=era*146097+in_era*365+in_era/4-in_era/100+
+        (153*(month+(month>2?-3:9))+2)/5+day-1;
+    const size_t zone=t.find_first_of("Z+-",19);
+    *fraction_end=zone;
+    const int offset=t[zone]=='Z'?0:(t[zone]=='+'?1:-1)*(two(zone+1)*3600+two(zone+4)*60);
+    return int64_t(days)*86400+two(11)*3600+two(14)*60+two(17)-offset;
+}
+bool SameInstant(std::string_view a,std::string_view b) {
+    if(!values::Timestamp(a)||!values::Timestamp(b))return false;
+    size_t end_a=0,end_b=0;
+    if(Seconds(a,&end_a)!=Seconds(b,&end_b))return false;
+    while(end_a>20&&a[end_a-1]=='0')--end_a;
+    while(end_b>20&&b[end_b-1]=='0')--end_b;
+    const auto fraction=[](std::string_view s,size_t end){return end>20?s.substr(20,end-20):""sv;};
+    return fraction(a,end_a)==fraction(b,end_b);
+}
+
+struct Round {
+    const StorageRecoveryVerificationRequest& request;
+    const StorageRecoveryExportResult& exported;
+    RecoverySessionSourceBudget budget;
+    RecoveryNativeStateOwner native;
+    RecoveryNativeStateProof admitted;
+    RecoverySourceRecheckProof rechecked;
+    RecoveryHistoryQuery query;
+    StorageRecoveryVerificationResult staged;
+    std::array<const RecoveryJournalRecord*,kRecoveryContextReceiptPage> receipt_batch{};
+    size_t journal_next=0,issued=0,pending=0;
+    size_t candidates_seen=0,retained_seen=0,viewport_candidates=0;
+    uint64_t last_ordinal=0;
+    bool session_seen=false;
+
+    bool Local() const { return request.kind==RecoveryVerificationKind::kLocalWord; }
+    bool Word() const { return request.kind!=RecoveryVerificationKind::kNote; }
+    const BoundedWordSessionData& WordSession() const {
+        return Local()?native->descriptor->remote:native->word->remote;
+    }
+    esp_err_t Check() const {
+        if(budget.cancelled&&budget.cancelled(budget.context))return ESP_ERR_INVALID_STATE;
+        return esp_timer_get_time()>=budget.deadline_us?ESP_ERR_TIMEOUT:ESP_OK;
+    }
+};
+
+esp_err_t ReadOriginals(void* context)
+{
+    auto& round=*static_cast<Round*>(context);
+    const auto& request=round.request;
+    auto error=RecheckStorageRecoveryExportOnOwner(round.exported,round.budget.cancelled,
+        round.budget.context,round.budget.deadline_us);
+    if(error!=ESP_OK)return error;
+    round.staged.phase=RecoveryVerificationPhase::kOriginals;
+    const auto domain=round.Word()?RecoveryJournalDomain::kWord:RecoveryJournalDomain::kNote;
+    const RecoveryNativeStateRequest source{domain,
+        {request.mode,request.session.backup,request.session.bytes,request.session.sha256},
+        {domain,request.journal.backup,request.journal.bytes,request.journal.sha256}};
+    if(round.Local()){
+        const RecoveryDescriptorPin descriptor{request.descriptor.backup,request.descriptor.bytes,request.descriptor.sha256};
+        const RecoveryWordTraversalOptions options{request.mode==static_cast<uint8_t>(word::Mode::kShuffle),
+            request.eligibility.backup,request.eligibility.bytes,request.eligibility.sha256};
+        error=ReadRecoveryWordTraversalStateOnOwner(source,descriptor,options,round.budget,&round.native,&round.admitted);
+    }else{
+        error=ReadRecoveryContentStateOnOwner(source,round.budget,&round.native,&round.admitted);
+    }
+    if(error!=ESP_OK)return error;
+    if(!round.native||round.native->domain!=domain||!round.native->journal.complete()||
+        (round.Word()?!round.native->word:!round.native->note)||
+        !round.admitted.native_state_complete||!round.admitted.contexts_rechecked||
+        !round.admitted.content_source_complete||!round.native->context.pairing_binding_found||
+        !round.native->material_policy.observation_policy_complete||
+        (round.Local()&&(!round.native->descriptor||!round.admitted.local_descriptor_complete||
+            !round.admitted.word_traversal_complete)))return ESP_ERR_INVALID_STATE;
+    return round.Check();
+}
+
+esp_err_t RecheckOriginals(void* context)
+{
+    auto& round=*static_cast<Round*>(context);
+    return RecheckRecoverySourcesOnOwner(*round.native,round.admitted,round.budget,&round.rechecked);
+}
+
+std::string_view WordOrderingName(word::Ordering ordering)
+{
+    // The SQL history returns the wire ordering. These two values differ
+    // from the corresponding candidate policy version.
+    if(ordering==word::Ordering::kSequential)return "sequential";
+    if(ordering==word::Ordering::kLexicographic)return "lexicographic";
+    return word::CandidatePolicyVersionName(ordering);
+}
+
+bool SessionMatches(const Round& round,const ContextSession& session)
+{
+    if(session.local_session!=round.Local()||session.snapshot_count!=round.native->content_binding.pack_count)
+        return false;
+    if(round.Word()){
+        const auto& material=round.WordSession();
+        const auto purpose=material.purpose==word::Purpose::kStudy?"study"sv:"lookup"sv;
+        if(View(session.mode)!=word::ModeName(material.mode)||View(session.ordering)!=WordOrderingName(material.ordering)||
+            View(session.purpose)!=purpose||View(session.seed)!=View(material.seed)||session.scope_option!=material.include_mastered||
+            session.scope_count!=material.deck_ids.size()||session.progress_revision!=material.progress_revision)
+            return false;
+        for(size_t i=0;i<session.scope_count;++i)
+            if(!values::SameUuid(View(session.scope[i]),View(material.deck_ids[i].value)))return false;
+        if(round.Local())
+            return session.local_start_index==round.native->descriptor->start_index&&
+                session.candidate_count==material.items.size()&&session.optional_count==material.items.size();
+        return session.optional_count==material.optional_count&&session.candidate_count>=material.items.size();
+    }
+    const auto& material=round.native->note->remote;
+    return View(session.mode)==note::ModeName(material.mode)&&View(session.ordering)==note::CandidatePolicyVersionName(material.ordering)&&
+        View(session.purpose)=="browse"&&View(session.seed)==View(material.seed)&&session.scope_option==material.include_archived&&
+        session.scope_count==1&&values::SameUuid(View(session.scope[0]),View(material.notebook_id))&&
+        session.progress_revision==material.progress_revision&&session.optional_count==material.optional_count&&
+        session.candidate_count>=material.items.size();
+}
+
+bool PinMatches(bool word_domain,const RecoveryBoundPack& pack,const ContextPin& pin)
+{
+    const auto& original=pack.requested_content;
+    return values::SameUuid(View(pin.scope_id),View(original.scope_id))&&
+        HexMatches(View(pin.sha256),original.sha256)&&pin.content_revision==original.content_revision&&
+        pin.pack_revision==pack.session_pack_revision&&pin.registry_bytes==pack.source.bytes&&
+        pin.registry_revision==pin.pack_revision&&
+        (word_domain?(pin.state==RegistryState::kReady&&pin.registry_entries==pack.entry_count):pin.state==RegistryState::kArtifact);
+}
+
+// The enrolled session may retain a window. Compare every retained ordinal,
+// without treating unretained cloud candidates as reconstructed originals.
+template <class Items,class Scope>
+bool CandidateMatches(Round& round,const ContextCandidate& candidate,const Items& items,Scope scope)
+{
+    if(round.retained_seen==items.size())return true;
+    const auto& local=items[round.retained_seen];
+    if(candidate.ordinal<local.ordinal)return true;
+    if(candidate.ordinal!=local.ordinal||!values::SameUuid(View(candidate.item_id),View(local.item_id))||
+        !values::SameUuid(View(candidate.scope_id),View(scope(local))))return false;
+    ++round.retained_seen;
+    return true;
+}
+
+esp_err_t SelectReceipt(size_t at,ContextText<64>* output,void* context)
+{
+    auto& round=*static_cast<Round*>(context);
+    if(at!=round.issued||round.pending==round.receipt_batch.size())return ESP_ERR_INVALID_STATE;
+    const auto& journal=round.native->journal;
+    const auto domain=journal.domain();
+    while(round.journal_next<journal.source_observation_count()){
+        const auto error=round.Check();if(error!=ESP_OK)return error;
+        const size_t source_index=round.journal_next++;
+        if(round.native->material_policy.duplicate_observations[source_index])continue;
+        const auto* row=journal.source_observation(source_index);
+        if(!values::SameUuid(View(round.query.session_id),std::string_view(row->session_id(domain),36)))continue;
+        const std::string_view id(row->request_id(domain),strnlen(row->request_id(domain),65));
+        if(!values::RequestId(id))return ESP_ERR_INVALID_RESPONSE;
+        *output={};
+        std::memcpy(output->data(),id.data(),id.size());
+        round.receipt_batch[round.pending++]=row;
+        ++round.issued;
+        return ESP_OK;
+    }
+    return ESP_ERR_INVALID_STATE;
+}
+
+bool ReceiptMatches(Round& round,const RecoveryJournalRecord& row,const ContextReceipt& receipt)
+{
+    const auto domain=round.native->journal.domain();
+    if(View(receipt.request_id)!=row.request_id(domain))return false;
+    switch(receipt.state){
+    case ReceiptState::kMissing: ++round.staged.missing_receipts;return true;
+    case ReceiptState::kConflict: ++round.staged.conflicting_receipts;return true;
+    case ReceiptState::kFound: break;
+    default: return false;
+    }
+    const auto* action=round.Word()?word::ObservationActionName(static_cast<word::ObservationAction>(row.action())):
+        note::ObservationActionName(static_cast<note::ObservationAction>(row.action()));
+    if(!action||!*action||View(receipt.action)!=action||receipt.sequence!=row.sequence(domain)||
+        receipt.sequence>=round.staged.server_next_sequence||
+        !values::SameUuid(View(receipt.item_id),row.item_id(domain))||
+        !SameInstant(View(receipt.occurred_at),row.occurred_at(domain)))return false;
+    ++round.staged.found_receipts;
+    return true;
+}
+
+esp_err_t ComparePage(const RecoveryContextPage& page,void* context)
+{
+    auto& round=*static_cast<Round*>(context);
+    auto& staged=round.staged;
+    constexpr auto mismatch=ESP_ERR_INVALID_RESPONSE;
+    if(!page.complete||page.next_offset<page.offset||page.next_offset>page.total)return mismatch;
+    const size_t count=page.next_offset-page.offset;
+    if(page.part==ContextPart::kSession){
+        if(round.session_seen||page.offset!=0||count!=1||!SessionMatches(round,page.session))return mismatch;
+        staged.context_sha256=page.context_sha256;
+        staged.historical_candidates=page.session.candidate_count;
+        staged.server_next_sequence=page.session.next_sequence;
+        round.session_seen=true;
+        return ESP_OK;
+    }
+    if(!round.session_seen||staged.context_sha256!=page.context_sha256||count==0)return mismatch;
+    if(page.part==ContextPart::kPins){
+        const auto& packs=round.native->content_binding;
+        if(page.offset!=staged.pins||page.total!=packs.pack_count||count>page.pins.size())return mismatch;
+        for(size_t i=0;i<count;++i)
+            if(!PinMatches(round.Word(),packs.packs[page.offset+i],page.pins[i]))return mismatch;
+        staged.pins=page.next_offset;
+        return ESP_OK;
+    }
+    if(page.part==ContextPart::kCandidates){
+        if(staged.pins!=round.native->content_binding.pack_count||page.offset!=round.candidates_seen||
+            page.total!=staged.historical_candidates||count>page.candidates.size())return mismatch;
+        for(size_t i=0;i<count;++i){
+            const auto& row=page.candidates[i];
+            if(round.candidates_seen&&row.ordinal<=round.last_ordinal)return mismatch;
+            const bool same=round.Word()
+                ? CandidateMatches(round,row,round.WordSession().items,[](const auto& item)->const auto&{return item.deck_id;})
+                : CandidateMatches(round,row,round.native->note->remote.items,[](const auto& item)->const auto&{return item.notebook_id;});
+            if(!same)return mismatch;
+            round.last_ordinal=row.ordinal;
+            ++round.candidates_seen;
+        }
+        return ESP_OK;
+    }
+    if(page.part!=ContextPart::kReceipts||page.offset!=0||page.total!=count||
+        round.candidates_seen!=staged.historical_candidates||count!=round.pending||
+        count>page.receipts.size())return mismatch;
+    for(size_t i=0;i<count;++i)
+        if(!ReceiptMatches(round,*round.receipt_batch[i],page.receipts[i]))return mismatch;
+    round.pending=0;
+    return ESP_OK;
+}
+} // namespace
+
+esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationRequest& input,
+    const StorageRecoveryExportResult& evidence,bool (*cancelled)(void*),void* context,int64_t deadline,
+    StorageRecoveryVerificationResult* result)
+{
+    if(!result)return ESP_ERR_INVALID_ARG;
+    if(g_verifying.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;
+    Release release;
+    const auto request=input;
+    const auto exported=evidence;
+    *result={};
+    const auto fail=[&](esp_err_t error){return result->error=error;};
+    if(IsStorageServiceTask()||!IsStorageEvidenceBootModeActive())return fail(ESP_ERR_INVALID_STATE);
+    if((request.kind!=RecoveryVerificationKind::kLocalWord&&request.kind!=RecoveryVerificationKind::kServerWord&&
+        request.kind!=RecoveryVerificationKind::kNote)||!values::Uuid(View(request.user_id))||!values::Uuid(View(request.device_id))||
+        !Present(request.capture_id)||!Present(request.manifest_sha256)||!Present(request.session.sha256)||
+        !Present(request.journal.sha256))return fail(ESP_ERR_INVALID_ARG);
+    const bool local=request.kind==RecoveryVerificationKind::kLocalWord;
+    const bool shuffle=request.mode==static_cast<uint8_t>(word::Mode::kShuffle);
+    const bool has_descriptor=Present(request.descriptor.sha256);
+    const bool has_eligibility=Present(request.eligibility.sha256);
+    if(local!=has_descriptor||(local&&shuffle)!=has_eligibility||
+        (local&&request.mode!=static_cast<uint8_t>(word::Mode::kSequential)&&!shuffle))return fail(ESP_ERR_INVALID_ARG);
+    if(!exported.logical_manifest_verified||!exported.source_complete||!exported.commit_acknowledged||
+        request.capture_id!=exported.capture_id||request.manifest_sha256!=exported.manifest_sha256)
+        return fail(ESP_ERR_INVALID_STATE);
+    const int64_t now=esp_timer_get_time();
+    if(deadline<=now)return fail(ESP_ERR_TIMEOUT);
+    if(deadline-now>kRoundBudgetUs)return fail(ESP_ERR_INVALID_ARG);
+
+    Round round{request,exported,{deadline,cancelled,context},{},{},{},{},{}};
+    auto error=round.Check();
+    if(error!=ESP_OK)return fail(error);
+    error=ExecuteStorageTransactionNamed(ReadOriginals,&round,"recovery-admit-originals");
+    result->phase=round.staged.phase;
+    if(error!=ESP_OK)return fail(error);
+    if((error=round.Check())!=ESP_OK)return fail(error);
+
+    auto& query=round.query;
+    query.domain=round.Word()?RecoveryHistoryDomain::kWord:RecoveryHistoryDomain::kNote;
+    query.user_id=request.user_id;
+    query.device_id=request.device_id;
+    query.source_mac=exported.mac;
+    query.manifest_sha256=exported.manifest_sha256;
+    query.elf_sha256=exported.firmware_elf_sha256;
+    query.pairing_binding=round.native->context.pairing_binding;
+    const auto sid=round.Word()?View(round.WordSession().session_id):View(round.native->note->remote.session_id);
+    if(!values::Uuid(sid))return fail(ESP_ERR_INVALID_STATE);
+    std::memcpy(query.session_id.data(),sid.data(),sid.size());
+    round.viewport_candidates=round.Word()?round.WordSession().items.size():round.native->note->remote.items.size();
+    const auto& journal=round.native->journal;
+    for(size_t i=0;i<journal.source_observation_count();++i){
+        if((error=round.Check())!=ESP_OK)return fail(error);
+        const auto* entry=journal.source_observation(i);
+        if(!values::SameUuid(sid,entry->session_id(journal.domain())))++round.staged.other_session_observations;
+        else if(round.native->material_policy.duplicate_observations[i])++round.staged.duplicate_observations;
+        else ++query.receipt_count;
+    }
+    result->phase=RecoveryVerificationPhase::kHistory;
+    RecoveryHistoryProof history;
+    error=FetchStorageRecoveryHistory(query,{deadline,cancelled,context},{SelectReceipt,ComparePage,&round},&history);
+    result->http_status=history.http_status;
+    if(error!=ESP_OK)return fail(error);
+    if(!history.complete||!round.session_seen||history.context_sha256!=round.staged.context_sha256||
+        history.pins!=round.staged.pins||history.pins!=round.native->content_binding.pack_count||
+        history.candidates!=round.staged.historical_candidates||history.candidates!=round.candidates_seen||
+        round.retained_seen!=round.viewport_candidates||history.receipts!=query.receipt_count||
+        round.issued!=query.receipt_count||round.pending||
+        size_t(round.staged.found_receipts)+round.staged.missing_receipts+round.staged.conflicting_receipts!=query.receipt_count)
+        return fail(ESP_ERR_INVALID_RESPONSE);
+
+    result->phase=RecoveryVerificationPhase::kRecheck;
+    if((error=round.Check())!=ESP_OK)return fail(error);
+    error=ExecuteStorageTransactionNamed(RecheckOriginals,&round,"recovery-recheck-originals");
+    if(error!=ESP_OK)return fail(error);
+    if(!round.rechecked.originals_rechecked||round.rechecked.fingerprint!=round.admitted.fingerprint)
+        return fail(ESP_ERR_INVALID_STATE);
+    if((error=round.Check())!=ESP_OK)return fail(error);
+    round.staged.phase=RecoveryVerificationPhase::kComplete;
+    round.staged.http_status=result->http_status;
+    round.staged.manifest_sha256=query.manifest_sha256;
+    round.staged.originals_fingerprint=round.rechecked.fingerprint;
+    round.staged.retained_candidates=static_cast<uint16_t>(round.retained_seen);
+    round.staged.error=ESP_OK;
+    round.staged.complete=true;
+    *result=round.staged;
+    return ESP_OK;
+}
+} // namespace wqn::services

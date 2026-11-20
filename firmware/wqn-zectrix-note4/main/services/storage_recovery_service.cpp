@@ -20,6 +20,7 @@ struct Request {
     StorageRecoveryOperation operation = StorageRecoveryOperation::kInspect;
     runtime::StorageRecoverySnapshot expected;
     int64_t deadline_us = 0;
+    StorageRecoveryVerificationRequest verification;
 };
 static_assert(std::is_trivially_copyable_v<Request>);
 static_assert(std::is_trivially_copyable_v<StorageRecoveryResult>);
@@ -27,10 +28,13 @@ static_assert(std::is_trivially_copyable_v<StorageRecoveryResult>);
 // be in PSRAM, but NVS reads/writes execute on StorageService's internal stack.
 Request g_request;
 StorageRecoveryResult g_result;
+StorageRecoveryExportResult g_last_logical_export;
+StorageRecoveryVerificationResult g_verification;
 std::atomic<State> g_state{State::kIdle};
 std::atomic<uint32_t> g_next_id{1};
 std::atomic<uint32_t> g_active_export{0}, g_export_progress{0};
 std::atomic<bool> g_export_cancelled{false};
+std::atomic<uint32_t> g_active_verification{0};
 TaskHandle_t g_task = nullptr;
 TaskHandle_t g_ui = nullptr;
 StaticTask_t g_tcb;
@@ -38,6 +42,7 @@ StackType_t* g_stack = nullptr;
 portMUX_TYPE g_start_lock = portMUX_INITIALIZER_UNLOCKED;
 bool g_starting = false;
 bool ExportCancelled(void*) { return g_export_cancelled.load(std::memory_order_acquire); }
+bool VerificationCancelled(void*) { return g_active_verification.load(std::memory_order_acquire) == 0; }
 void ExportProgress(uint32_t bytes, void*) { g_export_progress.store(bytes, std::memory_order_release); }
 
 esp_err_t RunOnStorageOwner(void*)
@@ -87,12 +92,25 @@ void Coordinator(void*)
         g_result = {};
         g_result.operation_id = g_request.operation_id;
         g_result.operation = g_request.operation;
-        const esp_err_t delivery = ExecuteStorageTransactionNamed(
-            RunOnStorageOwner, nullptr, "boot-storage-recovery");
-        if (delivery != ESP_OK) {
-            g_result.error = delivery;
-            g_result.reset.error = delivery;
-            g_result.snapshot.error = delivery;
+        if (g_request.operation == StorageRecoveryOperation::kVerifyHistory) {
+            g_verification = {};
+            g_result.error = RunStorageRecoveryVerification(g_request.verification, g_last_logical_export,
+                VerificationCancelled, nullptr, g_request.deadline_us, &g_verification);
+            if (g_active_verification.exchange(0, std::memory_order_acq_rel) == 0 && g_verification.complete) {
+                g_verification = {};
+                g_result.error = ESP_ERR_INVALID_STATE;
+            }
+            g_verification.error = g_result.error;
+        } else {
+            const esp_err_t delivery = ExecuteStorageTransactionNamed(
+                RunOnStorageOwner, nullptr, "boot-storage-recovery");
+            if (delivery != ESP_OK) {
+                g_result.error = delivery;
+                g_result.reset.error = delivery;
+                g_result.snapshot.error = delivery;
+            }
+            if (g_request.operation == StorageRecoveryOperation::kExportLogical)
+                g_last_logical_export = g_result.exported;
         }
         g_request = {};
         g_state.store(State::kDone, std::memory_order_release);
@@ -101,7 +119,8 @@ void Coordinator(void*)
 }
 
 bool Submit(StorageRecoveryOperation operation,
-            const runtime::StorageRecoverySnapshot& snapshot, uint32_t* operation_id)
+            const runtime::StorageRecoverySnapshot& snapshot, uint32_t* operation_id,
+            const StorageRecoveryVerificationRequest* verification = nullptr)
 {
     if (operation_id == nullptr) return false;
     taskENTER_CRITICAL(&g_start_lock);
@@ -113,12 +132,15 @@ bool Submit(StorageRecoveryOperation operation,
             std::memory_order_acq_rel, std::memory_order_acquire)) return false;
     uint32_t id = g_next_id.fetch_add(1, std::memory_order_relaxed);
     if (id == 0) id = g_next_id.fetch_add(1, std::memory_order_relaxed);
-    g_request = {id, operation, snapshot, 0};
+    g_request = {id, operation, snapshot, 0,
+        verification ? *verification : StorageRecoveryVerificationRequest{}};
     const bool export_operation = operation == StorageRecoveryOperation::kExportLogical || operation == StorageRecoveryOperation::kExportRaw;
     g_export_progress.store(0, std::memory_order_relaxed);
     g_export_cancelled.store(false, std::memory_order_relaxed);
     g_active_export.store(export_operation ? id : 0, std::memory_order_release);
+    g_active_verification.store(verification ? id : 0, std::memory_order_release);
     if (export_operation) g_request.deadline_us = esp_timer_get_time() + 30LL*60*1000000;
+    if (verification) g_request.deadline_us = esp_timer_get_time() + 90LL*1000000;
     *operation_id = id;
     g_state.store(State::kQueued, std::memory_order_release);
     xTaskNotifyGive(task);
@@ -191,6 +213,26 @@ bool ReadStorageRecoveryExportProgress(uint32_t id, uint32_t* bytes)
     if (bytes == nullptr || id == 0 || g_active_export.load(std::memory_order_acquire) != id) return false;
     *bytes = g_export_progress.load(std::memory_order_acquire); return true;
 }
+bool SubmitStorageRecoveryVerification(const StorageRecoveryVerificationRequest& request, bool confirmed, uint32_t* id)
+{
+    if (!confirmed) return false;
+    return Submit(StorageRecoveryOperation::kVerifyHistory, {}, id, &request);
+}
+bool CancelStorageRecoveryVerification(uint32_t id)
+{
+    if (id == 0) return false;
+    const auto state = g_state.load(std::memory_order_acquire);
+    if (state != State::kQueued && state != State::kRunning) return false;
+    // Mark this exact operation as cancelled in one atomic step.
+    return g_active_verification.compare_exchange_strong(id, 0, std::memory_order_acq_rel);
+}
+bool ReadStorageRecoveryVerificationResult(uint32_t id, StorageRecoveryVerificationResult* output)
+{
+    if (!output || id == 0 || g_state.load(std::memory_order_acquire) != State::kDone ||
+        g_result.operation != StorageRecoveryOperation::kVerifyHistory || g_result.operation_id != id) return false;
+    *output = g_verification;
+    return true;
+}
 bool ReadStorageRecoveryResult(StorageRecoveryResult* result)
 {
     if (result == nullptr || g_state.load(std::memory_order_acquire) != State::kDone) return false;
@@ -202,7 +244,9 @@ bool AcknowledgeStorageRecoveryResult(uint32_t operation_id)
     if (g_state.load(std::memory_order_acquire) != State::kDone ||
         operation_id == 0 || g_result.operation_id != operation_id) return false;
     g_result = {};
+    g_verification = {};
     g_active_export.store(0, std::memory_order_release);
+    g_active_verification.store(0, std::memory_order_release);
     g_state.store(State::kIdle, std::memory_order_release);
     return true;
 }

@@ -1,0 +1,473 @@
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "esp_rom_crc.h"
+#include "runtime/recovery_native_state.h"
+#include "services/storage_recovery_history.h"
+#include "services/storage_recovery_verification.h"
+#include "services/storage_service.h"
+
+using namespace wqn;
+using namespace wqn::runtime;
+using namespace wqn::services;
+using namespace wqn::protocol::outbox;
+namespace word = wqn::protocol::word_study_v1;
+namespace note = wqn::protocol::note_study_v1;
+
+namespace {
+constexpr char kSid[] = "11111111-1111-1111-1111-111111111111";
+constexpr char kOtherSid[] = "22222222-2222-2222-2222-222222222222";
+constexpr char kScope[] = "33333333-3333-3333-3333-333333333333";
+constexpr char kItem[] = "44444444-4444-4444-4444-444444444444";
+constexpr char kUser[] = "55555555-5555-5555-5555-555555555555";
+constexpr char kDevice[] = "66666666-6666-6666-6666-666666666666";
+constexpr char kSecondItem[] = "77777777-7777-7777-7777-777777777777";
+constexpr char kNow[] = "2026-11-20T00:15:00.010Z";
+constexpr char kSameInstant[] = "2026-11-19T23:15:00.01-01:00";
+constexpr int64_t kDeadline = 91000000;
+constexpr unsigned kObservations = 18;
+constexpr unsigned kRemoteTotal = 35;
+constexpr unsigned kBytes = 9400;
+
+enum class Fault {
+    kNone, kWrongBoot, kOnOwner, kWrongCapture, kUnverifiedExport, kBudget, kMissingEligibility,
+    kExportDrift, kReadFailure, kNoNativeProof, kScope, kOrigin, kOrdering,
+    kRegistry, kCandidate, kOmittedLastPage, kWrongReceiptId, kWrongReceiptItem,
+    kReceiptTime, kReceiptSequence, kReceiptAction, kIncomplete, kCancelled, kTimeout,
+    kRecheckDrift, kRecheckUnproven, kFingerprint, kLateCancel,
+};
+
+unsigned checks=0, failures=0, cases=0;
+std::string_view label;
+#define CHECK(x) do { ++checks; if (!(x)) { ++failures; \
+    std::printf("FAIL verification [%.*s]:%d: %s\n", int(label.size()), label.data(), __LINE__, #x); } } while (false)
+
+Fault fault;
+RecoveryVerificationKind kind;
+word::Mode word_mode;
+bool owner, cancelled;
+int64_t now;
+std::vector<std::string_view> steps;
+const RecoveryNativeState* admitted_state;
+
+bool Local() { return kind == RecoveryVerificationKind::kLocalWord; }
+bool Word() { return kind != RecoveryVerificationKind::kNote; }
+uint16_t CandidateTotal() { return Local() ? 2 : kRemoteTotal; }
+unsigned FirstOrdinal() { return Local() ? 0 : 3; }
+unsigned LastOrdinal() { return Local() ? 1 : 32; }
+uint8_t ModeByte() { return Word() ? static_cast<uint8_t>(word_mode) : 0; }
+uint8_t ActionByte() { return Word() && word_mode == word::Mode::kDictionary ? 5 : 0; }
+const char* Action() {
+    return Word() ? word::ObservationActionName(static_cast<word::ObservationAction>(ActionByte())) :
+        note::ObservationActionName(static_cast<note::ObservationAction>(0));
+}
+std::string RequestId(unsigned index) { return "round-observation-" + std::to_string(index); }
+std::string Hex(char byte) { return std::string(64, byte); }
+
+template<class Buffer>
+void Set(Buffer& buffer, std::string_view value) {
+    CHECK(value.size() < std::size(buffer));
+    std::memcpy(std::data(buffer), value.data(), value.size());
+    std::data(buffer)[value.size()] = 0;
+}
+void SetNumber(uint8_t* dest, size_t bytes, uint32_t number) {
+    for (size_t i = 0; i < bytes; ++i) {
+        dest[i] = static_cast<uint8_t>(number);
+        number >>= 8;
+    }
+}
+esp_err_t Feed(RecoveryJournal& journal, unsigned index, bool other=false, bool ack=false) {
+    std::array<uint8_t,kRecoveryNoteRecordBytes> row{};
+    const size_t bytes = journal.record_bytes();
+    SetNumber(row.data(), 4, Word() ? 0x424f5157 : 0x424f4e51);
+    row[4] = 1;
+    row[6] = ack ? 2 : 1;
+    const size_t request_offset = Word() ? 24 : 30;
+    const auto request_id = RequestId(index);
+    std::memcpy(row.data()+request_offset, request_id.data(), request_id.size());
+    if (!ack) {
+        row[7] = ActionByte();
+        row[8] = ModeByte();
+        SetNumber(row.data()+(Word() ? 12 : 10), 8, index);
+        if (!Word()) SetNumber(row.data()+18, 8, index+1);
+        SetNumber(row.data()+(Word() ? 20 : 26), 4, Word() ? LastOrdinal()+1 : 2);
+        std::memcpy(row.data()+request_offset+65, other ? kOtherSid : kSid, 36);
+        std::memcpy(row.data()+request_offset+102, kItem, 36);
+        std::memcpy(row.data()+request_offset+139, kNow, sizeof(kNow));
+    }
+    const uint32_t crc = esp_rom_crc32_le(UINT32_MAX, row.data(), bytes-4) ^ UINT32_MAX;
+    SetNumber(row.data()+bytes-4, 4, crc);
+    return journal.Feed(row.data(), bytes);
+}
+template<class Session>
+void InitSession(Session& remote) {
+    CHECK(remote.session_id.assign(kSid, 36));
+    CHECK(remote.seed.assign("seed-1", 6));
+    remote.progress_revision = 4;
+}
+void WordSession(BoundedWordSessionData& remote) {
+    InitSession(remote);
+    remote.mode = word_mode;
+    remote.ordering = static_cast<word::Ordering>(word_mode);
+    remote.purpose = word_mode == word::Mode::kDictionary ? word::Purpose::kLookup : word::Purpose::kStudy;
+    StoredWordDeckId deck;
+    Set(deck.value, kScope);
+    remote.deck_ids.push_back(deck);
+    StoredWordPackSnapshot pack;
+    Set(pack.deck_id, kScope);
+    Set(pack.sha256, Hex('a'));
+    pack.content_revision = 5;
+    pack.pack_revision = 7;
+    remote.snapshot.push_back(pack);
+    StoredWordSessionItem item;
+    Set(item.deck_id, kScope);
+    Set(item.item_id, kItem);
+    item.ordinal = FirstOrdinal();
+    remote.items.push_back(item);
+    Set(item.item_id, kSecondItem);
+    item.ordinal = LastOrdinal();
+    remote.items.push_back(item);
+}
+void NoteSession(BoundedNoteSessionData& remote) {
+    InitSession(remote);
+    CHECK(remote.notebook_id.assign(kScope, 36));
+    StoredNotePackSnapshot pack;
+    Set(pack.notebook_id, kScope);
+    Set(pack.sha256, Hex('a'));
+    pack.content_revision = 5;
+    pack.pack_revision = 7;
+    remote.snapshot.push_back(pack);
+    StoredNoteSessionItem item;
+    Set(item.notebook_id, kScope);
+    Set(item.item_id, kItem);
+    item.ordinal = FirstOrdinal();
+    remote.items.push_back(item);
+    Set(item.item_id, kSecondItem);
+    item.ordinal = LastOrdinal();
+    remote.items.push_back(item);
+}
+esp_err_t Originals(const RecoveryNativeStateRequest& request, const RecoverySessionSourceBudget& budget,
+    RecoveryNativeStateOwner* output, RecoveryNativeStateProof* proof) {
+    CHECK(owner && budget.deadline_us == kDeadline);
+    CHECK(request.domain == (Word() ? RecoveryJournalDomain::kWord : RecoveryJournalDomain::kNote));
+    CHECK(request.session.mode == ModeByte());
+    steps.push_back("native");
+    if (fault == Fault::kReadFailure) return ESP_ERR_INVALID_CRC;
+    RecoveryNativeStateOwner state(new RecoveryNativeState{});
+    state->domain = request.domain;
+    state->context.pairing_binding_found = true;
+    state->context.pairing_binding[0] = 19;
+    CHECK(state->journal.Begin(request.domain, kObservations+3) == ESP_OK);
+    CHECK(Feed(state->journal, 0) == ESP_OK && Feed(state->journal, 0, false, true) == ESP_OK);
+    CHECK(Feed(state->journal, 0) == ESP_OK);
+    CHECK(Feed(state->journal, 98, true) == ESP_OK);
+    for (unsigned i=1; i<kObservations; ++i) CHECK(Feed(state->journal, i) == ESP_OK);
+    CHECK(state->journal.Finish() == ESP_OK);
+    const RecoveryJournalReplayBudget replay{budget.deadline_us, budget.cancelled, budget.context};
+    esp_err_t status;
+    if (Word()) {
+        state->word.reset(new BoundedWordSession{});
+        WordSession(state->word->remote);
+        if (Local()) {
+            state->descriptor.reset(new BoundedWordDescriptor{});
+            state->descriptor->start_index = 17;
+            WordSession(state->descriptor->remote);
+            status = ValidateRecoveryLocalWordMaterial(*state->word, state->journal, replay, &state->material_policy);
+        } else {
+            status = ValidateRecoveryWordMaterial(*state->word, state->journal, replay, &state->material_policy);
+        }
+    } else {
+        state->note.reset(new BoundedNoteSession{});
+        NoteSession(state->note->remote);
+        status = ValidateRecoveryNoteMaterial(*state->note, state->journal, replay, &state->material_policy);
+    }
+    CHECK(status == ESP_OK && state->material_policy.identical_duplicates == 1 &&
+        !state->material_policy.duplicate_observations[0] && state->material_policy.duplicate_observations[1]);
+    if (status != ESP_OK) return status;
+    auto& pack = state->content_binding.packs[0];
+    state->content_binding.pack_count = 1;
+    Set(pack.requested_content.scope_id, kScope);
+    pack.requested_content.content_revision = 5;
+    pack.requested_content.sha256.fill(0xaa);
+    pack.session_pack_revision = 7;
+    pack.source.bytes = kBytes;
+    pack.entry_count = 70;
+    proof->content_source_complete = fault != Fault::kNoNativeProof;
+    proof->native_state_complete = proof->contexts_rechecked = true;
+    proof->local_descriptor_complete = proof->word_traversal_complete = Local();
+    proof->fingerprint[0] = 9;
+    admitted_state = state.get();
+    *output = std::move(state);
+    return ESP_OK;
+}
+} // namespace
+
+int64_t esp_timer_get_time() { return now; }
+void* heap_caps_malloc(size_t bytes, unsigned caps) {
+    CHECK(caps == 3);
+    return std::malloc(bytes);
+}
+void heap_caps_free(void* value) { std::free(value); }
+
+namespace wqn::runtime {
+bool IsStorageEvidenceBootModeActive() { return fault != Fault::kWrongBoot; }
+void RecoveryNativeStateDeleter::operator()(RecoveryNativeState* p) const {
+    // Bounded owners normally use heap_caps_malloc. Release test-created ones
+    // before the aggregate destructor releases its actual journal workspace.
+    delete p->word.release();
+    delete p->note.release();
+    delete p->descriptor.release();
+    delete p;
+}
+esp_err_t ReadRecoveryContentStateOnOwner(const RecoveryNativeStateRequest& request,
+    const RecoverySessionSourceBudget& budget, RecoveryNativeStateOwner* output, RecoveryNativeStateProof* proof) {
+    CHECK(!Local());
+    return Originals(request, budget, output, proof);
+}
+esp_err_t ReadRecoveryWordTraversalStateOnOwner(const RecoveryNativeStateRequest& request,
+    const RecoveryDescriptorPin& descriptor, const RecoveryWordTraversalOptions& options,
+    const RecoverySessionSourceBudget& budget, RecoveryNativeStateOwner* output, RecoveryNativeStateProof* proof) {
+    const bool shuffle = word_mode == word::Mode::kShuffle;
+    CHECK(Local() && descriptor.expected_sha256[0] == 12 && options.has_eligibility_pin == shuffle &&
+        options.eligibility_sha256[0] == (shuffle ? 13 : 0));
+    return Originals(request, budget, output, proof);
+}
+esp_err_t RecheckRecoverySourcesOnOwner(const RecoveryNativeState& state, const RecoveryNativeStateProof& proof,
+    const RecoverySessionSourceBudget& budget, RecoverySourceRecheckProof* rechecked) {
+    CHECK(owner && budget.deadline_us == kDeadline && &state == admitted_state && proof.fingerprint[0] == 9);
+    steps.push_back("recheck");
+    if (fault == Fault::kRecheckDrift) return ESP_ERR_INVALID_STATE;
+    rechecked->originals_rechecked = fault != Fault::kRecheckUnproven;
+    rechecked->fingerprint = proof.fingerprint;
+    if (fault == Fault::kFingerprint) rechecked->fingerprint[0]++;
+    if (fault == Fault::kLateCancel) cancelled = true;
+    return ESP_OK;
+}
+} // namespace wqn::runtime
+
+namespace wqn::services {
+bool IsStorageServiceTask() { return owner; }
+esp_err_t ExecuteStorageTransactionNamed(StorageTransaction fn, void* context, const char* name) {
+    CHECK(!owner);
+    steps.emplace_back(name);
+    owner = true;
+    const auto status = fn(context);
+    owner = false;
+    return status;
+}
+esp_err_t RecheckStorageRecoveryExportOnOwner(const StorageRecoveryExportResult& exported,
+    bool(*cancel)(void*), void* context, int64_t deadline) {
+    CHECK(owner && deadline == kDeadline && cancel && !cancel(context));
+    CHECK(exported.capture_id[0] == 5 && exported.manifest_sha256[0] == 6);
+    steps.push_back("export");
+    return fault == Fault::kExportDrift ? ESP_ERR_INVALID_STATE : ESP_OK;
+}
+esp_err_t FetchStorageRecoveryHistory(const RecoveryHistoryQuery& query, const RecoveryReceiptBudget& budget,
+    const RecoveryHistorySink& sink, RecoveryHistoryProof* proof) {
+    CHECK(!owner && budget.deadline_us == kDeadline);
+    CHECK(query.domain == (Word() ? RecoveryHistoryDomain::kWord : RecoveryHistoryDomain::kNote));
+    CHECK(std::string_view(query.session_id.data()) == kSid && std::string_view(query.user_id.data()) == kUser &&
+        std::string_view(query.device_id.data()) == kDevice);
+    CHECK(query.pairing_binding[0] == 19 && query.source_mac[0] == 2 &&
+        query.elf_sha256[0] == 4 && query.manifest_sha256[0] == 6 && query.receipt_count == kObservations);
+    steps.push_back("history");
+    proof->http_status = 200;
+    RecoveryContextPage page;
+    Set(page.context_sha256, Hex('c'));
+    page.complete = true;
+    page.total = page.next_offset = 1;
+    page.session.local_session = fault == Fault::kOrigin ? !Local() : Local();
+    page.session.local_start_index = Local() ? 17 : 0;
+    page.session.candidate_count = CandidateTotal();
+    page.session.optional_count = Local() ? 2 : 500;
+    page.session.snapshot_count = page.session.scope_count = 1;
+    page.session.progress_revision = 4;
+    page.session.next_sequence = 19;
+    // Actual SQL/wire values, independent of the native mapping.
+    const bool dictionary = Word() && word_mode == word::Mode::kDictionary;
+    const bool shuffle = Word() && word_mode == word::Mode::kShuffle;
+    const char* ordering = !Word() ? "sequential_note_v1" :
+        shuffle ? "pure_random_v1" : dictionary ? "lexicographic" : "sequential";
+    Set(page.session.mode, shuffle ? "shuffle" : dictionary ? "dictionary" : "sequential");
+    Set(page.session.ordering, fault == Fault::kOrdering ? "another" : ordering);
+    Set(page.session.purpose, !Word() ? "browse" : dictionary ? "lookup" : "study");
+    Set(page.session.seed, "seed-1");
+    Set(page.session.scope[0], fault == Fault::kScope ? kOtherSid : kScope);
+    auto status = sink.stage(page, sink.context);
+    if (status != ESP_OK) return status;
+
+    page.part = ContextPart::kPins;
+    auto& pin = page.pins[0];
+    Set(pin.scope_id, kScope);
+    Set(pin.sha256, Hex('a'));
+    pin.content_revision = 5;
+    pin.pack_revision = 7;
+    pin.registry_revision = fault == Fault::kRegistry ? 8 : 7;
+    pin.registry_bytes = kBytes;
+    pin.registry_entries = 70;
+    pin.state = Word() ? RegistryState::kReady : RegistryState::kArtifact;
+    status = sink.stage(page, sink.context);
+    if (status != ESP_OK) return status;
+
+    page.part = ContextPart::kCandidates;
+    page.total = CandidateTotal();
+    for (size_t at = 0; at < page.total; at += page.candidates.size()) {
+        if (at && fault == Fault::kOmittedLastPage) break;
+        page.offset = at;
+        page.next_offset = std::min<size_t>(at + page.candidates.size(), page.total);
+        for (size_t i = at; i < page.next_offset; ++i) {
+            auto& row = page.candidates[i-at];
+            row.ordinal = i;
+            Set(row.scope_id, kScope);
+            const char* item = i == FirstOrdinal() ? kItem : kSecondItem;
+            if (fault == Fault::kCandidate && i == LastOrdinal()) item = kOtherSid;
+            Set(row.item_id, item);
+        }
+        status = sink.stage(page, sink.context);
+        if (status != ESP_OK) return status;
+    }
+    if (fault == Fault::kOmittedLastPage) {
+        proof->candidates = CandidateTotal();
+        proof->complete = true;
+        return ESP_OK;
+    }
+    page.part = ContextPart::kReceipts;
+    page.offset = 0;
+    for (size_t at = 0; at < query.receipt_count; at += page.receipts.size()) {
+        page.total = page.next_offset = std::min(page.receipts.size(), query.receipt_count-at);
+        for (size_t i = 0; i < page.total; ++i) {
+            auto& row = page.receipts[i];
+            row = {};
+            status = sink.receipt_id(at+i, &row.request_id, sink.context);
+            if (status != ESP_OK) return status;
+            const auto index = at+i;
+            const bool expected_id = std::string_view(row.request_id.data()) == RequestId(index);
+            if (fault == Fault::kWrongReceiptId && index == 0) Set(row.request_id, RequestId(90));
+            row.state = index == 2 ? ReceiptState::kMissing :
+                index == 16 ? ReceiptState::kConflict : ReceiptState::kFound;
+            row.sequence = fault == Fault::kReceiptSequence && index == 0 ? 19 : index;
+            Set(row.item_id, fault == Fault::kWrongReceiptItem && index == 0 ? kSecondItem : kItem);
+            Set(row.action, fault == Fault::kReceiptAction && index == 0 ? "unknown" : Action());
+            Set(row.occurred_at, fault == Fault::kReceiptTime && index == 0 ?
+                "2026-11-20T00:15:00.011Z" : kSameInstant);
+            if (!expected_id) return ESP_ERR_INVALID_ARG; // Real wire rejects duplicate IDs.
+        }
+        status = sink.stage(page, sink.context);
+        if (status != ESP_OK) return status;
+    }
+    proof->context_sha256 = page.context_sha256;
+    proof->pins = 1;
+    proof->candidates = CandidateTotal();
+    proof->receipts = query.receipt_count;
+    proof->complete = fault != Fault::kIncomplete;
+    if (fault == Fault::kCancelled) cancelled = true;
+    if (fault == Fault::kTimeout) now = budget.deadline_us;
+    return ESP_OK;
+}
+} // namespace wqn::services
+
+namespace {
+void Test(std::string_view name, Fault injection, RecoveryVerificationKind domain, esp_err_t expected,
+    RecoveryVerificationPhase phase, bool history=false, bool recheck=false,
+    word::Mode mode=word::Mode::kSequential) {
+    ++cases;
+    label = name;
+    fault = injection;
+    kind = domain;
+    word_mode = mode;
+    now = 1000000;
+    owner = fault == Fault::kOnOwner;
+    cancelled = false;
+    steps.clear();
+    admitted_state = nullptr;
+    StorageRecoveryExportResult exported;
+    exported.source_complete = exported.commit_acknowledged = exported.identity_available = true;
+    exported.logical_manifest_verified = fault != Fault::kUnverifiedExport;
+    exported.capture_id[0] = 5;
+    exported.manifest_sha256[0] = 6;
+    exported.mac[0] = 2;
+    exported.firmware_elf_sha256[0] = 4;
+    StorageRecoveryVerificationRequest request;
+    request.kind = domain;
+    request.mode = ModeByte();
+    Set(request.user_id, kUser);
+    Set(request.device_id, kDevice);
+    request.capture_id = exported.capture_id;
+    if (fault == Fault::kWrongCapture) request.capture_id[1] = 1;
+    request.manifest_sha256 = exported.manifest_sha256;
+    request.session.sha256[0] = 10;
+    request.journal.sha256[0] = 11;
+    if (Local()) request.descriptor.sha256[0] = 12;
+    if (Local() && word_mode == word::Mode::kShuffle && fault != Fault::kMissingEligibility)
+        request.eligibility.sha256[0] = 13;
+    const auto poll = [](void* context) { return *static_cast<bool*>(context); };
+    StorageRecoveryVerificationResult result;
+    result.complete = true;
+    result.found_receipts = 500;
+    const auto status = RunStorageRecoveryVerification(request, exported, poll, &cancelled,
+        fault == Fault::kBudget ? kDeadline+1 : kDeadline, &result);
+    CHECK(status == expected && result.error == expected && result.phase == phase);
+    CHECK((std::find(steps.begin(), steps.end(), "history") != steps.end()) == history);
+    CHECK((std::find(steps.begin(), steps.end(), "recheck") != steps.end()) == recheck);
+    if (expected == ESP_OK) {
+        CHECK((steps == std::vector<std::string_view>{"recovery-admit-originals", "export", "native",
+            "history", "recovery-recheck-originals", "recheck"}));
+        CHECK(result.complete && result.http_status == 200 && result.manifest_sha256 == exported.manifest_sha256 &&
+            result.originals_fingerprint[0] == 9 && result.context_sha256[0] == 'c');
+        CHECK(result.pins == 1 && result.retained_candidates == 2 && result.historical_candidates == CandidateTotal() &&
+            result.server_next_sequence == 19);
+        CHECK(result.found_receipts == kObservations-2 && result.missing_receipts == 1 && result.conflicting_receipts == 1 &&
+            result.duplicate_observations == 1 && result.other_session_observations == 1);
+    } else {
+        CHECK(!result.complete && result.manifest_sha256[0] == 0 && result.originals_fingerprint[0] == 0 &&
+            result.context_sha256[0] == 0 && result.pins == 0 && result.retained_candidates == 0 &&
+            result.historical_candidates == 0 && result.server_next_sequence == 0 && result.found_receipts == 0 &&
+            result.missing_receipts == 0 && result.conflicting_receipts == 0 && result.duplicate_observations == 0 &&
+            result.other_session_observations == 0);
+    }
+}
+} // namespace
+
+int main() {
+    using K = RecoveryVerificationKind;
+    using P = RecoveryVerificationPhase;
+    Test("server word and two receipt batches", Fault::kNone, K::kServerWord, ESP_OK, P::kComplete, true, true);
+    Test("word local segment", Fault::kNone, K::kLocalWord, ESP_OK, P::kComplete, true, true);
+    Test("word local shuffle", Fault::kNone, K::kLocalWord, ESP_OK, P::kComplete, true, true, word::Mode::kShuffle);
+    Test("shuffle eligibility required", Fault::kMissingEligibility, K::kLocalWord, ESP_ERR_INVALID_ARG, P::kExport,
+        false, false, word::Mode::kShuffle);
+    Test("server dictionary", Fault::kNone, K::kServerWord, ESP_OK, P::kComplete, true, true, word::Mode::kDictionary);
+    Test("note", Fault::kNone, K::kNote, ESP_OK, P::kComplete, true, true);
+    Test("boot required", Fault::kWrongBoot, K::kNote, ESP_ERR_INVALID_STATE, P::kExport);
+    Test("network cannot run on storage owner", Fault::kOnOwner, K::kNote, ESP_ERR_INVALID_STATE, P::kExport);
+    Test("capture mismatch", Fault::kWrongCapture, K::kNote, ESP_ERR_INVALID_STATE, P::kExport);
+    Test("unverified delivery", Fault::kUnverifiedExport, K::kNote, ESP_ERR_INVALID_STATE, P::kExport);
+    Test("absolute budget", Fault::kBudget, K::kNote, ESP_ERR_INVALID_ARG, P::kExport);
+    Test("export bytes changed", Fault::kExportDrift, K::kNote, ESP_ERR_INVALID_STATE, P::kExport);
+    Test("native reads fail", Fault::kReadFailure, K::kNote, ESP_ERR_INVALID_CRC, P::kOriginals);
+    Test("native proof required", Fault::kNoNativeProof, K::kNote, ESP_ERR_INVALID_STATE, P::kOriginals);
+    for (const auto& [name, failure] : {
+        std::pair{"scope mismatch", Fault::kScope}, {"origin mismatch", Fault::kOrigin},
+        {"ordering mismatch", Fault::kOrdering}, {"wrong registry revision", Fault::kRegistry},
+        {"wrong retained candidate", Fault::kCandidate}, {"omitted last candidate page", Fault::kOmittedLastPage},
+        {"wrong receipt id", Fault::kWrongReceiptId}, {"wrong receipt item", Fault::kWrongReceiptItem},
+        {"different receipt instant", Fault::kReceiptTime}, {"wrong receipt sequence", Fault::kReceiptSequence},
+        {"wrong receipt action", Fault::kReceiptAction}, {"incomplete terminal proof", Fault::kIncomplete},
+    }) {
+        Test(name, failure, K::kServerWord, ESP_ERR_INVALID_RESPONSE, P::kHistory, true);
+    }
+    Test("cancel after HTTPS", Fault::kCancelled, K::kNote, ESP_ERR_INVALID_STATE, P::kRecheck, true);
+    Test("timeout after HTTPS", Fault::kTimeout, K::kNote, ESP_ERR_TIMEOUT, P::kRecheck, true);
+    Test("recheck drift", Fault::kRecheckDrift, K::kNote, ESP_ERR_INVALID_STATE, P::kRecheck, true, true);
+    Test("recheck proof required", Fault::kRecheckUnproven, K::kNote, ESP_ERR_INVALID_STATE, P::kRecheck, true, true);
+    Test("fingerprint mismatch", Fault::kFingerprint, K::kNote, ESP_ERR_INVALID_STATE, P::kRecheck, true, true);
+    Test("late cancel after recheck", Fault::kLateCancel, K::kNote, ESP_ERR_INVALID_STATE, P::kRecheck, true, true);
+    std::printf("Recovery verification: %u cases, %u checks, %u failures (host ports; NOT HIL)\n", cases, checks, failures);
+    return failures != 0;
+}

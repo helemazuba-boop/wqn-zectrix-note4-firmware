@@ -1,4 +1,5 @@
 #pragma once
+#include <bitset>
 #include "runtime/recovery_journal.h"
 
 namespace wqn::runtime {
@@ -12,6 +13,9 @@ struct RecoveryMaterialPolicyProof {
     bool session_policy_complete=false, observation_policy_complete=false;
     size_t observations=0, matching=0, other_sessions=0, covered_older=0;
     size_t identical_duplicates=0, partition_observations=0, failed_observation=0;
+    // Later byte-identical occurrences, indexed in source observation order.
+    // Valid only after observation_policy_complete. No raw record is removed.
+    std::bitset<kRecoveryJournalMaxRecords> duplicate_observations;
 };
 // Canonical original source model + complete native journal, immutable for the
 // whole call. No I/O or standard C++ allocation; one bounded checked PSRAM index
