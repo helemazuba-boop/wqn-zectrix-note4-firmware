@@ -237,11 +237,12 @@ const RecoveryPackEntry* RecoveryPackIndex::FindUuid(std::string_view id) const 
     for(size_t probes=0;probes<hash_capacity;++probes){const auto at=id_index[slot];if(!at)return nullptr;if(protocol::outbox::values::SameUuid(id,entries[at-1].id.data()))return entries+at-1;slot=(slot+1)&(hash_capacity-1);}
     return nullptr;
 }
-esp_err_t ReadRecoveryPackOnOwner(const RecoveryPackSourceRequest& request,const RecoverySessionSourceBudget& budget,
-    RecoveryPackIndexOwner* output,RecoveryPackSourceProof* proof){
-    if(!output||!proof)return ESP_ERR_INVALID_ARG;
+static esp_err_t RunPack(const RecoveryPackSourceRequest& request,const RecoverySessionSourceBudget& budget,
+    RecoveryPackIndexOwner* output,RecoveryPackSourceProof* proof,const RecoveryPackSourceProof* previous){
+    if((!output&&!previous)||!proof)return ESP_ERR_INVALID_ARG;
     if(g_reading.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;
     Release release;const auto retained=request;const auto retained_budget=budget;*proof={};
+    const auto original=previous?*previous:RecoveryPackSourceProof{};
     const auto fail=[&](esp_err_t error){proof->payload_complete=false;return proof->error=error;};
     const bool word=retained.domain==RecoveryPackDomain::kWord;
     if((!word&&retained.domain!=RecoveryPackDomain::kNote)||retained_budget.deadline_us<=0||retained.scope_id[36]!=0||
@@ -275,14 +276,32 @@ esp_err_t ReadRecoveryPackOnOwner(const RecoveryPackSourceRequest& request,const
     if(proof->full_sha_matches==0)return fail(ESP_ERR_NOT_FOUND);
     proof->full_sha_verified=true;
     error=Check(retained_budget);if(error!=ESP_OK)return fail(error);
+    char path[41]="/storage/";std::memcpy(path+9,proof->selected_basename.data(),proof->selected_basename.size());
+    std::array<uint8_t,32> digest{};uint32_t size=0;
+    if(previous){
+        if(original.error!=ESP_OK||!original.payload_complete||!original.full_sha_verified||
+            original.selected_basename!=proof->selected_basename||original.sha256!=proof->sha256||
+            original.bytes!=proof->bytes||original.prefix_candidates!=proof->prefix_candidates||
+            original.full_sha_matches!=proof->full_sha_matches)return fail(ESP_ERR_INVALID_STATE);
+        error=Read(path,retained_budget,&digest,&size);
+        if(error!=ESP_OK)return fail(error);
+        return digest==original.sha256&&size==original.bytes?ESP_OK:fail(ESP_ERR_INVALID_CRC);
+    }
     auto* raw=static_cast<RecoveryPackIndex*>(heap_caps_malloc(sizeof(RecoveryPackIndex),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
     if(!raw)return fail(ESP_ERR_NO_MEM);
     RecoveryPackIndexOwner parsed(new(raw) RecoveryPackIndex);Decoder decoder{retained,*parsed,retained_budget};
-    char path[41]="/storage/";std::memcpy(path+9,proof->selected_basename.data(),proof->selected_basename.size());
-    std::array<uint8_t,32> digest{};uint32_t size=0;
     error=Read(path,retained_budget,&digest,&size,&decoder);if(error!=ESP_OK)return fail(error);
     if(digest!=retained.sha256||size!=proof->bytes)return fail(ESP_ERR_INVALID_CRC);
     error=Check(retained_budget);if(error!=ESP_OK)return fail(error);
     *output=std::move(parsed);proof->payload_complete=true;return proof->error=ESP_OK;
+}
+esp_err_t ReadRecoveryPackOnOwner(const RecoveryPackSourceRequest& request,const RecoverySessionSourceBudget& budget,
+    RecoveryPackIndexOwner* output,RecoveryPackSourceProof* proof){
+    return RunPack(request,budget,output,proof,nullptr);
+}
+esp_err_t RecheckRecoveryPackOnOwner(const RecoveryPackSourceRequest& request,const RecoveryPackSourceProof& previous,
+    const RecoverySessionSourceBudget& budget){
+    RecoveryPackSourceProof current;
+    return RunPack(request,budget,nullptr,&current,&previous);
 }
 } // namespace wqn::runtime

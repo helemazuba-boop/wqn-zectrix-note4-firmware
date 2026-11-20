@@ -18,6 +18,8 @@ struct RecoveryNativeStateRequest {
 // Models and original journal observations are owned; no borrowed input views.
 struct RecoveryNativeState {
     RecoveryJournalDomain domain=RecoveryJournalDomain::kWord;
+    uint8_t session_mode=0;
+    RecoveryWordContextBinding word_binding;
     RecoverySessionSourceProof session_source;
     RecoveryJournalSourceProof journal_source;
     StorageRecoveryDomainContext context, rechecked_context;
@@ -42,6 +44,12 @@ struct RecoveryNativeStateProof {
     bool native_state_complete=false, contexts_rechecked=false, content_source_complete=false;
     bool local_descriptor_complete=false;
     bool word_traversal_complete=false;
+    std::array<uint8_t,32> fingerprint{};
+};
+struct RecoverySourceRecheckProof {
+    esp_err_t error=ESP_FAIL;
+    bool originals_rechecked=false;
+    uint16_t source_files=0, pack_rechecks=0;
     std::array<uint8_t,32> fingerprint{};
 };
 // Caller holds one StorageService transaction in recovery mode. Actual pinned
@@ -93,4 +101,14 @@ esp_err_t ReadRecoveryLocalWordStateOnOwner(const RecoveryNativeStateRequest&,co
 // controlled repair/publication/rollback and HIL remain independent requirements.
 esp_err_t ReadRecoveryWordTraversalStateOnOwner(const RecoveryNativeStateRequest&,const RecoveryDescriptorPin&,
     const RecoveryWordTraversalOptions&,const RecoverySessionSourceBudget&,RecoveryNativeStateOwner*,RecoveryNativeStateProof*);
+
+// Recheck the complete material admitted by an earlier content/traversal
+// read, including an originally absent primary or a fully read damaged one
+// with an eligible backup. The coordinator owns the immutable state/proof and
+// must pin them to the same online round. One owner transaction, hash-only
+// streaming, no new journal/pack index, writes or promotion. No additional
+// authority for material that was absent from the original admission, cloud
+// outcomes, or installation. Return ESP_OK AND originals_rechecked.
+esp_err_t RecheckRecoverySourcesOnOwner(const RecoveryNativeState&,const RecoveryNativeStateProof&,
+    const RecoverySessionSourceBudget&,RecoverySourceRecheckProof*);
 } // namespace wqn::runtime

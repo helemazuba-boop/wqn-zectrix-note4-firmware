@@ -64,4 +64,8 @@ struct RecoveryPackSourceProof {
 // networking. SDK SPIFFS has no inode freeze; this is no atomic snapshot or MAC.
 esp_err_t ReadRecoveryPackOnOwner(const RecoveryPackSourceRequest&,
     const RecoverySessionSourceBudget&,RecoveryPackIndexOwner*,RecoveryPackSourceProof*);
+// Repeat managed-name selection and rehash the selected bytes without
+// allocating a pack index. Prior proof is an immutable result from the reader.
+esp_err_t RecheckRecoveryPackOnOwner(const RecoveryPackSourceRequest&,
+    const RecoveryPackSourceProof&,const RecoverySessionSourceBudget&);
 } // namespace wqn::runtime

@@ -147,9 +147,151 @@ void TraversalDirectCases(){
   T(result==(traversal_direct_stage=="round"?ESP_ERR_INVALID_STATE:ESP_OK),"direct binding copies budget and checks complete round");T(standard_allocations==0&&handles.empty()&&!directory_active,"direct binder no allocation/leaked descriptors");traversal_direct_proof=nullptr;
  }
 }
-int main(int argc,char**){
+RecoverySourceRecheckProof recheck_result;
+unsigned recheck_cases=0;
+bool recheck_reentered=false;
+
+bool RecheckCancellation(void*)
+{
+ if(stage=="recheck-reentry"&&!recheck_reentered){
+  recheck_reentered=true;
+  const auto previous=recheck_result;
+  T(RecheckRecoverySourcesOnOwner(*no,np,budget,&recheck_result)==ESP_ERR_INVALID_STATE&&
+    std::memcmp(&recheck_result,&previous,sizeof(previous))==0,"recursive recheck leaves active result intact");
+ }
+ return NativeCancel(nullptr);
+}
+
+void RecheckRun(esp_err_t expected,unsigned expected_files=0,unsigned expected_packs=0)
+{
+ ++recheck_cases;
+ const auto source_copy=files;
+ const auto native_copy=TraversalSnapshot();
+ const auto prior=np;
+ const auto original_owner=no.get();
+ const auto tracked_heap=measured_current;
+ hash_calls=allocations=json_calls=standard_allocations=0;
+ content_opens.clear();context_calls=word_calls=callback_calls=0;
+ budget.cancelled=RecheckCancellation;
+ recheck_result={};recheck_result.originals_rechecked=true;recheck_result.fingerprint.fill(99);
+ measuring=true;
+ const auto error=RecheckRecoverySourcesOnOwner(*no,np,budget,&recheck_result);
+ measuring=false;
+ if(error!=expected)std::printf("DETAIL source recheck: [%s] got=%d expected=%d\n",label.c_str(),error,expected);
+ T(error==expected&&recheck_result.error==error,"exact recheck outcome");
+ T(no.get()==original_owner&&TraversalSnapshot()==native_copy&&std::memcmp(&np,&prior,sizeof(prior))==0,
+   "recheck preserves retained state and pre-network evidence");
+ T(allocations==0&&json_calls==0&&standard_allocations==0&&measured_current==tracked_heap,
+   "recheck allocates no application journal, pack index, DOM or standard C++ objects");
+ T(files==source_copy&&handles.empty()&&!directory_active,"recheck preserves every file and closes reads");
+ if(error==ESP_OK){
+  T(recheck_result.originals_rechecked&&recheck_result.fingerprint==prior.fingerprint&&
+    recheck_result.source_files==expected_files&&recheck_result.pack_rechecks==expected_packs,
+    "full matching original fingerprint and file/pack counts");
+  T(context_calls==1&&(word?word_calls==1:word_calls==0),"post-file NVS context reread");
+ }else{
+  T(!recheck_result.originals_rechecked&&recheck_result.source_files==0&&recheck_result.pack_rechecks==0&&
+    recheck_result.fingerprint==std::array<uint8_t,32>{},"failed recheck yields no verified prefix");
+ }
+}
+
+void PrepareRecheck(unsigned mode=5,bool backed_up=false)
+{
+ TraversalInit(mode,{6,6});
+ recheck_reentered=false;
+ if(backed_up){
+  nr.session.backup=true;files.erase(primary);
+  nr.journal.backup=true;files["/storage/wout.v1"]={1};
+  PublishDescriptor(true);PublishRound(true);
+ }
+ TraversalRun(ESP_OK);
+}
+
+int SourceRecheckCases(bool quick)
+{
+ label="word-primary";PrepareRecheck();RecheckRun(ESP_OK,4,4);
+ label="word-backups";PrepareRecheck(5,true);RecheckRun(ESP_OK,8,4);
+ label="originally-missing-primary-reappears";PrepareRecheck(5,true);
+ files[primary]=files[backup];RecheckRun(ESP_ERR_INVALID_STATE);
+ label="damaged-primary-changed";PrepareRecheck(5,true);files["/storage/wout.v1"][0]^=2;RecheckRun(ESP_ERR_INVALID_CRC);
+ for(const auto* role:{"session","journal","descriptor","eligibility"}){
+  label=role;PrepareRecheck(5,true);
+  const auto* source=label=="session"?&no->session_source.selected:label=="journal"?&no->journal_source.selected:
+    label=="descriptor"?&no->descriptor_source.selected:&no->eligibility_source.selected;
+  auto& raw=files[std::string("/storage/")+source->basename.data()];
+  if(raw.empty())raw.push_back(0);
+  else raw.back()^=1;
+  RecheckRun(label=="journal"?ESP_ERR_INVALID_STATE:ESP_ERR_INVALID_CRC);
+ }
+ label="unselected-backup-change";PrepareRecheck();files[backup].back()^=1;RecheckRun(ESP_OK,4,4);
+ label="pack-digest-change";PrepareRecheck();files[PackPath(pack_fixtures[0])].back()^=1;RecheckRun(ESP_ERR_NOT_FOUND);
+ label="pack-reopened-digest";PrepareRecheck();content_stage="drift-in-parse";RecheckRun(ESP_ERR_INVALID_CRC);
+ label="pack-winner-changed";PrepareRecheck();
+ files["/storage/wp_a_"+Hex(Digest(ByteString(pack_fixtures[0].raw))).substr(0,12)+".wqwp"]=ByteString(pack_fixtures[0].raw);
+ RecheckRun(ESP_ERR_INVALID_STATE);
+ label="unselected-universe-pack";TraversalInit(5,{6,6},0,0);TraversalRun(ESP_OK);
+ files[PackPath(pack_fixtures[1])].back()^=1;RecheckRun(ESP_ERR_NOT_FOUND);
+ label="pairing-drift";PrepareRecheck();nc.pairing_binding[0]^=1;RecheckRun(ESP_ERR_INVALID_STATE);
+ label="default-deck-drift";PrepareRecheck();nc.default_deck[0]='9';RecheckRun(ESP_ERR_INVALID_STATE);
+ label="pause-drift";PrepareRecheck();PauseCursor(5,false);RecheckRun(ESP_ERR_INVALID_STATE);
+ label="scope-generation-drift";PrepareRecheck();++nc.scope_generation;++wc.committed_scope_generation;RecheckRun(ESP_ERR_INVALID_STATE);
+ label="pending-marker";PrepareRecheck();nc.pending_marker_found=true;RecheckRun(ESP_ERR_INVALID_STATE);
+ label="different-source-proof";PrepareRecheck();np.fingerprint[0]^=1;RecheckRun(ESP_ERR_INVALID_STATE);
+ label="different-source-name";PrepareRecheck();no->session_source.selected.basename[0]='x';
+ RecheckRun(ESP_ERR_INVALID_STATE);
+ label="admission-borrowed-budget";PrepareRecheck();stage="mutate-budget";RecheckRun(ESP_OK,4,4);
+ label="reentry";PrepareRecheck();stage="recheck-reentry";RecheckRun(ESP_OK,4,4);
+ label="deadline-after-nvs";PrepareRecheck();stage="deadline-after-context";RecheckRun(ESP_ERR_TIMEOUT);
+ for(const auto* kind:{"owner","mount","preservation","generation","temp-lease","pack-lease","deadline","cancel"}){
+  label=kind;PrepareRecheck();
+  if(label=="owner")owner=false;
+  if(label=="mount")mounted=false;
+  if(label=="preservation")preservation=true;
+  if(label=="generation")generation=99;
+  if(label=="temp-lease")temp_lease=true;
+  if(label=="pack-lease")pack_lease=true;
+  if(label=="deadline")now=1000;
+  if(label=="cancel")cancelled=true;
+  RecheckRun(label=="deadline"?ESP_ERR_TIMEOUT:ESP_ERR_INVALID_STATE);
+ }
+ for(const auto* kind:{"read-error","tail-error","early-zero","extra-byte","close-error","fstat-error","fd-drift","named-drift",
+                       "deadline-read","cancel-read","read-eintr","partial","always-eintr"}){
+  label=kind;PrepareRecheck();fault_path="/storage/wout.v1";fault=kind;
+  // Give the journal nonempty bytes so partial and early EOF are meaningful.
+  Journal(LocalFact(0,1,2));context_calls=word_calls=0;fault.clear();TraversalRun(ESP_OK,2);fault=kind;
+  if(label=="read-eintr"||label=="partial")RecheckRun(ESP_OK,4,4);
+  else RecheckRun(label=="deadline-read"||label=="always-eintr"?ESP_ERR_TIMEOUT:label=="cancel-read"?ESP_ERR_INVALID_STATE:ESP_FAIL);
+ }
+ label="note-recheck";word=false;ContentInit();ContentRun(ESP_OK);RecheckRun(ESP_OK,2,1);
+ label="note-journal-last-byte";word=false;ContentInit();ContentRun(ESP_OK);files["/storage/nout.v1"].back()^=1;
+ RecheckRun(ESP_ERR_INVALID_CRC);
+ if(!quick){
+  label="maximum-journal-allocation";TraversalInit(0);
+  const auto row=LocalFact(0,1,2);
+  Bytes records;records.reserve(kRecoveryJournalMaxRecords*row.size());
+  for(size_t i=0;i<kRecoveryJournalMaxRecords;++i)Append(&records,row);
+  std::printf("Maximum journal replay bytes: %zu\n",records.size());
+  Journal(std::move(records));TraversalRun(ESP_OK,2);RecheckRun(ESP_OK,3,4);
+  label="maximum-journal-tail-drift";files["/storage/wout.v1"].back()^=1;RecheckRun(ESP_ERR_INVALID_CRC);
+  label="recheck-hash-fault-count";PrepareRecheck();RecheckRun(ESP_OK,4,4);
+  const auto total=hash_calls;
+  std::printf("Recheck SHA fault points: %u\n",total);
+  for(unsigned point=1;point<=total;++point){
+   label="recheck-sha-"+std::to_string(point);PrepareRecheck();fail_hash=point;RecheckRun(ESP_FAIL);
+   T(hash_calls>=point,"each recheck SHA failure reached");
+  }
+ }
+ no.reset();word_output.reset();note_output.reset();native_index={};
+ T(measured_heap.empty()&&measured_current==0,"all fixture PSRAM freed");
+ std::printf("Recovery source recheck: %u cases, %u checks, %u failures; production Word/Note source, NVS/VFS ports; NOT HIL\n",
+   recheck_cases,checks,failures);
+ return failures?1:0;
+}
+
+int main(int argc,char** argv){
  std::setvbuf(stdout,nullptr,_IOLBF,0);
  cJSON_Hooks hooks{JsonAllocate,std::free};cJSON_InitHooks(&hooks);const bool quick=argc>1;
+ if(quick&&std::string_view(argv[1])=="--source-recheck")return SourceRecheckCases(argc>2);
  for(unsigned mode:{0U,5U}){
   for(auto counts:{std::vector<unsigned>{1},std::vector<unsigned>{6,6},std::vector<unsigned>{701,701}}){label="frozen-native-full-order";TraversalInit(mode,counts);TraversalRun(ESP_OK);}
   label="nonzero-segment-start";TraversalInit(mode,{701,701},500);TraversalRun(ESP_OK);

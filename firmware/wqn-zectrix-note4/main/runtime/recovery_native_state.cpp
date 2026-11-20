@@ -1,7 +1,12 @@
 #include "runtime/recovery_native_state.h"
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstring>
+#include <fcntl.h>
 #include <new>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "esp_spiffs.h"
 #include "esp_timer.h"
 #include "mbedtls/sha256.h"
@@ -19,7 +24,8 @@ esp_err_t Check(const RecoverySessionSourceBudget& budget) {
     if(budget.cancelled && budget.cancelled(budget.context))return ESP_ERR_INVALID_STATE;
     return esp_timer_get_time()>=budget.deadline_us?ESP_ERR_TIMEOUT:ESP_OK;
 }
-esp_err_t Fingerprint(const RecoveryNativeState& state,uint8_t mode,bool rechecked,
+esp_err_t Fingerprint(const RecoveryNativeState& state,const StorageRecoveryDomainContext& c,
+    const RecoveryWordContext& w,
     std::array<uint8_t,32>* result) {
     mbedtls_sha256_context hash;mbedtls_sha256_init(&hash);
     int error=mbedtls_sha256_starts(&hash,0);
@@ -31,20 +37,21 @@ esp_err_t Fingerprint(const RecoveryNativeState& state,uint8_t mode,bool recheck
     };
     const auto source=[&](const RecoverySessionSourceObservation& s){
         number(s.checked);number(s.absent);number(s.bytes_read);number(s.size);
+        bytes(s.basename.data(),s.basename.size());
         bytes(s.sha256.data(),s.sha256.size());number(s.read_error);number(s.decode_error);
     };
-    constexpr char tag[]="WQN-R08-NATIVE-STATE-1";bytes(tag,sizeof(tag)-1);
-    number(static_cast<uint8_t>(state.domain));number(mode);
+    constexpr char tag[]="WQN-R08-NATIVE-STATE-2";bytes(tag,sizeof(tag)-1);
+    number(static_cast<uint8_t>(state.domain));number(state.session_mode);
     number(state.session_source.backup);source(state.session_source.primary);source(state.session_source.selected);
     number(state.journal_source.backup);source(state.journal_source.primary);source(state.journal_source.selected);
-    const auto& c=rechecked?state.rechecked_context:state.context;
     number(c.read_complete);number(c.namespace_found);number(c.word_scope_requested);
     number(c.default_deck_found);bytes(c.default_deck.data(),c.default_deck.size());
     number(c.scope_generation_found);number(c.scope_generation);
     number(c.pending_marker_found);number(c.pending_marker_bytes);
     number(c.pairing_binding_found);bytes(c.pairing_binding.data(),c.pairing_binding.size());
     if(state.domain==RecoveryJournalDomain::kWord){
-        const auto& w=rechecked?state.rechecked_word_context:state.word_context;
+        number(static_cast<uint8_t>(state.word_binding.mode));number(state.word_binding.scope_generation);
+        bytes(state.word_binding.session_id.data(),state.word_binding.session_id.size());
         bytes(w.fingerprint.data(),w.fingerprint.size());
     }
     if(state.content_binding.content_complete){
@@ -58,6 +65,7 @@ esp_err_t Fingerprint(const RecoveryNativeState& state,uint8_t mode,bool recheck
             number(request.content_revision);number(pack.session_pack_revision);bytes(request.sha256.data(),request.sha256.size());
             bytes(pack.source.selected_basename.data(),pack.source.selected_basename.size());
             number(pack.source.bytes);bytes(pack.source.sha256.data(),pack.source.sha256.size());number(pack.entry_count);
+            number(pack.source.prefix_candidates);number(pack.source.full_sha_matches);
         }
     }
     if(state.descriptor_binding.descriptor_bound){
@@ -80,6 +88,7 @@ esp_err_t Fingerprint(const RecoveryNativeState& state,uint8_t mode,bool recheck
             bytes(pin.scope_id.data(),pin.scope_id.size());number(pin.content_revision);number(pack.session_pack_revision);
             bytes(pin.sha256.data(),pin.sha256.size());bytes(pack.source.selected_basename.data(),pack.source.selected_basename.size());
             number(pack.source.bytes);bytes(pack.source.sha256.data(),pack.source.sha256.size());number(pack.entry_count);
+            number(pack.source.prefix_candidates);number(pack.source.full_sha_matches);
         }
     }
     if(error==0)error=mbedtls_sha256_finish(&hash,result->data());
@@ -92,6 +101,67 @@ esp_err_t Context(bool word,StorageRecoveryDomainContext* context) {
         (word && (!context->scope_generation_found || context->scope_generation>UINT32_MAX ||
             context->pending_marker_found)))return ESP_ERR_INVALID_STATE;
     return ESP_OK;
+}
+struct RecheckFile {
+    int fd=-1;
+    ~RecheckFile(){if(fd>=0)close(fd);}
+    bool Close(){const int old=fd;fd=-1;return close(old)==0;}
+};
+struct RecheckHash {
+    mbedtls_sha256_context value;
+    RecheckHash(){mbedtls_sha256_init(&value);}
+    ~RecheckHash(){mbedtls_sha256_free(&value);}
+};
+bool SameFile(const struct stat& a,const struct stat& b){
+    return S_ISREG(a.st_mode)&&S_ISREG(b.st_mode)&&a.st_size==b.st_size&&a.st_mtime==b.st_mtime;
+}
+esp_err_t RecheckOriginal(const RecoverySessionSourceObservation& prior,
+    const RecoverySessionSourceBudget& budget)
+{
+    const size_t length=strnlen(prior.basename.data(),prior.basename.size());
+    if(!prior.checked||length==0||length==prior.basename.size())return ESP_ERR_INVALID_STATE;
+    for(size_t i=0;i<length;++i){
+        const char c=prior.basename[i];
+        if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||(c=='.'&&i!=0)))
+            return ESP_ERR_INVALID_STATE;
+    }
+    auto error=Check(budget);if(error!=ESP_OK)return error;
+    char path[41]="/storage/";
+    std::memcpy(path+9,prior.basename.data(),length+1);
+    struct stat before{};
+    if(stat(path,&before)!=0){
+        if(errno!=ENOENT)return ESP_FAIL;
+        return prior.absent&&prior.read_error==ESP_ERR_NOT_FOUND?Check(budget):ESP_ERR_INVALID_STATE;
+    }
+    if(prior.absent||!prior.bytes_read||prior.read_error!=ESP_OK||!S_ISREG(before.st_mode)||
+        before.st_size<0||static_cast<uint64_t>(before.st_size)!=prior.size)return ESP_ERR_INVALID_STATE;
+    error=Check(budget);if(error!=ESP_OK)return error;
+    RecheckFile file;file.fd=open(path,O_RDONLY);
+    if(file.fd<0)return errno==ENOMEM?ESP_ERR_NO_MEM:ESP_FAIL;
+    struct stat opened{};
+    if(fstat(file.fd,&opened)!=0||!SameFile(before,opened))return ESP_FAIL;
+    RecheckHash hash;
+    if(mbedtls_sha256_starts(&hash.value,0)!=0)return ESP_FAIL;
+    uint8_t buffer[512];
+    size_t remaining=prior.size;
+    for(;;){
+        error=Check(budget);if(error!=ESP_OK)return error;
+        const size_t want=remaining?std::min(remaining,sizeof(buffer)):1;
+        const ssize_t got=read(file.fd,buffer,want);
+        if(got<0){if(errno==EINTR)continue;return ESP_FAIL;}
+        if(!remaining){if(got!=0)return ESP_FAIL;break;}
+        if(got==0||static_cast<size_t>(got)>want)return ESP_FAIL;
+        if(mbedtls_sha256_update(&hash.value,buffer,got)!=0)return ESP_FAIL;
+        remaining-=static_cast<size_t>(got);
+    }
+    struct stat after{},named{};
+    if(fstat(file.fd,&after)!=0||stat(path,&named)!=0||!SameFile(before,after)||!SameFile(before,named))return ESP_FAIL;
+    if(!file.Close())return ESP_FAIL;
+    error=Check(budget);if(error!=ESP_OK)return error;
+    std::array<uint8_t,32> digest{};
+    if(mbedtls_sha256_finish(&hash.value,digest.data())!=0)return ESP_FAIL;
+    if(digest!=prior.sha256)return ESP_ERR_INVALID_CRC;
+    return Check(budget);
 }
 }
 void RecoveryNativeStateDeleter::operator()(RecoveryNativeState* p) const {
@@ -124,13 +194,14 @@ static esp_err_t ReadStateOnOwner(const RecoveryNativeStateRequest& request,
     auto* raw=static_cast<RecoveryNativeState*>(heap_caps_malloc(sizeof(RecoveryNativeState),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
     if(!raw)return fail(ESP_ERR_NO_MEM);
     RecoveryNativeStateOwner candidate(new(raw) RecoveryNativeState);auto& s=*candidate;s.domain=retained.domain;
+    s.session_mode=retained.session.mode;
     error=word?ReadRecoveryWordSessionOnOwner(retained.session,retained_budget,&s.word,&s.session_source):
         ReadRecoveryNoteSessionOnOwner(retained.session,retained_budget,&s.note,&s.session_source);
     if(error!=ESP_OK)return fail(error);
     if(!s.session_source.source_bytes_decoded || (word?!s.word:!s.note))return fail(ESP_ERR_INVALID_STATE);
     error=Check(retained_budget);if(error!=ESP_OK)return fail(error);
     error=Context(word,&s.context);if(error!=ESP_OK)return fail(error);
-    RecoveryWordContextBinding binding;
+    auto& binding=s.word_binding;
     const RecoveryWordContextBudget context_budget{retained_budget.deadline_us,retained_budget.cancelled,retained_budget.context};
     if(word){
         binding.mode=s.word->remote.mode;binding.scope_generation=s.word->deck_scope_generation;
@@ -209,8 +280,8 @@ static esp_err_t ReadStateOnOwner(const RecoveryNativeStateRequest& request,
         if(!s.rechecked_word_context.pause_and_generation_complete)return fail(ESP_ERR_INVALID_STATE);
     }
     std::array<uint8_t,32> before{},after{};
-    error=Fingerprint(s,retained.session.mode,false,&before);if(error!=ESP_OK)return fail(error);
-    error=Fingerprint(s,retained.session.mode,true,&after);if(error!=ESP_OK)return fail(error);
+    error=Fingerprint(s,s.context,s.word_context,&before);if(error!=ESP_OK)return fail(error);
+    error=Fingerprint(s,s.rechecked_context,s.rechecked_word_context,&after);if(error!=ESP_OK)return fail(error);
     if(before!=after)return fail(ESP_ERR_INVALID_STATE);
     error=Check(retained_budget);if(error!=ESP_OK)return fail(error);
     *output=std::move(candidate);proof->fingerprint=before;
@@ -227,4 +298,86 @@ esp_err_t ReadRecoveryLocalWordStateOnOwner(const RecoveryNativeStateRequest& r,
     const RecoverySessionSourceBudget& b,RecoveryNativeStateOwner* o,RecoveryNativeStateProof* p){return ReadStateOnOwner(r,b,o,p,true,&d);}
 esp_err_t ReadRecoveryWordTraversalStateOnOwner(const RecoveryNativeStateRequest& r,const RecoveryDescriptorPin& d,
     const RecoveryWordTraversalOptions& t,const RecoverySessionSourceBudget& b,RecoveryNativeStateOwner* o,RecoveryNativeStateProof* p){return ReadStateOnOwner(r,b,o,p,true,&d,&t);}
+
+esp_err_t RecheckRecoverySourcesOnOwner(const RecoveryNativeState& state,const RecoveryNativeStateProof& previous,
+    const RecoverySessionSourceBudget& input,RecoverySourceRecheckProof* proof)
+{
+    if(!proof)return ESP_ERR_INVALID_ARG;
+    if(g_reading.test_and_set(std::memory_order_acquire)){
+        return ESP_ERR_INVALID_STATE;
+    }
+    Release release;
+    const auto budget=input;
+    const auto original=previous;
+    *proof={};
+    const auto fail=[&](esp_err_t error){return proof->error=error;};
+    const bool word=state.domain==RecoveryJournalDomain::kWord;
+    const auto& content=state.content_binding;
+    const auto& traversal=state.word_traversal;
+    if(budget.deadline_us<=0)return fail(ESP_ERR_INVALID_ARG);
+    if((!word&&state.domain!=RecoveryJournalDomain::kNote)||
+        !original.native_state_complete||!original.contexts_rechecked||!original.content_source_complete||
+        original.error!=ESP_OK||!content.content_complete||!state.journal.complete()||
+        !state.session_source.source_bytes_decoded||!state.journal_source.source_bytes_decoded||
+        content.pack_count>content.packs.size()||traversal.pack_count>traversal.packs.size()||
+        original.local_descriptor_complete!=state.descriptor_binding.descriptor_bound||
+        original.word_traversal_complete!=traversal.traversal_complete||
+        (original.local_descriptor_complete&&(!word||!state.descriptor_source.source_bytes_decoded))||
+        (original.word_traversal_complete&&(!original.local_descriptor_complete||
+            (traversal.eligibility_bound&&!state.eligibility_source.source_bytes_decoded))))
+        return fail(ESP_ERR_INVALID_STATE);
+    if(!services::IsStorageServiceTask())return fail(ESP_ERR_INVALID_STATE);
+    auto error=Check(budget);if(error!=ESP_OK)return fail(error);
+    StorageEvidenceBootContext boot;
+    if(ReadStorageEvidenceBootContextOnOwner(&boot)!=ESP_OK||boot.preservation_only||
+        boot.observed_generation!=kStorageSchemaGeneration||!esp_spiffs_mounted("storage")||
+        HasActiveStorageTempFileLease()||HasActivePackStreamPath())return fail(ESP_ERR_INVALID_STATE);
+    std::array<uint8_t,32> fingerprint{};
+    error=Fingerprint(state,state.context,state.word_context,&fingerprint);if(error!=ESP_OK)return fail(error);
+    if(fingerprint!=original.fingerprint)return fail(ESP_ERR_INVALID_STATE);
+
+    uint16_t files=0,packs=0;
+    const auto recheck_pair=[&](const auto& source){
+        if(source.backup){
+            const auto status=RecheckOriginal(source.primary,budget);
+            if(status!=ESP_OK)return status;
+            ++files;
+        }
+        const auto status=RecheckOriginal(source.selected,budget);
+        if(status==ESP_OK)++files;
+        return status;
+    };
+    if((error=recheck_pair(state.session_source))!=ESP_OK||
+        (error=recheck_pair(state.journal_source))!=ESP_OK)return fail(error);
+    if(original.local_descriptor_complete&&(error=recheck_pair(state.descriptor_source))!=ESP_OK)return fail(error);
+    if(traversal.eligibility_bound&&(error=recheck_pair(state.eligibility_source))!=ESP_OK)return fail(error);
+    const auto recheck_packs=[&](const auto& binding){
+        for(size_t i=0;i<binding.pack_count;++i){
+            const auto& pack=binding.packs[i];
+            const auto status=RecheckRecoveryPackOnOwner(pack.requested_content,pack.source,budget);
+            if(status!=ESP_OK)return status;
+            ++packs;
+        }
+        return ESP_OK;
+    };
+    if((error=recheck_packs(content))!=ESP_OK)return fail(error);
+    if(original.word_traversal_complete&&(error=recheck_packs(traversal))!=ESP_OK)return fail(error);
+
+    error=Check(budget);if(error!=ESP_OK)return fail(error);
+    StorageRecoveryDomainContext context;
+    RecoveryWordContext word_context;
+    error=Context(word,&context);if(error!=ESP_OK)return fail(error);
+    if(word){
+        const RecoveryWordContextBudget word_budget{budget.deadline_us,budget.cancelled,budget.context};
+        error=InspectRecoveryWordContextOnOwner(state.word_binding,word_budget,&word_context);
+        if(error!=ESP_OK)return fail(error);
+        if(!word_context.pause_and_generation_complete)return fail(ESP_ERR_INVALID_STATE);
+    }
+    error=Fingerprint(state,context,word_context,&fingerprint);if(error!=ESP_OK)return fail(error);
+    if(fingerprint!=original.fingerprint)return fail(ESP_ERR_INVALID_STATE);
+    error=Check(budget);if(error!=ESP_OK)return fail(error);
+    proof->fingerprint=fingerprint;
+    proof->source_files=files;proof->pack_rechecks=packs;
+    proof->originals_rechecked=true;return proof->error=ESP_OK;
+}
 } // namespace wqn::runtime

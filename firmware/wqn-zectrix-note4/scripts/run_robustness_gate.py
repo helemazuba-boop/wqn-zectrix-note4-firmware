@@ -38,6 +38,13 @@ def cases():
                            r'Recovery history client total: \d+ scenarios, \d+ checks, [1-9]\d* failures'))
     result.append(Case('recovery_word_traversal', 'R-08: full pinned universe/global duplicates/native segment order and immutable round bitmap before native replay',
                        'runtime', ('test_recovery_word_traversal.py',)))
+    result.append(Case('recovery_source_recheck', 'R-08: streaming checks of admitted originals after networking',
+                       'runtime', ('test_recovery_word_traversal.py', '--source-recheck')))
+    for mutation in ('skip-recheck-digest','skip-recheck-primary','skip-recheck-pack','skip-recheck-pack-reopen','skip-recheck-nvs'):
+        result.append(Case(f'recovery-{mutation}', 'R-08: recheck includes pinned bytes, both roles, packs and NVS',
+                           'controls', ('test_recovery_word_traversal.py', '--source-recheck', '--mutation', mutation),
+                           r'^FAIL traversal-state:',
+                           r'Recovery source recheck: \d+ cases, \d+ checks, [1-9]\d* failures'))
     for mutation in ('skip-total','wrong-start','skip-item-order','skip-global-duplicates','raw-word-case','skip-sort-index',
                      'skip-shuffle-rank','skip-bitmap','logical-itemset-order','skip-itemset-sha','skip-actor','skip-round',
                      'skip-generation','skip-progress','borrow-options','omit-round-primary','omit-universe-source-name',

@@ -39,6 +39,7 @@ bool Same(const struct stat& a,const struct stat& b){
 esp_err_t Read(const char* path,RecoveryJournalDomain domain,const RecoverySessionSourceBudget& budget,
     RecoveryJournal* output,RecoverySessionSourceObservation* observed){
     observed->checked=true;const auto fail=[&](esp_err_t e){return observed->read_error=e;};
+    if(!observed->RecordPath(path))return fail(ESP_ERR_INVALID_ARG);
     auto e=Check(budget);if(e!=ESP_OK)return fail(e);
     const size_t row_bytes=domain==RecoveryJournalDomain::kWord?kRecoveryWordRecordBytes:kRecoveryNoteRecordBytes;
     struct stat before{};

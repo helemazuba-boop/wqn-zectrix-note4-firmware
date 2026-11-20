@@ -55,6 +55,7 @@ esp_err_t Read(const char* path, size_t cap, const RecoverySessionSourceBudget& 
 {
     observation->checked = true;
     const auto fail = [&](esp_err_t e) { return observation->read_error = e; };
+    if (!observation->RecordPath(path)) return fail(ESP_ERR_INVALID_ARG);
     esp_err_t e = Check(budget); if (e != ESP_OK) return fail(e);
     struct stat before{};
     if (stat(path, &before) != 0) {

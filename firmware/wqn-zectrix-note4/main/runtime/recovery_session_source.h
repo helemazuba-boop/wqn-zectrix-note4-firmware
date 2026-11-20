@@ -1,5 +1,7 @@
 #pragma once
 #include <array>
+#include <cstring>
+#include <string_view>
 #include "runtime/bounded_session.h"
 
 namespace wqn::runtime {
@@ -17,8 +19,19 @@ struct RecoverySessionSourceBudget {
 struct RecoverySessionSourceObservation {
     bool checked = false, absent = false, bytes_read = false;
     uint32_t size = 0;
+    std::array<char,32> basename{};
     std::array<uint8_t, 32> sha256{};
     esp_err_t read_error = ESP_FAIL, decode_error = ESP_FAIL;
+
+    bool RecordPath(std::string_view path) {
+        constexpr std::string_view mount="/storage/";
+        if(path.substr(0,mount.size())!=mount)return false;
+        const auto name=path.substr(mount.size());
+        if(name.empty()||name.size()>=basename.size())return false;
+        basename={};
+        std::memcpy(basename.data(),name.data(),name.size());
+        return true;
+    }
 };
 struct RecoverySessionSourceProof {
     esp_err_t error = ESP_FAIL;
