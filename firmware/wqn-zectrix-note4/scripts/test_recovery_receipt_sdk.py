@@ -32,6 +32,7 @@ typedef enum {HTTP_EVENT_ON_HEADER,HTTP_EVENT_ON_DATA,HTTP_EVENT_REDIRECT} esp_h
 typedef struct {esp_http_client_event_id_t event_id;Client* client;void* user_data;char *header_key,*header_value;} esp_http_client_event_t;
 extern int64_t clock_us;
 extern int socket_calls;
+extern int response_mode;
 int OnHeaderPort(Client*);
 int64_t esp_http_client_fetch_headers(Client*);
 int esp_http_client_read(Client*,char*,int);
@@ -66,6 +67,7 @@ static void Level(int level,const char* tag,const char* fmt,...){(void)level;(vo
 #define ESP_LOG_LEVEL(...) Level(__VA_ARGS__)
 int64_t clock_us=1000000;
 int socket_calls=0;
+int response_mode=0;
 static void http_on_header_event(Client* c){(void)OnHeaderPort(c);}
 void esp_http_client_cached_buf_cleanup(Buffer* b){b->raw_len=0;b->raw_data=NULL;}
 const char* esp_err_to_name(int error){(void)error;return "port";}
@@ -77,14 +79,33 @@ int esp_http_client_set_timeout_ms(Client* c,int ms){c->timeout_ms=ms;return ESP
 static const char packet[]="HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-WQN-Receipt-Source-Mac: b80600000001\r\n\r\nhello";
 int esp_transport_read(void* transport,char* out,int size,int timeout){
  (void)transport;
- if(socket_calls++==0){if(size<(int)sizeof(packet)-1)return -1;memcpy(out,packet,sizeof(packet)-1);return sizeof(packet)-1;}
+ int call=socket_calls++;
+ if(call==0){
+  int bytes=(int)sizeof(packet)-1-(response_mode?5:0);
+  if(size<bytes)return -1;
+  memcpy(out,packet,bytes);
+  return bytes;
+ }
+ if(response_mode==1&&call==2){
+  if(size<5)return -1;
+  memcpy(out,"hello",5);
+  return 5;
+ }
  clock_us+=(int64_t)timeout*1000;return 0;
 }
 static char cached[512];
 static int Body(http_parser* parser,const char* data,size_t size){
  Client* c=parser->data;
  if(size>sizeof(cached))return -1;
- memcpy(cached,data,size);c->response->buffer->raw_data=cached;c->response->buffer->raw_len=size;
+ Buffer* buffer=c->response->buffer;
+ if(buffer->output_ptr){
+  memcpy(buffer->output_ptr,data,size);
+  buffer->output_ptr+=size;
+ }else{
+  memcpy(cached,data,size);
+  buffer->raw_data=cached;
+ }
+ buffer->raw_len+=size;
  c->response->data_process+=size;return 0;
 }
 @@SDK@@
@@ -110,6 +131,7 @@ CPP=r'''
 using namespace wqn::services;
 using namespace wqn::protocol::outbox;
 int64_t esp_timer_get_time(){return clock_us;}
+void vTaskDelay(unsigned ticks){clock_us+=ticks*1000;}
 @@HELPERS@@
 HttpContext header_context;
 int observed_status=0,checks=0,failures=0;
@@ -139,6 +161,22 @@ int main(){
  Check(esp_http_client_is_complete_data_received(&client)&&buffer.raw_len==5,"SDK parser complete is not SDK body buffer drained");
  Check(Drain(&client)==ESP_OK,"production response drain accepts complete bytes");
  Check(socket_calls==1&&buffer.raw_len==0,"prefetch drain performs no extra socket wait");
+ for(response_mode=1;response_mode<=2;++response_mode){
+  socket_calls=0;
+  header_context=HttpContext{};
+  header_context.budget.deadline_us=clock_us+1000000;
+  std::strcpy(header_context.mac,"b80600000001");
+  Check(SetupAndFetch(&client,&response,&buffer)==5&&buffer.raw_len==0,"headers arrive before body");
+  const auto start=clock_us;
+  const auto drained=Drain(&client);
+  if(response_mode==1){
+   Check(drained==ESP_OK&&socket_calls==3,"one EAGAIN resumes same SDK response");
+   Check(clock_us-start<1000000,"recoverable idle gap stays within the original deadline");
+  }else{
+   Check(drained==ESP_ERR_TIMEOUT&&socket_calls>2,"permanent EAGAIN stops at the original deadline");
+   Check(clock_us-start==1000000,"idle reads cannot extend the absolute deadline");
+  }
+ }
  std::printf("Recovery receipt SDK boundary: %d checks, %d failures (installed SDK/parser plus production helpers; transport/layout/header-notification ports; NOT HIL)\n",checks,failures);
  return failures?1:0;
 }

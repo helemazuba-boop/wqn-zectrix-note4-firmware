@@ -311,6 +311,12 @@ esp_err_t FetchStorageRecoveryReceipts(const ReceiptQuery& input, const Recovery
         int wanted=static_cast<int>(std::min<size_t>(256,kMaxReceiptResponseBytes+1-received));
         int count=esp_http_client_read(client.value,body.get()+received,wanted);
         if ((error=ApplyTimeout(context,client.value,250))!=ESP_OK) return fail(error);
+        if (count==-ESP_ERR_HTTP_EAGAIN) {
+            // The SDK retains its parser and buffered bytes. Poll the same
+            // response under the original deadline and cancellation budget.
+            vTaskDelay(1);
+            continue;
+        }
         if (count<0) return fail(ESP_FAIL);
         if (count==0) {
             if (!esp_http_client_is_complete_data_received(client.value)) return fail(ESP_ERR_INVALID_RESPONSE);
