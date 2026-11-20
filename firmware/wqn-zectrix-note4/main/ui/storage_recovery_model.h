@@ -11,7 +11,8 @@ class StorageRecoveryModel {
 public:
     enum class Page { kOverview, kDiagnostics, kPreservation, kConfirmReset,
                       kConfirmRestart, kBusy, kRecorded, kUncertain, kError, kConfirmExport, kExportResult,
-                      kExportIdentity, kExportDigest, kConfirmPlanReceive, kReviewPlan, kPlanError,
+                      kExportIdentity, kExportDigest, kExportWordOutbox, kExportNoteOutbox,
+                      kConfirmPlanReceive, kReviewPlan, kPlanError,
                       kVerificationResult };
     enum class Action { kNone, kInspect, kAuthorizeReset, kRestart, kExportLogical, kExportRaw, kCancelExport,
                         kReceivePlan, kVerifyHistory, kCancelRead };
@@ -207,11 +208,15 @@ public:
         const bool fresh_confirm = event.button == ButtonId::kConfirm &&
             held_at_ms_ > presented_at_ms_ && event.occurred_at_ms >= held_at_ms_ &&
             event.occurred_at_ms - held_at_ms_ <= 1000 && event.duration_ms < 650;
-        if (page_ == Page::kExportResult || page_ == Page::kExportIdentity || page_ == Page::kExportDigest) {
+        if (page_ == Page::kExportResult || page_ == Page::kExportIdentity || page_ == Page::kExportDigest ||
+            page_ == Page::kExportWordOutbox || page_ == Page::kExportNoteOutbox) {
             if (event.button == ButtonId::kDownPower && exported_.identity_available) {
                 if (page_ == Page::kExportResult) SetPage(Page::kExportIdentity);
                 else if (page_ == Page::kExportIdentity && exported_.commit_acknowledged)
                     SetPage(Page::kExportDigest);
+                else if (page_ == Page::kExportDigest && exported_.logical_manifest_verified &&
+                         exported_.outbox_inspection_error == ESP_OK) SetPage(Page::kExportWordOutbox);
+                else if (page_ == Page::kExportWordOutbox) SetPage(Page::kExportNoteOutbox);
                 else SetPage(Page::kExportResult);
             } else if (event.button == ButtonId::kUp && page_ != Page::kExportResult) {
                 SetPage(Page::kExportResult);

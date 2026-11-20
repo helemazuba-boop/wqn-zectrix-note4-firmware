@@ -4,14 +4,17 @@
 #include <cstdint>
 #include "esp_err.h"
 #include "runtime/bounded_session.h"
+#include "runtime/recovery_journal_roles.h"
 
 namespace wqn::runtime {
-enum class RecoveryJournalDomain : uint8_t { kWord = 1, kNote = 2 };
 enum class RecoveryJournalGroup : uint8_t { kPending, kAcknowledged, kSuspended };
 // Matches the current export/analysis profile. Larger originals stay held;
 // neither a prefix nor a truncated record can stand in for the complete file.
 constexpr size_t kRecoveryJournalMaxRecords = 16448;
 constexpr size_t kRecoveryWordRecordBytes = 200, kRecoveryNoteRecordBytes = 206;
+// Check the fixed native header and CRC of one complete record. Boot checks
+// use this without creating a replay workspace. A future version stays held.
+esp_err_t CheckRecoveryJournalRecordHeader(RecoveryJournalDomain, const uint8_t*, size_t);
 struct RecoveryJournalRecord {
     std::array<uint8_t,kRecoveryNoteRecordBytes> raw{};
     uint8_t kind() const { return raw[6]; }

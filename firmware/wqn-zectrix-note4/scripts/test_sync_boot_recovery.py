@@ -12,10 +12,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mutation', choices=('late-journal-gate', 'ignore-sync-start-failure',
                                               'ignore-schema-recovery', 'ignore-schema-restart',
-                                              'late-preservation-gate', 'ignore-preservation-error'))
+                                              'late-preservation-gate', 'ignore-preservation-error', 'ignore-outbox-hold'))
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     boot = (root / 'main/main.cpp').read_text()
+    storage = (root / 'main/storage.cpp').read_text()
     if args.mutation == 'late-journal-gate':
         gate = section(boot, '    const esp_err_t sync_boot_result =',
                        '    ESP_ERROR_CHECK(wqn::services::StartAudioService());')
@@ -44,9 +45,14 @@ def main():
         old = 'if (preservation_check != ESP_OK || preservation_requested)'
         assert boot.count(old) == 1
         boot = boot.replace(old, 'if (preservation_requested)', 1)
+    if args.mutation == 'ignore-outbox-hold':
+        old = 'if (outbox_probe == ESP_OK && journal_hold != 0)'
+        assert storage.count(old) == 1
+        storage = storage.replace(old, 'if (outbox_probe == ESP_OK && journal_hold == 255)', 1)
     sync = (root / 'main/services/sync_service.cpp').read_text()
     fixture = (root / 'scripts/testdata/sync_boot_recovery.cpp').read_text()
     parts = {
+        '@@INIT_STORAGE@@': section(storage, 'esp_err_t InitStorage()', '\nbool ReadStorageCapacitySnapshot('),
         '@@RECOVERY@@': section(boot, '[[noreturn]] void EnterStorageRecoveryMode(',
                                 '\n}  // namespace'),
         '@@APP_MAIN@@': boot[boot.index('extern "C" void app_main(void)'):],

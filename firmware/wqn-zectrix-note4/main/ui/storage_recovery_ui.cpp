@@ -39,6 +39,22 @@ const char* VerificationPhase(wqn::services::RecoveryVerificationPhase phase)
     return "核验";
 }
 
+const char* OutboxCopyDescription(wqn::runtime::RecoveryJournalCopyState state)
+{
+    using State=wqn::runtime::RecoveryJournalCopyState;
+    switch (state) {
+        case State::kUnchecked: return "尚未核对";
+        case State::kAbsent: return "缺失";
+        case State::kReadable: return "可解读";
+        case State::kDamaged: return "损坏";
+        case State::kUnsupported: return "格式或内容待确认";
+        case State::kIoUncertain: return "读取不确定";
+        case State::kLimit: return "超出核验资源";
+        case State::kUnpublished: return "未发布";
+    }
+    return "未知";
+}
+
 void Hex16(const uint8_t* bytes, char (&text)[33])
 {
     constexpr char digits[] = "0123456789abcdef";
@@ -49,7 +65,7 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
     text[32] = '\0';
 }
 
-void BuildRecoveryFrame(const Model& model, esp_err_t boot_error, wqn::UiFrame* frame)
+[[gnu::noinline]] void BuildRecoveryFrame(const Model& model, esp_err_t boot_error, wqn::UiFrame* frame)
 {
     frame->screen = wqn::UiScreen::kProvisioning;
     frame->prefer_full_refresh = true;
@@ -111,6 +127,11 @@ void BuildRecoveryFrame(const Model& model, esp_err_t boot_error, wqn::UiFrame* 
             std::snprintf(text, sizeof(text), "保存校验：%02x%02x%02x%02x",
                 result.manifest_sha256[0], result.manifest_sha256[1], result.manifest_sha256[2], result.manifest_sha256[3]); line(text);
         } else line("导出未确认，电脑可能保留部分数据。", wqn::UiTextStyle::kWrappedBody);
+        if (result.logical_manifest_verified && result.outbox_inspection_error == ESP_OK &&
+            (result.outbox[0].held || result.outbox[1].held))
+            line("有学习记录待维修，原件已保全。", wqn::UiTextStyle::kWarning);
+        else if (result.logical_manifest_verified && result.outbox_inspection_error != ESP_OK)
+            line("学习记录副本核对未完成。");
         line("本地数据未清除。重启可恢复 USB 日志。");
         if (model.CanReceivePlan()) {
             line("确认接收核验计划，下键查看摘要，上键返回。", wqn::UiTextStyle::kWrappedBody);
@@ -143,6 +164,22 @@ void BuildRecoveryFrame(const Model& model, esp_err_t boot_error, wqn::UiFrame* 
         Hex16(result.manifest_sha256.data() + 16, hex); line(hex);
         line("请与电脑显示的完整摘要逐项核对。", wqn::UiTextStyle::kWrappedBody);
         line("摘要一致不代表数据已维修。", wqn::UiTextStyle::kWrappedBody);
+        if (result.logical_manifest_verified && result.outbox_inspection_error == ESP_OK)
+            line("下键查看学习记录副本。");
+    } else if (model.page() == Page::kExportWordOutbox || model.page() == Page::kExportNoteOutbox) {
+        const bool word=model.page()==Page::kExportWordOutbox;
+        const auto& status=model.export_result().outbox[word?0:1];
+        line(word?"Word 学习记录副本":"Note 学习记录副本");
+        constexpr const char* labels[]{"主文件", "发布恢复副本", "备份", "暂存"};
+        for(size_t index=0;index<status.states.size();++index){
+            std::snprintf(text,sizeof(text),"%s  %s  %u B",labels[index],
+                OutboxCopyDescription(status.states[index]),static_cast<unsigned>(status.bytes[index]));
+            line(text);
+        }
+        if(status.held)line("副本无法用于维修，原件已保全。",wqn::UiTextStyle::kWarning);
+        else if(status.archive_matches)line("当前副本与保全证据一致。");
+        else line("当前副本尚未与保全证据对齐。",wqn::UiTextStyle::kWarning);
+        line(word?"下键查看 Note，上键返回。":"下键回到导出结果，上键返回。");
     } else if (model.page() == Page::kConfirmPlanReceive) {
         line("接收本次导出的核验计划？");
         line("连接 USB，启动电脑端核验计划工具。", wqn::UiTextStyle::kWrappedBody);

@@ -70,6 +70,11 @@ void SourceCases(){
  label=prefix+"valid-primary-holds-backup";Init(good,true);SourceRun(ESP_ERR_INVALID_STATE);
  auto bad=good;bad[0]^=1;
  label=prefix+"corrupt-primary-backup";Init(good,true);files[primary]=bad;SourceRun(ESP_OK,true);J(jp.primary.bytes_read&&jp.primary.sha256==Digest(bad),"corrupt primary fully hashed before backup");
+ const char* interrupted=word?"/storage/wout.rec":"/storage/nout.rec";
+ label=prefix+"interrupted-usable";Init(good,true);files[primary]=bad;files[interrupted]=good;
+ SourceRun(ESP_ERR_INVALID_STATE);J(jp.interrupted.bytes_read&&jp.interrupted.decode_error==ESP_OK,"usable interrupted source precedes backup");
+ label=prefix+"interrupted-corrupt";Init(good,true);files[primary]=bad;files[interrupted]=bad;
+ SourceRun(ESP_OK,true);J(jp.interrupted.bytes_read&&jp.interrupted.sha256==Digest(bad),"bad interrupted source pinned before backup");
  for(const auto kind:{"future","reserved","hidden"}){
   label=prefix+kind;auto held=Row(1,1,0,1,1);
   if(std::strcmp(kind,"future")==0)held[4]=2;
@@ -118,8 +123,72 @@ void SourceCases(){
  for(unsigned n=1;n<=8;++n){label=prefix+"primary-backup-SHA-failure-"+std::to_string(n);Init(good,true);files[primary]=bad;fail_hash=n;SourceRun(ESP_FAIL,n>=5);J(hash_calls>=n,"each primary/backup SHA failure site exercised");}
  for(unsigned n=1;n<=2;++n){label=prefix+"primary-backup-workspace-oom-"+std::to_string(n);Init(good,true);files[primary]=bad;fail_allocation=n;SourceRun(ESP_ERR_NO_MEM,n==2);J(allocations>=n,"each checked workspace allocation reached");}
 }
+void CopyCases(){
+ using Presence=StorageEvidenceFilePresence;
+ using State=RecoveryJournalCopyState;
+ const auto domain=word?Domain::kWord:Domain::kNote;
+ const size_t lane=word?0:1;
+ const uint8_t hold=word?kWordJournalBootHold:kNoteJournalBootHold;
+ const Bytes good=Row(1,1,0,1,1);
+ Bytes corrupt=good;corrupt.back()^=0x17;
+ Bytes future=good;future[4]=2;Recrc(future);
+ const char* interrupted=RecoveryJournalCopyPath(domain,RecoveryJournalCopyRole::kInterrupted);
+ const char* temporary=RecoveryJournalCopyPath(domain,RecoveryJournalCopyRole::kTemporary);
+ const auto boot=[&](const char* name,uint8_t expected){
+    label=name;++cases;const auto before=files;
+    recovery=false;
+    const auto observed=ProbeRecoveryJournalBootHoldOnOwner(budget);
+    J(observed==expected&&files==before&&handles.empty(),"exact boot disposition; originals unchanged");
+    J(allocations==0&&hash_calls==0,"startup probe uses no replay workspace or SHA");
+    recovery=true;
+ };
+ Init(corrupt);files[interrupted]=corrupt;files[temporary]=good;boot("no published source; valid tmp remains unpublished",hold);
+ files[interrupted]=good;boot("preceding interrupted fallback keeps ordinary boot",0);
+ files[interrupted]=future;boot("future format is inconclusive",0);
+ files.erase(interrupted);files[primary]=good;files[primary].push_back(0xa4);
+ boot("native tolerated tail does not cause automatic maintenance",0);
+ Init(corrupt);files.erase(primary);files.erase(backup);boot("all absent means unused journal",0);
+ files[interrupted]=corrupt;boot("interrupted-only corruption stays preserved",hold);
+ Init(corrupt);target="B";fault="stat-error";boot("I/O uncertainty does not become proof of damage",0);
+ Init(corrupt);now=2000;boot("expired startup inspection",0);
+
+ const auto pins=[&](){
+    StorageEvidenceOutboxPins snapshot;
+    for(size_t d=0;d<snapshot.size();++d)for(size_t r=0;r<snapshot[d].size();++r){
+        const auto* name=RecoveryJournalCopyPath(kJournalDomains[d],static_cast<RecoveryJournalCopyRole>(r));
+        const auto it=files.find(name);
+        if(it==files.end())snapshot[d][r].presence=Presence::kAbsent;
+        else snapshot[d][r]={Digest(it->second),static_cast<uint32_t>(it->second.size()),Presence::kPresent};
+    }
+    return snapshot;
+ };
+ Init(corrupt);files[interrupted]=corrupt;files[temporary]=good;
+ const auto capture=pins();
+ StorageEvidenceOutboxStatuses status;
+ const auto classify=[&](const char* name,const StorageEvidenceOutboxPins& pin,esp_err_t expected){
+    label=name;++cases;const auto before=files;
+    const auto e=VerifyStorageEvidenceOutboxOnOwner(pin,JournalCancel,nullptr,1000,&status);
+    J(e==expected&&files==before&&handles.empty(),"verified copy disposition preserves all sources");
+ };
+ classify("all three bad, current archive covers all roles",capture,ESP_OK);
+ J(status[lane].held&&status[lane].archive_matches&&status[lane].states[0]==State::kDamaged&&
+    status[lane].states[1]==State::kDamaged&&status[lane].states[2]==State::kDamaged&&
+    status[lane].states[3]==State::kUnpublished&&status[lane].bytes[3]==good.size(),
+    "proof binds damaged copies and does not promote the temporary role");
+ J(status[1-lane].archive_matches&&!status[1-lane].held&&status[1-lane].states[0]==State::kAbsent,"empty other domain is not a storage fault");
+ files[interrupted]=future;classify("digest drift after successful capture",capture,ESP_OK);
+ J(!status[lane].held&&!status[lane].archive_matches&&status[lane].states[1]==State::kUnsupported,"future source and digest drift are distinct");
+ classify("future bytes preserved in correct archive",pins(),ESP_OK);
+ J(status[lane].held&&status[lane].archive_matches,"future source is held with preserved bytes");
+ files[interrupted]=good;classify("readable interrupted source",pins(),ESP_OK);
+ J(!status[lane].held&&status[lane].archive_matches&&status[lane].states[1]==State::kReadable,"proved readable source is not a no-source hold");
+ target="B";fault="close-error";classify("unconfirmed close",pins(),ESP_OK);
+ J(!status[lane].archive_matches&&!status[lane].held&&status[lane].states[2]==State::kIoUncertain,"uncertain I/O cannot claim an archive match");
+ fault.clear();cancelled=true;classify("verification cancelled",capture,ESP_ERR_INVALID_STATE);
+ J(!status[lane].archive_matches&&!status[lane].held&&status[lane].states[0]==State::kUnchecked,"cancelled result has no committed prefix");
+}
 int main(){
- for(unsigned domain=0;domain<2;++domain){word=domain==0;SourceCases();}
+ for(unsigned domain=0;domain<2;++domain){word=domain==0;SourceCases();CopyCases();}
  std::printf("Recovery journal source: %u cases, %u checks, %u failures; production reader/SDK; NOT HIL\n",cases,checks,failures);
  return failures?1:0;
 }

@@ -12,14 +12,26 @@ struct RecoveryJournalSourceRequest {
 struct RecoveryJournalSourceProof {
     esp_err_t error=ESP_FAIL;
     bool source_bytes_decoded=false,backup=false;
-    RecoverySessionSourceObservation primary,selected;
+    RecoverySessionSourceObservation primary,interrupted,selected;
 };
+struct RecoveryJournalCopies {
+    std::array<RecoverySessionSourceObservation,kRecoveryJournalCopies> files;
+    std::array<RecoveryJournalCopyState,kRecoveryJournalCopies> states{};
+};
+// After ordinary mount but before business tasks. Only a complete, proved
+// CRC failure with no readable or inconclusive fallback can request recovery.
+// Timeout and newer formats keep the ordinary boot and its existing guards.
+uint8_t ProbeRecoveryJournalBootHoldOnOwner(const RecoverySessionSourceBudget&);
+// Full SHA/codec per source, serialized and bounded. The .tmp slot is hashed
+// for preservation and remains unpublished. Outputs commit only on completion.
+esp_err_t InspectRecoveryJournalCopiesOnOwner(RecoveryJournalDomain,
+    const RecoverySessionSourceBudget&, RecoveryJournalCopies*);
 // Recovery boot/current schema/mounted storage/no leases/sole storage owner.
 // Fixed original paths only; no cache/backup promotion, repair or writes. Copies
 // request/budget and streams through internal scratch: one checked PSRAM journal
 // workspace, not a second whole-file buffer. Even malformed complete files are
 // fully read/hashed/closed before they can justify probing an explicit backup.
-// Valid, future/noncanonical, oversized or I/O-ambiguous primary blocks backup.
+// A valid or inadmissible primary or .rec blocks explicit backup selection.
 // A corrupt primary may still contain facts missing from backup: this proof is
 // only selected-source decoding, NOT a disposition proof for other originals or
 // permission to install. Keep/reconcile every original in the eventual plan.

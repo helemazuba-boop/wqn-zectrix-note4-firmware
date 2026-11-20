@@ -32,7 +32,7 @@ def transform(mutation,name,text):
   return text.replace(old,new)
  return text
 def ports(text):
- old='||std::strcmp(path,"/storage/nout.bak")==0'
+ old='||journal_path'
  assert text.count(old)==1
  text=text.replace(old,old+'||std::strncmp(path,"/storage/wp_",12)==0||std::strncmp(path,"/storage/np_",12)==0')
  anchor='extern "C" int __wrap_stat('

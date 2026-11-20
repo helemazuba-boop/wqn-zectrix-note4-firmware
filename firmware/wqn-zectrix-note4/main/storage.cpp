@@ -1,4 +1,6 @@
 #include "storage.h"
+#include "runtime/recovery_journal_source.h"
+#include "runtime/wake_context.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1007,6 +1009,21 @@ esp_err_t InitStorage()
     ESP_LOGI(kTag, "NVS ready");
     ESP_RETURN_ON_ERROR(InitStoragePartition(), kTag, "init storage partition");
     ESP_RETURN_ON_ERROR(services::StartStorageService(), kTag, "start storage service");
+    // Determine definite, unrecoverable CRC damage before any ordinary
+    // migration or session cleanup can change the sources for export.
+    if (!runtime::GetWakeContext().deep_sleep_resume) {
+        uint8_t journal_hold = 0;
+        const auto outbox_probe = services::ExecuteStorageTransactionNamed(
+            [](void* output) -> esp_err_t {
+                *static_cast<uint8_t*>(output) = runtime::ProbeRecoveryJournalBootHoldOnOwner(
+                    {esp_timer_get_time() + 1500000, nullptr, nullptr});
+                return ESP_OK;
+            }, &journal_hold, "boot-study-outbox-probe");
+        if (outbox_probe == ESP_OK && journal_hold != 0) {
+            ESP_LOGW(kTag, "study outbox has no usable copy: domains=%u", static_cast<unsigned>(journal_hold));
+            return ESP_ERR_INVALID_CRC;
+        }
+    }
     // [deck-scope] Replay an interrupted default-deck change and seed the
     // scope-generation cache BEFORE any word session can be loaded. A failure
     // here MUST abort startup into the existing storage recovery mode: the

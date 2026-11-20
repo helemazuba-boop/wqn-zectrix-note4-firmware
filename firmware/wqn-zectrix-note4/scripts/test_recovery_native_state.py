@@ -48,12 +48,9 @@ def build_joint(folder,mutation=None,fixture_source=None,transforms=None,port_tr
 namespace {
 '''+function(source,'uint32_t Crc32(')+'\n'+function(source,'struct SessionCursorRecord {')+';\n'+'\n'.join(re.search(r'constexpr [^\n]+\b'+n+r' = [^\n]+;',source)[0] for n in ['kSessionCursorMagic','kSessionCursorVersion'])+'\n}\nnamespace wqn {\n'+function(source,'bool IsRetainedWordSessionId(')+'\n'+function(source,'esp_err_t DecodeRetainedWordCursor(')+'\n}\n'
  path=folder/'cursor.cpp';path.write_text(cursor);sources.append(path)
- # Adapt only the host VFS port to the joint operation's four fixed names.
+ # Target injected faults at a selected source in the joint operation.
  fixture=(data/'recovery_session_source.cpp').read_text()
  fixture=fixture.replace('bool Inject(const std::string& path){return path==(target=="B"?backup:primary);}', 'extern std::string fault_path;\nbool Inject(const std::string& path){return path==(fault_path.empty()?(target=="B"?backup:primary):fault_path);}')
- old='Test(path==primary||path==backup,"only fixed primary/backup paths");'
- assert fixture.count(old)==1
- fixture=fixture.replace(old,'Test(path==primary||path==backup||std::strcmp(path,"/storage/wout.v1")==0||std::strcmp(path,"/storage/wout.bak")==0||std::strcmp(path,"/storage/nout.v1")==0||std::strcmp(path,"/storage/nout.bak")==0,"only fixed joint primary/backup paths");')
  (folder/'source_ports.cpp').write_text(port_transform(fixture) if port_transform else fixture)
  fixture=folder/'fixture.cpp';fixture.write_text(fixture_source or (data/'recovery_native_state.cpp').read_text())
  # Content binding uses the actual SDK DOM parser even when a particular

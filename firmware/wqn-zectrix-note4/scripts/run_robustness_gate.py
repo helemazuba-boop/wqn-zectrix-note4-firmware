@@ -27,6 +27,13 @@ class Case:
 
 def cases():
     result = []
+    result.append(Case('startup-ignore-outbox-hold', 'R-08: definite unavailable outbox must block business startup',
+                       'controls', ('test_sync_boot_recovery.py', '--mutation', 'ignore-outbox-hold'), r'^FAIL:',
+                       r'Sync boot recovery: 3 configurations, [1-9]\d* failures'))
+    for mutation in ('skip-interrupted', 'ignore-captured-sha', 'use-temporary-at-boot'):
+        result.append(Case(f'journal-source-{mutation}', 'R-08: native source precedence and exact archived bytes',
+                           'controls', ('test_recovery_journal.py', '--source', '--mutation', mutation),
+                           r'^FAIL bounded-journal:', r'Recovery journal source: \d+ cases, \d+ checks, [1-9]\d* failures'))
     result.append(Case('recovery_plan', 'R-08: verified export to device USB plan and fresh challenge',
                        'runtime', ('test_recovery_plan.py',)))
     result.append(Case('recovery-plan-stale-challenge', 'R-08: a prior USB frame cannot bind to a fresh verification request',

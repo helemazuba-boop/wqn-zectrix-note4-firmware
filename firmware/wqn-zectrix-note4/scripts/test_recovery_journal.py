@@ -23,6 +23,12 @@ MUTATIONS={
  'allow-source-reentry':('source','if(g_reading.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;','if(false&&g_reading.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;',1),
  'allow-capacity-backup':('source','if(decode==ESP_ERR_INVALID_SIZE&&summary.pending+summary.suspended>live_capacity)','if(false&&decode==ESP_ERR_INVALID_SIZE&&summary.pending+summary.suspended>live_capacity)',1),
  'ignore-suspended-capacity':('source','summary.pending+summary.suspended>live_capacity','summary.pending>live_capacity',1),
+ 'skip-interrupted':('source','if(!Corrupt(proof->interrupted))return fail(e==ESP_OK?ESP_ERR_INVALID_STATE:e);',
+                     '(void)e;',1),
+ 'ignore-captured-sha':('source','pin.bytes==file.size&&pin.sha256==file.sha256;',
+                       'pin.bytes==file.size;',1),
+ 'use-temporary-at-boot':('source','i<static_cast<size_t>(RecoveryJournalCopyRole::kTemporary);++i)',
+                         'i<kRecoveryJournalCopies;++i)',1),
 }
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('--mutation',choices=MUTATIONS);p.add_argument('--source',action='store_true');args=p.parse_args()

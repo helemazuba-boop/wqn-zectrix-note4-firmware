@@ -87,6 +87,10 @@ esp_err_t RunStorageRecoveryExportOnOwner(StorageRecoveryExportKind kind,
         error = runtime::CaptureStorageEvidenceOnOwner(identity, sink, &summary);
         result->source_complete = summary.capture_complete;
         result->transcript_sha256 = summary.transcript_sha256;
+        const auto& delivery = transfer.value->result();
+        if(error==ESP_OK&&summary.capture_complete&&delivery.commit_acknowledged&&delivery.logical_manifest_verified)
+            result->outbox_inspection_error = runtime::VerifyStorageEvidenceOutboxOnOwner(
+                summary.outbox_pins,cancelled,context,deadline,&result->outbox);
     }
     const auto& transport = transfer.value->result();
     result->source_error = error; result->transfer_error = transport.error;

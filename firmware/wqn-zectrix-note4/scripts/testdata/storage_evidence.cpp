@@ -6,6 +6,7 @@
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <openssl/evp.h>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
@@ -264,7 +265,19 @@ int main(int argc,char** argv) {
     const bool rechecked=scenario!="normal" || (summary.capture_complete&&RecheckCases(identity,summary));
     const bool readonly=write_opens==0 && forbidden_keys==0 && external_outputs==0 && allocations.empty();
     const bool no_early_io=!early || (source_io==0 && summary.frames==0);
-    const bool passed=expected && readonly && no_early_io && rechecked;
+    using Presence=wqn::runtime::StorageEvidenceFilePresence;
+    const auto& word_primary=summary.outbox_pins[0][0];
+    const auto& word_interrupted=summary.outbox_pins[0][1];
+    std::array<uint8_t,200> expected_word{};
+    expected_word.fill(0xaa);
+    std::array<uint8_t,32> word_sha{};
+    unsigned sha_bytes=0;
+    const bool pins=scenario=="normal"?
+        EVP_Digest(expected_word.data(),expected_word.size(),word_sha.data(),&sha_bytes,EVP_sha256(),nullptr)==1&&
+        sha_bytes==word_sha.size()&&word_primary.presence==Presence::kPresent&&
+        word_primary.bytes==200&&word_primary.sha256==word_sha&&word_interrupted.presence==Presence::kAbsent:
+        summary.capture_complete||word_primary.presence==Presence::kUnknown;
+    const bool passed=expected && readonly && no_early_io && rechecked && pins;
     std::printf("{\"passed\":%s,\"expected_outcome\":%s,\"readonly\":%s,\"early_no_io\":%s,"
         "\"error\":%d,\"frames\":%u,\"entities\":%u,\"bytes\":%llu,\"complete\":%s,\"yields\":%d,"
         "\"manifest_sha256\":\"%s\",\"transcript_sha256\":\"%s\",\"manifest_published_before_finish\":%s}\n",

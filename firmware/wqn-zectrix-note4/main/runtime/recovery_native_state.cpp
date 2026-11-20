@@ -40,10 +40,11 @@ esp_err_t Fingerprint(const RecoveryNativeState& state,const StorageRecoveryDoma
         bytes(s.basename.data(),s.basename.size());
         bytes(s.sha256.data(),s.sha256.size());number(s.read_error);number(s.decode_error);
     };
-    constexpr char tag[]="WQN-R08-NATIVE-STATE-2";bytes(tag,sizeof(tag)-1);
+    constexpr char tag[]="WQN-R08-NATIVE-STATE-3";bytes(tag,sizeof(tag)-1);
     number(static_cast<uint8_t>(state.domain));number(state.session_mode);
     number(state.session_source.backup);source(state.session_source.primary);source(state.session_source.selected);
-    number(state.journal_source.backup);source(state.journal_source.primary);source(state.journal_source.selected);
+    number(state.journal_source.backup);source(state.journal_source.primary);source(state.journal_source.interrupted);
+    source(state.journal_source.selected);
     number(c.read_complete);number(c.namespace_found);number(c.word_scope_requested);
     number(c.default_deck_found);bytes(c.default_deck.data(),c.default_deck.size());
     number(c.scope_generation_found);number(c.scope_generation);
@@ -347,6 +348,11 @@ esp_err_t RecheckRecoverySourcesOnOwner(const RecoveryNativeState& state,const R
         if(status==ESP_OK)++files;
         return status;
     };
+    if(state.journal_source.backup){
+        error=RecheckOriginal(state.journal_source.interrupted,budget);
+        if(error!=ESP_OK)return fail(error);
+        ++files;
+    }
     if((error=recheck_pair(state.session_source))!=ESP_OK||
         (error=recheck_pair(state.journal_source))!=ESP_OK)return fail(error);
     if(original.local_descriptor_complete&&(error=recheck_pair(state.descriptor_source))!=ESP_OK)return fail(error);

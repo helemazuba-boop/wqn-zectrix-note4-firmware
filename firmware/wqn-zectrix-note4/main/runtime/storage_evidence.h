@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include "esp_err.h"
+#include "runtime/recovery_journal_roles.h"
 
 namespace wqn::runtime {
 
@@ -36,6 +37,20 @@ struct StorageEvidenceSink {
     esp_err_t (*expect_manifest)(const std::array<uint8_t,32>&, void*) = nullptr;
 };
 
+enum class StorageEvidenceFilePresence : uint8_t { kUnknown, kAbsent, kPresent };
+struct StorageEvidenceFilePin {
+    std::array<uint8_t,32> sha256{};
+    uint32_t bytes = 0;
+    StorageEvidenceFilePresence presence = StorageEvidenceFilePresence::kUnknown;
+};
+using StorageEvidenceOutboxPins = std::array<std::array<StorageEvidenceFilePin,kRecoveryJournalCopies>,2>;
+struct StorageEvidenceOutboxStatus {
+    std::array<uint32_t,kRecoveryJournalCopies> bytes{};
+    std::array<RecoveryJournalCopyState,kRecoveryJournalCopies> states{};
+    bool archive_matches = false;
+    bool held = false;
+};
+using StorageEvidenceOutboxStatuses = std::array<StorageEvidenceOutboxStatus,2>;
 struct StorageEvidenceSummary {
     esp_err_t error = ESP_FAIL;
     uint32_t frames = 0;
@@ -44,7 +59,13 @@ struct StorageEvidenceSummary {
     bool capture_complete = false;  // Not transport ACK, identity or repair authority.
     std::array<uint8_t, 32> transcript_sha256{};
     std::array<uint8_t, 32> manifest_sha256{}; // Canonical logical manifest, only for a complete source.
+    StorageEvidenceOutboxPins outbox_pins;
 };
+
+// Compare native diagnosis of every fixed role with the exact pins retained
+// by the device's fully ACKed logical capture. No repair or mutation.
+esp_err_t VerifyStorageEvidenceOutboxOnOwner(const StorageEvidenceOutboxPins&,
+    bool (*cancelled)(void*), void* context, int64_t deadline_us, StorageEvidenceOutboxStatuses*);
 
 struct StorageEvidenceBootContext {
     esp_err_t error = ESP_FAIL;

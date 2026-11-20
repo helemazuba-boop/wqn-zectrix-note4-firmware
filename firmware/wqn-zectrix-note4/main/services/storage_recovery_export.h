@@ -13,6 +13,8 @@ struct StorageRecoveryExportResult {
     std::array<uint8_t, 32> firmware_elf_sha256{};
     std::array<uint8_t, 32> manifest_sha256{};
     std::array<uint8_t, 32> transcript_sha256{};
+    esp_err_t outbox_inspection_error = ESP_FAIL;
+    runtime::StorageEvidenceOutboxStatuses outbox;
 };
 // Boot-recovery owner only. Caller must already validate fresh device consent.
 esp_err_t RunStorageRecoveryExportOnOwner(StorageRecoveryExportKind kind,

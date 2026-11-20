@@ -163,6 +163,24 @@ public:
     size_t size = 0;
 };
 
+void CollectOutboxPins(const Inventory& inventory, StorageEvidenceOutboxPins* pins) {
+    for (size_t domain=0; domain<pins->size(); ++domain) {
+        for (size_t role=0; role<(*pins)[domain].size(); ++role) {
+            const char* path=RecoveryJournalCopyPath(kJournalDomains[domain],static_cast<RecoveryJournalCopyRole>(role));
+            const char* name=path+sizeof("/storage/")-1;
+            for (size_t index=0; index<inventory.size; ++index) {
+                const auto& row=inventory.rows[index];
+                if (std::strcmp(row.name,name)!=0) continue;
+                auto& pin=(*pins)[domain][role];
+                pin.presence=row.presence==0?StorageEvidenceFilePresence::kAbsent:StorageEvidenceFilePresence::kPresent;
+                pin.bytes=static_cast<uint32_t>(row.captured);
+                pin.sha256=row.hash;
+                break;
+            }
+        }
+    }
+}
+
 constexpr const char* kProblemEvidenceNames[] = {
     "po_outbox.jsonl", "po_outbox.tmp", "po_outbox.bak", "po_rejected.jsonl", "po_parked.jsonl",
     "po_outbox.jsonl.raw0", "po_outbox.jsonl.raw0.tmp",
@@ -538,6 +556,7 @@ esp_err_t CaptureStorageEvidenceOnOwner(const StorageEvidenceIdentity& identity,
     }
     if (!writer.Send(Kind::kFinish, finish)) return fail(writer.error);
     summary->capture_complete = first_error == ESP_OK && unchanged;
+    if (summary->capture_complete) CollectOutboxPins(before,&summary->outbox_pins);
     summary->error = first_error;
     return first_error;
 }

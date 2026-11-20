@@ -31,6 +31,7 @@ bool warning_presented = false, stale_warning = false, stale_outcome = false;
 bool saw_uncertain = false, saw_diagnostics = false, paused_probe = false;
 bool startup_failed = false, export_started = false, export_cancelled = false;
 bool saw_export_identity = false, saw_export_digest = false;
+bool saw_word_outbox = false, saw_note_outbox = false;
 bool review_presented = false, saw_verification = false, failed_review = false;
 uint32_t plan_id = 0;
 unsigned export_progress_polls = 0;
@@ -77,6 +78,13 @@ bool SubmitStorageRecoveryExport(StorageRecoveryExportKind kind, bool confirmed,
     result.exported.commit_acknowledged = scenario != 7; result.exported.source_complete = scenario != 7;
     result.exported.logical_manifest_verified = scenario == 10;
     result.exported.error = result.exported.source_error = result.exported.transfer_error = result.error;
+    if (scenario==10) {
+        result.exported.outbox_inspection_error=ESP_OK;
+        result.exported.outbox[0].held=result.exported.outbox[0].archive_matches=true;
+        result.exported.outbox[0].states={RecoveryJournalCopyState::kDamaged,RecoveryJournalCopyState::kDamaged,
+            RecoveryJournalCopyState::kAbsent,RecoveryJournalCopyState::kUnpublished};
+        result.exported.outbox[0].bytes={200,400,0,200};
+    }
     result.exported.identity_available = true;
     result.exported.mac = {0x20, 0x6e, 0xf1, 0xb4, 0x88, 0x58};
     for (unsigned i = 0; i < 16; ++i) result.exported.capture_id[i] = 0x10 + i;
@@ -181,7 +189,15 @@ DisplaySubmission RequestEpdUiRefresh(const UiFrame& input, const std::string& s
         CHECK(result.exported.commit_acknowledged);
         CHECK(Contains("808182838485868788898a8b8c8d8e8f"));
         CHECK(Contains("909192939495969798999a9b9c9d9e9f"));
-        CHECK(frame.lines.size() <= 8);
+        CHECK(frame.lines.size() <= 9);
+    }
+    if (Contains("Word 学习记录副本")) {
+        saw_word_outbox=true;
+        CHECK(Contains("发布恢复副本") && Contains("400 B") && Contains("未发布") && Contains("原件已保全"));
+    }
+    if (Contains("Note 学习记录副本")) {
+        saw_note_outbox=true;
+        CHECK(Contains("尚未与保全证据对齐") && !Contains("原件已保全"));
     }
     if (Contains("联网只读核验")) {
         CHECK(Contains("Note 最近") && frame.lines.size() == 7);
@@ -289,7 +305,7 @@ int main() {
         operation_pending = operation_ready = display_pending = false;
         warning_presented = stale_warning = stale_outcome = saw_uncertain = saw_diagnostics = paused_probe = false;
         startup_failed = export_started = export_cancelled = false; export_progress_polls = 0;
-        saw_export_identity = saw_export_digest = false;
+        saw_export_identity = saw_export_digest = saw_word_outbox = saw_note_outbox = false;
         review_presented = saw_verification = failed_review = false; plan_id = 0;
         recovery = {};
         if (scenario == 0) commands = {Confirm, Confirm, Down, Confirm, Press, Confirm};
@@ -300,7 +316,7 @@ int main() {
         else if (scenario == 8) commands = {Confirm, Hold, Down, Down, Down, Confirm, Down, Confirm, Press, Confirm};
         else if (scenario == 9) commands = {Down, Confirm, Press, Confirm};
         else if (scenario == 10) commands = {Down, Down, Confirm, Press, Confirm, Hold,
-            Press, Confirm, Hold, Hold, Confirm, Up, Up, Confirm, Press, Confirm};
+            Down, Down, Down, Down, Up, Press, Confirm, Hold, Hold, Confirm, Up, Up, Confirm, Press, Confirm};
         else if (scenario == 7) commands = {Down, Down, Confirm, Press, Confirm, Hold, Confirm, Up, Confirm, Press, Confirm};
         else commands = {Down, Down, Down, Confirm, Hold, Press, Confirm};
         const unsigned before = restarts;
@@ -319,6 +335,7 @@ int main() {
         CHECK(scenario != 7 || !saw_export_digest);
         CHECK((scenario != 8 && scenario != 9) || (inspect_count == 0 && reset_count == 0));
         CHECK(scenario != 10 || (inspect_count == 1 && failed_review && review_presented && saw_verification));
+        CHECK(scenario != 10 || (saw_word_outbox && saw_note_outbox));
         CHECK(scenario != 5 || (startup_failed && saw_diagnostics && inspect_count == 1));
     }
     const auto inspected = inspect_count;

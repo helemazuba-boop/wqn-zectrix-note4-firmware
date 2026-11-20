@@ -210,7 +210,9 @@ void PrepareRecheck(unsigned mode=5,bool backed_up=false)
 int SourceRecheckCases(bool quick)
 {
  label="word-primary";PrepareRecheck();RecheckRun(ESP_OK,4,4);
- label="word-backups";PrepareRecheck(5,true);RecheckRun(ESP_OK,8,4);
+ label="word-backups";PrepareRecheck(5,true);RecheckRun(ESP_OK,9,4);
+ label="interrupted-journal-appears";PrepareRecheck(5,true);
+ files["/storage/wout.rec"]=files["/storage/wout.bak"];RecheckRun(ESP_ERR_INVALID_STATE);
  label="originally-missing-primary-reappears";PrepareRecheck(5,true);
  files[primary]=files[backup];RecheckRun(ESP_ERR_INVALID_STATE);
  label="damaged-primary-changed";PrepareRecheck(5,true);files["/storage/wout.v1"][0]^=2;RecheckRun(ESP_ERR_INVALID_CRC);

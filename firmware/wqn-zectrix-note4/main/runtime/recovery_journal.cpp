@@ -33,10 +33,8 @@ bool CanonicalField(const char* text,size_t capacity) {
 }
 esp_err_t Validate(RecoveryJournalDomain d,const RecoveryJournalRecord& r) {
     const auto* p=r.raw.data(); const size_t size=Size(d);
-    const uint32_t crc=esp_rom_crc32_le(UINT32_MAX,p,size-4)^UINT32_MAX;
-    if(Number(p+4,2)>1)return ESP_ERR_INVALID_STATE;
-    if(Number(p,4)!=(Word(d)?UINT32_C(0x424f5157):UINT32_C(0x424f4e51)) ||
-       Number(p+4,2)!=1 || Number(p+size-4,4)!=crc || r.request_id(d)[64]!=0) return ESP_ERR_INVALID_CRC;
+    const auto header=CheckRecoveryJournalRecordHeader(d,p,size);
+    if(header!=ESP_OK)return header;
     if(r.kind()>3)return ESP_ERR_INVALID_STATE;
     if(r.kind()<1)return ESP_ERR_INVALID_RESPONSE;
     if(r.kind()==1 && (r.session_id(d)[36]!=0 || r.item_id(d)[36]!=0 || r.occurred_at(d)[32]!=0 ||
@@ -67,6 +65,16 @@ esp_err_t Clone(const Session& source,Owner* output) {
     if(!*output) return ESP_ERR_NO_MEM;
     new(output->get()) Session(source); return ESP_OK;
 }
+}
+esp_err_t CheckRecoveryJournalRecordHeader(RecoveryJournalDomain d,const uint8_t* p,size_t size) {
+    if(!p||(d!=RecoveryJournalDomain::kWord&&d!=RecoveryJournalDomain::kNote)||size!=Size(d))
+        return ESP_ERR_INVALID_ARG;
+    if(Number(p+4,2)>1)return ESP_ERR_INVALID_STATE;
+    const uint32_t crc=esp_rom_crc32_le(UINT32_MAX,p,size-4)^UINT32_MAX;
+    if(Number(p,4)!=(Word(d)?UINT32_C(0x424f5157):UINT32_C(0x424f4e51)) ||
+       Number(p+4,2)!=1 || Number(p+size-4,4)!=crc || p[RequestOffset(d)+64]!=0)
+        return ESP_ERR_INVALID_CRC;
+    return ESP_OK;
 }
 uint64_t RecoveryJournalRecord::sequence(RecoveryJournalDomain d) const { return Number(raw.data()+(Word(d)?12:10),8); }
 uint64_t RecoveryJournalRecord::next_sequence(RecoveryJournalDomain d) const { return Word(d)?sequence(d)+1:Number(raw.data()+18,8); }

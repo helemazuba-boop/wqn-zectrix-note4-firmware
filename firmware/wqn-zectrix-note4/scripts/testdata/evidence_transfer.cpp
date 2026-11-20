@@ -19,6 +19,7 @@ size_t flash_size=32769;
 std::string logical_wire;
 std::array<uint8_t,32> logical_manifest{},logical_transcript{};
 bool owner=true;
+unsigned inspections=0;
 // Owner-thread-only clock fault: expire after a complete bad control line
 // when parsing has not resumed output, instead of racing host fsync latency.
 int64_t control_clock_offset=0;
@@ -63,7 +64,17 @@ esp_err_t CaptureStorageEvidenceOnOwner(const StorageEvidenceIdentity&, const St
         const int error=sink.emit(frame,length+11,sink.context);
         if (error!=ESP_OK) return error;
     }
-    summary->capture_complete=true; return ESP_OK;
+    summary->capture_complete=true;
+    summary->outbox_pins[0][1].presence=StorageEvidenceFilePresence::kAbsent;
+    return ESP_OK;
+}
+esp_err_t VerifyStorageEvidenceOutboxOnOwner(const StorageEvidenceOutboxPins& pins,
+    bool (*)(void*),void*,int64_t,StorageEvidenceOutboxStatuses* statuses)
+{
+    ++inspections;
+    if(pins[0][1].presence!=StorageEvidenceFilePresence::kAbsent)return ESP_FAIL;
+    (*statuses)[0].held=(*statuses)[0].archive_matches=true;
+    return ESP_OK;
 }
 esp_err_t RecheckStorageEvidenceOnOwner(const StorageEvidenceIdentity& capture,
     const std::array<uint8_t,32>& transcript,const std::array<uint8_t,32>& manifest,bool (*)(void*),void*,int64_t)
@@ -145,6 +156,8 @@ int main(int argc,char** argv) {
         std::all_of(result.firmware_elf_sha256.begin(),result.firmware_elf_sha256.end(),[](uint8_t b){return b==0x33;});
     if ((result.identity_available && !pins_valid) || (error==ESP_OK && !pins_valid)) return 92;
     if ((mode=="mac-error" || mode=="app-error") && (result.identity_available || opens!=0)) return 93;
+    const bool inspected=error==ESP_OK&&result.commit_acknowledged&&result.logical_manifest_verified;
+    if(inspections!=unsigned(inspected)||(inspected&&(!result.outbox[0].held||result.outbox_inspection_error!=ESP_OK)))return 94;
     bool rechecked=false;
     if (mode=="logical-success" && error==ESP_OK && result.logical_manifest_verified) {
         const auto verify=[](const auto& receipt){

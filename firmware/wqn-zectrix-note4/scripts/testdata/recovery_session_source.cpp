@@ -90,6 +90,7 @@ namespace wqn::services {bool IsStorageServiceTask(){return owner;}}
 namespace wqn::runtime {
 bool HasActiveStorageTempFileLease(){return temp_lease;}
 bool HasActivePackStreamPath(){return pack_lease;}
+bool IsStorageEvidenceBootModeActive(){return recovery;}
 esp_err_t ReadStorageEvidenceBootContextOnOwner(StorageEvidenceBootContext* c){
  c->observed_generation=generation;c->preservation_only=preservation;
  return recovery?ESP_OK:ESP_ERR_INVALID_STATE;
@@ -115,7 +116,13 @@ extern "C" int __wrap_stat(const char* path,struct stat* status){
 }
 extern "C" int __wrap_open(const char* path,int flags,...){
  PortAllocations port;
- ++opens;Test(flags==O_RDONLY,"only read opens");Test(path==primary||path==backup,"only fixed primary/backup paths");
+ ++opens;Test(flags==O_RDONLY,"only read opens");
+ const std::string_view name(path);
+ bool journal_path=false;
+ for(const auto domain:kJournalDomains)
+    for(size_t role=0;role<kRecoveryJournalCopies;++role)
+        journal_path|=name==RecoveryJournalCopyPath(domain,static_cast<RecoveryJournalCopyRole>(role));
+ Test(path==primary||path==backup||journal_path,"only fixed session/journal paths");
  if(path==backup)++backup_opens;
  if(Inject(path)){
   if(fault=="open-error"){errno=EIO;return -1;}

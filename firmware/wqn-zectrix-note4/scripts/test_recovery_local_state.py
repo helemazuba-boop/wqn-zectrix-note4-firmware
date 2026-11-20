@@ -34,7 +34,7 @@ def transform(mutation,name,text):
  return text
 
 def local_ports(text):
- text=ports(text);old='||std::strcmp(path,"/storage/nout.bak")==0';assert text.count(old)==1
+ text=ports(text);old='||journal_path';assert text.count(old)==1
  return text.replace(old,old+'||std::strncmp(path,"/storage/wl",11)==0')
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('--mutation',choices=MUTATIONS);a=p.parse_args()
