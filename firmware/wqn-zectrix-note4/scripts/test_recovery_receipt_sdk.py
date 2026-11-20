@@ -146,7 +146,6 @@ esp_err_t Drain(Client* raw){
  struct{Client* value;}client{raw};
  HttpContext context;context.budget.deadline_us=clock_us+1000000;
  esp_err_t error=ESP_OK;
- auto fail=[](esp_err_t error){return error;};
  std::unique_ptr<char[]> body(new char[kMaxReceiptResponseBytes+1]);
  @@DRAIN@@
  Check(received==5&&std::string_view(body.get(),received)=="hello","production drain retains complete SDK-prefetched bytes");

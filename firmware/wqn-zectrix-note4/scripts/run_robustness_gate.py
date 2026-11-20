@@ -29,6 +29,13 @@ def cases():
     result = []
     result.append(Case('recovery_context_wire', 'R-08: bounded native SQL-origin context pages and receipt binding',
                        'runtime', ('test_recovery_context_wire.py',)))
+    result.append(Case('recovery_history_client', 'R-08: one recovery HTTPS context round with source and pairing checks',
+                       'runtime', ('test_recovery_receipts.py', '--history')))
+    for mutation in ('history-skip-recheck', 'history-skip-candidates'):
+        result.append(Case(f'recovery-{mutation}', 'R-08: complete pages and final pairing required',
+                           'controls', ('test_recovery_receipts.py', '--history', '--mutation', mutation),
+                           r'^FAIL recovery-history:',
+                           r'Recovery history client total: \d+ scenarios, \d+ checks, [1-9]\d* failures'))
     result.append(Case('recovery_word_traversal', 'R-08: full pinned universe/global duplicates/native segment order and immutable round bitmap before native replay',
                        'runtime', ('test_recovery_word_traversal.py',)))
     for mutation in ('skip-total','wrong-start','skip-item-order','skip-global-duplicates','raw-word-case','skip-sort-index',
