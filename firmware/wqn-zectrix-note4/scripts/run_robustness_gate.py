@@ -27,6 +27,8 @@ class Case:
 
 def cases():
     result = []
+    result.append(Case('recovery_context_wire', 'R-08: bounded native SQL-origin context pages and receipt binding',
+                       'runtime', ('test_recovery_context_wire.py',)))
     result.append(Case('recovery_word_traversal', 'R-08: full pinned universe/global duplicates/native segment order and immutable round bitmap before native replay',
                        'runtime', ('test_recovery_word_traversal.py',)))
     for mutation in ('skip-total','wrong-start','skip-item-order','skip-global-duplicates','raw-word-case','skip-sort-index',
