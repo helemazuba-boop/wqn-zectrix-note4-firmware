@@ -142,7 +142,13 @@ extern "C" DIR* __wrap_opendir(const char* path){++source_io;return __real_opend
 
 uint64_t Number(const uint8_t* p,size_t size){uint64_t n=0;for(size_t i=0;i<size;++i)n|=uint64_t(p[i])<<(8*i);return n;}
 std::ofstream output;
+bool manifest_expected=false, finish_seen=false, manifest_before_finish=false;
 bool Cancel(void*){return cancel;}
+esp_err_t ExpectManifest(const std::array<uint8_t,32>& digest,void*) {
+    if(finish_seen||manifest_expected||digest==std::array<uint8_t,32>{})return ESP_ERR_INVALID_STATE;
+    manifest_expected=true;
+    return ESP_OK;
+}
 esp_err_t Emit(const uint8_t* data,size_t size,void*) {
     const unsigned kind=data[4];
     if(scenario=="sink-error" && kind==3)return ESP_FAIL;
@@ -162,11 +168,56 @@ esp_err_t Emit(const uint8_t* data,size_t size,void*) {
         }
         if(scenario=="drift-context" && current_name=="cur_seq") {++generation;mutated=true;}
     }
-    if(scenario=="late-sink-error" && kind==5)return ESP_FAIL;
+    if(kind==5){
+        finish_seen=true;manifest_before_finish=manifest_expected;
+        if(scenario=="late-sink-error")return ESP_FAIL;
+    }
     return output.good()?ESP_OK:ESP_FAIL;
 }
 void Num(const char* key,nvs_type_t type,uint64_t n,size_t size) {
     Value v{type,{}};for(size_t i=0;i<size;++i)v.bytes.push_back(n>>(8*i));values[key]=v;
+}
+std::string HexDigest(const std::array<uint8_t,32>& value) {
+    std::string text;
+    constexpr char digits[]="0123456789abcdef";
+    for(uint8_t c:value){text+=digits[c>>4];text+=digits[c&15];}
+    return text;
+}
+
+bool RecheckCases(const wqn::runtime::StorageEvidenceIdentity& identity,
+    const wqn::runtime::StorageEvidenceSummary& summary)
+{
+    using namespace wqn::runtime;
+    const auto recheck=[&](const auto& capture,const auto& transcript,const auto& manifest){
+        return RecheckStorageEvidenceOnOwner(capture,transcript,manifest,Cancel,nullptr,500000000);
+    };
+    const auto verify=[&](){return recheck(identity,summary.transcript_sha256,summary.manifest_sha256);};
+    if(verify()!=ESP_OK)return false;
+    auto manifest=summary.manifest_sha256;manifest[0]^=1;
+    auto transcript=summary.transcript_sha256;transcript[0]^=1;
+    auto capture=identity;capture.capture_id[0]^=1;
+    if(recheck(identity,summary.transcript_sha256,manifest)!=ESP_ERR_INVALID_CRC||
+       recheck(identity,transcript,summary.manifest_sha256)!=ESP_ERR_INVALID_CRC||
+       recheck(capture,summary.transcript_sha256,summary.manifest_sha256)!=ESP_ERR_INVALID_CRC)return false;
+    for(const auto* filename:{"wout.v1","wout.bak"}){
+        std::fstream journal(root+"/"+filename,std::ios::in|std::ios::out|std::ios::binary);
+        const auto byte=journal.get();
+        if(byte<0)return false;
+        journal.seekp(0);journal.put(byte^1);journal.flush();
+        const auto shifted=verify();
+        journal.seekp(0);journal.put(byte);journal.flush();
+        if(!journal.good()||shifted!=ESP_ERR_INVALID_CRC)return false;
+    }
+    {
+        const auto path=root+"/wout.rec";
+        {std::ofstream copy(path);copy<<"opaque";}
+        const auto added=verify();
+        if(unlink(path.c_str())!=0||added!=ESP_ERR_INVALID_CRC)return false;
+    }
+    ++generation;
+    const auto drifted_context=verify();
+    --generation;
+    return drifted_context==ESP_ERR_INVALID_CRC&&verify()==ESP_OK;
 }
 int main(int argc,char** argv) {
     if(argc!=4)return 2;
@@ -200,7 +251,7 @@ int main(int argc,char** argv) {
     else if(scenario!="not-mode")wqn::runtime::EnterStorageEvidenceBootRecovery(ESP_ERR_INVALID_CRC,3);
     wqn::runtime::StorageEvidenceIdentity identity;
     identity.capture_id.fill(0x11);identity.mac.fill(0x22);identity.firmware_elf_sha256.fill(0x33);
-    wqn::runtime::StorageEvidenceSink sink{Emit,nullptr,Cancel,nullptr,500000000};
+    wqn::runtime::StorageEvidenceSink sink{Emit,nullptr,Cancel,nullptr,500000000,ExpectManifest};
     if(scenario=="deadline")sink.deadline_us=1;
     wqn::runtime::StorageEvidenceSummary summary;
     const int error=wqn::runtime::CaptureStorageEvidenceOnOwner(identity,sink,&summary);
@@ -210,12 +261,15 @@ int main(int argc,char** argv) {
         scenario=="temp-lease" || scenario=="pack-lease" || scenario=="cancel-early" || scenario=="deadline" ||
         scenario=="deadline-during-yield" || scenario=="cancel-during-yield";
     const bool expected=success?(error==ESP_OK && summary.capture_complete):(error!=ESP_OK && !summary.capture_complete);
+    const bool rechecked=scenario!="normal" || (summary.capture_complete&&RecheckCases(identity,summary));
     const bool readonly=write_opens==0 && forbidden_keys==0 && external_outputs==0 && allocations.empty();
     const bool no_early_io=!early || (source_io==0 && summary.frames==0);
-    const bool passed=expected && readonly && no_early_io;
+    const bool passed=expected && readonly && no_early_io && rechecked;
     std::printf("{\"passed\":%s,\"expected_outcome\":%s,\"readonly\":%s,\"early_no_io\":%s,"
-        "\"error\":%d,\"frames\":%u,\"entities\":%u,\"bytes\":%llu,\"complete\":%s,\"yields\":%d}\n",
+        "\"error\":%d,\"frames\":%u,\"entities\":%u,\"bytes\":%llu,\"complete\":%s,\"yields\":%d,"
+        "\"manifest_sha256\":\"%s\",\"transcript_sha256\":\"%s\",\"manifest_published_before_finish\":%s}\n",
         passed?"true":"false",expected?"true":"false",readonly?"true":"false",no_early_io?"true":"false",
-        error,summary.frames,summary.entities,(unsigned long long)summary.data_bytes,summary.capture_complete?"true":"false",yields);
+        error,summary.frames,summary.entities,(unsigned long long)summary.data_bytes,summary.capture_complete?"true":"false",yields,
+        HexDigest(summary.manifest_sha256).c_str(),HexDigest(summary.transcript_sha256).c_str(),manifest_before_finish?"true":"false");
     return passed?0:1;
 }

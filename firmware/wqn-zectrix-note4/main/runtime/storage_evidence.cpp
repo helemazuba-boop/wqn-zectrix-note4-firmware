@@ -46,6 +46,15 @@ public:
         if (!good_ || mbedtls_sha256_finish(&value_, internal.data()) != 0) return false;
         *out = internal; return true;
     }
+    bool Snapshot(std::array<uint8_t, 32>* out) const {
+        if (!good_) return false;
+        Hash copy;
+        mbedtls_sha256_clone(&copy.value_, &value_);
+        return copy.Finish(out);
+    }
+    bool Text(const char* value) {
+        return Add(reinterpret_cast<const uint8_t*>(value), std::strlen(value));
+    }
 private:
     mbedtls_sha256_context value_;
     bool good_ = false;
@@ -87,12 +96,7 @@ public:
         if (error != ESP_OK) return false;
         if (body.size > 512 || sequence_ == UINT32_MAX) { error = ESP_ERR_INVALID_SIZE; return false; }
         std::array<uint8_t, kStorageEvidenceMaxFrameBytes> frame{};
-        std::memcpy(frame.data(), "WQE1", 4);
-        frame[4] = static_cast<uint8_t>(kind);
-        frame[5] = body.size & 255;
-        frame[6] = body.size >> 8;
-        for (size_t i = 0; i < 4; ++i) frame[7 + i] = static_cast<uint8_t>(sequence_ >> (8 * i));
-        std::memcpy(frame.data() + 11, body.value.data(), body.size);
+        Encode(kind, body, frame);
         if (kind != Kind::kFinish && !hash_.Add(frame.data(), 11 + body.size)) {
             error = ESP_FAIL; return false;
         }
@@ -110,9 +114,22 @@ public:
         summary_->data_bytes += size;
         return true;
     }
-    bool Digest(std::array<uint8_t, 32>* out) { return hash_.Finish(out); }
+    bool Digest(std::array<uint8_t, 32>* out) { return hash_.Snapshot(out); }
+    bool WireDigest(const Bytes& finish, std::array<uint8_t, 32>* out) {
+        std::array<uint8_t, kStorageEvidenceMaxFrameBytes> frame{};
+        Encode(Kind::kFinish, finish, frame);
+        return hash_.Add(frame.data(), 11 + finish.size) && hash_.Finish(out);
+    }
     esp_err_t error = ESP_OK;
 private:
+    void Encode(Kind kind,const Bytes& body,std::array<uint8_t,kStorageEvidenceMaxFrameBytes>& frame) const {
+        std::memcpy(frame.data(), "WQE1", 4);
+        frame[4] = static_cast<uint8_t>(kind);
+        frame[5] = body.size & 255;
+        frame[6] = body.size >> 8;
+        for (size_t i = 0; i < 4; ++i) frame[7 + i] = static_cast<uint8_t>(sequence_ >> (8 * i));
+        std::memcpy(frame.data() + 11, body.value.data(), body.size);
+    }
     const StorageEvidenceSink& sink_;
     StorageEvidenceSummary* summary_;
     Hash hash_;
@@ -342,6 +359,73 @@ struct NvsHandle { nvs_handle_t value = 0; ~NvsHandle() { if (value != 0) nvs_cl
 template <size_t N> bool Nonzero(const std::array<uint8_t, N>& value) {
     return std::any_of(value.begin(), value.end(), [](uint8_t c) { return c != 0; });
 }
+void Hex(const void* input,size_t size,char* output) {
+    constexpr char digits[]="0123456789abcdef";
+    const auto* bytes=static_cast<const uint8_t*>(input);
+    for(size_t i=0;i<size;++i){
+        output[i*2]=digits[bytes[i]>>4];
+        output[i*2+1]=digits[bytes[i]&15];
+    }
+    output[size*2]=0;
+}
+bool ManifestRow(Hash& hash,const Entry& row,uint16_t id,unsigned domain) {
+    char name[kName*2],digest[65],text[384];
+    Hex(row.name,std::strlen(row.name),name);Hex(row.hash.data(),row.hash.size(),digest);
+    const auto n=std::snprintf(text,sizeof(text),
+        "%s{\"captured_bytes\":%llu,\"declared_bytes\":%llu,\"domain\":%u,\"error\":0,\"id\":%u,"
+        "\"name_hex\":\"%s\",\"nvs_type\":%u,\"presence\":%u,\"sha256\":\"%s\"}",
+        id==1?"":",",static_cast<unsigned long long>(row.captured),static_cast<unsigned long long>(row.size),
+        domain,static_cast<unsigned>(id),name,static_cast<unsigned>(row.type),static_cast<unsigned>(row.presence),digest);
+    return n>0&&static_cast<size_t>(n)<sizeof(text)&&hash.Text(text);
+}
+// The complete logical manifest is specified by storage_evidence_receive.py.
+// Hash its canonical sorted-key, compact JSON in emission order. File names,
+// IDs and digests are hex strings so no locale or JSON escaping is involved.
+esp_err_t ManifestDigest(Writer& writer,const StorageEvidenceIdentity& identity,
+    const StorageEvidenceBootContext& boot,uint32_t generation,bool ready,bool namespace_found,
+    const Inventory& files,const std::array<Entry,kNvsCount>& nvs,
+    const std::array<uint8_t,32>& wire_sha,StorageEvidenceSummary* summary)
+{
+    Hash hash;
+    char text[512];
+    int n=std::snprintf(text,sizeof(text),
+        "{\"capture_complete\":true,\"complete_device_backup\":false,\"data_bytes\":%llu,\"entities\":[",
+        static_cast<unsigned long long>(summary->data_bytes));
+    if(n<=0||static_cast<size_t>(n)>=sizeof(text)||!hash.Text(text))return ESP_FAIL;
+    uint16_t id=0;
+    const auto append_rows=[&](const Entry* rows,size_t count,unsigned domain) -> esp_err_t {
+        for(size_t i=0;i<count;++i){
+            const auto status=writer.Poll();
+            if(status!=ESP_OK)return status;
+            if(!ManifestRow(hash,rows[i],++id,domain))return ESP_FAIL;
+        }
+        return ESP_OK;
+    };
+    auto error=append_rows(files.rows,files.size,0);
+    if(error!=ESP_OK)return error;
+    error=append_rows(nvs.data(),nvs.size(),1);
+    if(error!=ESP_OK)return error;
+
+    char capture[33],mac[13],elf[65],transcript[65],wire[65];
+    Hex(identity.capture_id.data(),identity.capture_id.size(),capture);
+    Hex(identity.mac.data(),identity.mac.size(),mac);
+    Hex(identity.firmware_elf_sha256.data(),identity.firmware_elf_sha256.size(),elf);
+    Hex(summary->transcript_sha256.data(),summary->transcript_sha256.size(),transcript);
+    Hex(wire_sha.data(),wire_sha.size(),wire);
+    n=std::snprintf(text,sizeof(text),
+        "],\"format\":\"wqn-logical-storage-evidence-v1\",\"frames\":%u,\"identity\":{\"boot_error\":%d,"
+        "\"cached_scope_generation\":%u,\"capture_id\":\"%s\",\"firmware_elf_sha256\":\"%s\",\"mac\":\"%s\","
+        "\"namespace_error\":0,\"namespace_found\":%s,\"observed_schema_generation\":%u,\"scope_ready\":%s},",
+        static_cast<unsigned>(summary->frames+1),static_cast<int>(boot.error),static_cast<unsigned>(generation),
+        capture,elf,mac,namespace_found?"true":"false",static_cast<unsigned>(boot.observed_generation),ready?"true":"false");
+    if(n<=0||static_cast<size_t>(n)>=sizeof(text)||!hash.Text(text))return ESP_FAIL;
+    if(!hash.Text("\"identity_authenticated\":false,\"identity_binding\":"
+        "\"operator-pinned capture ID, MAC and firmware ELF hash; not remote attestation\","
+        "\"installation_ready\":false,\"repair_authorized\":false,\"transcript_sha256\":\"")||
+        !hash.Text(transcript)||!hash.Text("\",\"wire_sha256\":\"")||!hash.Text(wire)||!hash.Text("\"}\n")||
+        !hash.Finish(&summary->manifest_sha256))return ESP_FAIL;
+    return writer.Poll();
+}
 }  // namespace
 
 esp_err_t CaptureStorageEvidenceOnOwner(const StorageEvidenceIdentity& identity,
@@ -441,9 +525,39 @@ esp_err_t CaptureStorageEvidenceOnOwner(const StorageEvidenceIdentity& identity,
     finish.U(static_cast<uint32_t>(first_error), 4);
     finish.Raw(summary->transcript_sha256.data(), 32);
     finish.U(unchanged, 1); finish.U(first_error == ESP_OK && unchanged, 1);
+    if(first_error==ESP_OK&&unchanged){
+        std::array<uint8_t,32> wire_sha{};
+        if(!writer.WireDigest(finish,&wire_sha))return fail(ESP_FAIL);
+        result=ManifestDigest(writer,identity,boot,cached_generation,scope_ready,namespace_status==ESP_OK,
+            before,saved_nvs,wire_sha,summary);
+        if(result!=ESP_OK)return fail(result);
+        if(sink.expect_manifest){
+            result=sink.expect_manifest(summary->manifest_sha256,sink.context);
+            if(result!=ESP_OK)return fail(result);
+        }
+    }
     if (!writer.Send(Kind::kFinish, finish)) return fail(writer.error);
     summary->capture_complete = first_error == ESP_OK && unchanged;
     summary->error = first_error;
     return first_error;
+}
+
+esp_err_t RecheckStorageEvidenceOnOwner(const StorageEvidenceIdentity& identity,
+    const std::array<uint8_t,32>& transcript_sha256,const std::array<uint8_t,32>& manifest_sha256,
+    bool (*cancelled)(void*),void* context,int64_t deadline_us)
+{
+    const auto capture=identity;
+    const auto expected_transcript=transcript_sha256;
+    const auto expected_manifest=manifest_sha256;
+    if(!Nonzero(expected_transcript)||!Nonzero(expected_manifest))return ESP_ERR_INVALID_ARG;
+    const StorageEvidenceSink sink{
+        [](const uint8_t*,size_t,void*) -> esp_err_t {return ESP_OK;},
+        nullptr,cancelled,context,deadline_us};
+    StorageEvidenceSummary summary;
+    const auto error=CaptureStorageEvidenceOnOwner(capture,sink,&summary);
+    if(error!=ESP_OK)return error;
+    if(!summary.capture_complete)return ESP_ERR_INVALID_STATE;
+    return summary.transcript_sha256==expected_transcript&&summary.manifest_sha256==expected_manifest
+        ? ESP_OK : ESP_ERR_INVALID_CRC;
 }
 }  // namespace wqn::runtime

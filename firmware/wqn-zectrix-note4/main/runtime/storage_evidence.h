@@ -31,6 +31,9 @@ struct StorageEvidenceSink {
     // Cooperative absolute deadline: checked between reads/frames. It cannot
     // bound a VFS/NVS call or a blocking sink. Transport must enforce its budget.
     int64_t deadline_us = 0;
+    // On a complete logical source, publish the device-computed manifest
+    // digest before emitting the final frame which solicits the USB commit.
+    esp_err_t (*expect_manifest)(const std::array<uint8_t,32>&, void*) = nullptr;
 };
 
 struct StorageEvidenceSummary {
@@ -40,6 +43,7 @@ struct StorageEvidenceSummary {
     uint64_t data_bytes = 0;
     bool capture_complete = false;  // Not transport ACK, identity or repair authority.
     std::array<uint8_t, 32> transcript_sha256{};
+    std::array<uint8_t, 32> manifest_sha256{}; // Canonical logical manifest, only for a complete source.
 };
 
 struct StorageEvidenceBootContext {
@@ -70,5 +74,11 @@ bool IsStorageEvidenceBootModeActive();
 // No serial/UI/network trigger is installed by this API.
 esp_err_t CaptureStorageEvidenceOnOwner(const StorageEvidenceIdentity& identity,
     const StorageEvidenceSink& sink, StorageEvidenceSummary* summary);
+
+// Repeat exactly the complete logical capture against trusted receipt pins.
+// Retains no file payload and emits no USB frames. Same owner/budget rules.
+esp_err_t RecheckStorageEvidenceOnOwner(const StorageEvidenceIdentity&,
+    const std::array<uint8_t,32>& transcript_sha256,const std::array<uint8_t,32>& manifest_sha256,
+    bool (*cancelled)(void*),void* context,int64_t deadline_us);
 
 }  // namespace wqn::runtime

@@ -39,11 +39,13 @@ esp_err_t nvs_get_str(nvs_handle_t,const char*,char*,size_t*);
 esp_err_t nvs_get_blob(nvs_handle_t,const char*,void*,size_t*);
 '''
 SHA = r'''#pragma once
+#include <cstdlib>
 #include <openssl/evp.h>
 void Destination(const void*);
 struct mbedtls_sha256_context {EVP_MD_CTX* p=nullptr;};
 inline void mbedtls_sha256_init(mbedtls_sha256_context* c){c->p=EVP_MD_CTX_new();}
 inline void mbedtls_sha256_free(mbedtls_sha256_context* c){EVP_MD_CTX_free(c->p);}
+inline void mbedtls_sha256_clone(mbedtls_sha256_context* dest,const mbedtls_sha256_context* src){if(EVP_MD_CTX_copy_ex(dest->p,src->p)!=1)std::abort();}
 inline int mbedtls_sha256_starts(mbedtls_sha256_context* c,int){return c->p&&EVP_DigestInit_ex(c->p,EVP_sha256(),nullptr)==1?0:-1;}
 inline int mbedtls_sha256_update(mbedtls_sha256_context* c,const unsigned char* p,size_t n){return EVP_DigestUpdate(c->p,p,n)==1?0:-1;}
 inline int mbedtls_sha256_finish(mbedtls_sha256_context* c,unsigned char* p){Destination(p);unsigned n=0;return EVP_DigestFinal_ex(c->p,p,&n)==1&&n==32?0:-1;}
@@ -52,7 +54,7 @@ inline int mbedtls_sha256_finish(mbedtls_sha256_context* c,unsigned char* p){Des
 
 def build(root, directory, mutation):
     headers = {
-        'esp_err.h': ERR + '\nconstexpr int ESP_ERR_TIMEOUT=263, ESP_ERR_NOT_SUPPORTED=262;\n',
+        'esp_err.h': ERR + '\nconstexpr int ESP_ERR_TIMEOUT=263;\n',
         'nvs.h': NVS,
         'esp_heap_caps.h': '#pragma once\n#include <cstddef>\nconstexpr unsigned MALLOC_CAP_INTERNAL=1,MALLOC_CAP_SPIRAM=2,MALLOC_CAP_8BIT=4;\nvoid* heap_caps_malloc(size_t,unsigned);void* heap_caps_calloc(size_t,size_t,unsigned);void heap_caps_free(void*);\n',
         'esp_spiffs.h': '#pragma once\nbool esp_spiffs_mounted(const char*);\n',
@@ -107,7 +109,7 @@ def native_case(binary, directory, name, save, problem_expected=True):
     path.mkdir()
     storage = path / 'storage'
     storage.mkdir()
-    initial = {'wout.v1': b'\xaa' * 200, 'nout.v1': b'\xbb' * 206,
+    initial = {'wout.v1': b'\xaa' * 200, 'wout.bak': b'\x81' * 200, 'nout.v1': b'\xbb' * 206,
         'wsq.cur': b'\x01' * 52, 'wl-future.bad': b'opaque\x00\xff',
         'wp_manifest.json': b'corrupt manifest bytes', 'wp_test.wqwp': b'PACK\x00\xff',
         'np_manifest.json': b'', 'credential.txt': b'DO_NOT_EXPORT_CREDENTIAL',
@@ -115,6 +117,8 @@ def native_case(binary, directory, name, save, problem_expected=True):
         'welig.bak': b'previous personal cache',
         'we00112233445566778899aabb.v1': b'round eligibility\x00\x81',
         'we-future.bad': b'opaque future cache\xff'}
+    prefix = 'we-"é-'
+    initial[prefix + 'a' * (63-len(prefix.encode()))] = b'opaque maximum-length name'
     problem_names = ['po_outbox.jsonl', 'po_outbox.tmp', 'po_outbox.bak', 'po_rejected.jsonl', 'po_parked.jsonl']
     problem_names += [f'po_outbox.jsonl.raw{i}{suffix}' for i in range(4) for suffix in ('', '.tmp')]
     initial.update({name: b'PROBLEM\x00\xff\r\n'+name.encode() for name in problem_names})
@@ -158,6 +162,9 @@ def native_case(binary, directory, name, save, problem_expected=True):
     good = good and b'DO_NOT_GLOB_PROBLEM_PREFIX' not in stream.read_bytes()
     if received:
         manifest = json.loads((path / 'received/manifest.json').read_text())
+        good = good and report['manifest_sha256'] == receipt['manifest_sha256']
+        good = good and report['transcript_sha256'] == manifest['transcript_sha256']
+        good = good and report['manifest_published_before_finish']
         good = good and not manifest['repair_authorized'] and not manifest['identity_authenticated']
         good = good and not (path / 'received/.incomplete').exists()
         if name == 'normal':

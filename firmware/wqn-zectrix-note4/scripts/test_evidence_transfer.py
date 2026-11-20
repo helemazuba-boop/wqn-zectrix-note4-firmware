@@ -23,7 +23,7 @@ PINS = ('11'*16, '22'*6, '33'*32)
 
 def build(root, directory, mutation):
     headers = {
-        'esp_err.h': ERR+'\nconstexpr int ESP_ERR_TIMEOUT=263, ESP_ERR_NOT_SUPPORTED=262;\n',
+        'esp_err.h': ERR+'\nconstexpr int ESP_ERR_TIMEOUT=263;\n',
         'esp_timer.h': '#pragma once\n#include <cstdint>\nint64_t esp_timer_get_time();\n',
         'esp_flash.h': '#pragma once\n#include <cstdint>\n#include "esp_err.h"\nstruct esp_flash_t {};\nesp_err_t esp_flash_get_size(esp_flash_t*,uint32_t*);\nesp_err_t esp_flash_get_physical_size(esp_flash_t*,uint32_t*);\nesp_err_t esp_flash_read(esp_flash_t*,void*,uint32_t,uint32_t);\n',
         'esp_flash_encrypt.h': '#pragma once\nbool esp_flash_encryption_enabled();\n',
@@ -45,6 +45,9 @@ def build(root, directory, mutation):
             'allow-nul': ("if (c == '\\0') overflow = true;", 'if (false) overflow = true;'),
             'skip-ready': ('if (std::strcmp(line_, expected) == 0) return result_.error = ESP_OK;',
                            'return result_.error = ESP_OK;'),
+            'skip-logical-manifest': (
+                "if (kind_=='L' && (!pending_source_complete_ || expected_logical_manifest_!=received_manifest ||",
+                "if (false && kind_=='L' && (!pending_source_complete_ || expected_logical_manifest_!=received_manifest ||"),
         }[mutation]
         if source.count(old) != 1: raise RuntimeError('transport mutation boundary drift')
         source = source.replace(old, new)
@@ -97,13 +100,17 @@ class FaultLines(ProcessLines):
             fields = data.split(); fields[4] = b'44'*32; data = b' '.join(fields)+b'\n'
         if self.fault == 'drop-final' and not self.changed and data.startswith(b'WQNT1 C '):
             self.changed = True; return
+        if self.fault == 'wrong-manifest' and data.startswith(b'WQNT1 C '):
+            fields = data.split(); fields[5] = b'44'*32; data = b' '.join(fields)+b'\n'
         if self.fault == 'drop-all-acks' and data.startswith((b'WQNT1 A ', b'WQNT1 C ')): return
         super().write(data)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--mutation', choices=('trust-ack', 'skip-ready', 'allow-manual-logical', 'allow-nul'))
+    parser.add_argument('--mutation', choices=('trust-ack', 'skip-ready', 'allow-manual-logical', 'allow-nul',
+        'skip-logical-manifest'))
+    parser.add_argument('--logical-only', action='store_true')
     args = parser.parse_args()
     checks = failures = 0
     def check(good, name):
@@ -117,9 +124,12 @@ def main():
         logical_binary = build_logical(root, logical_build, None)
         logical_good, logical_wire = native_case(logical_binary, logical_build, 'normal', None)
         check(logical_good, 'production logical collector fixture')
+        logical_manifest = hashlib.sha256((logical_wire.parent/'received/manifest.json').read_bytes()).hexdigest()
         for name, mode, fault in (
             ('normal', 'normal', ''), ('final-retry', 'final-retry', 'drop-final'),
-            ('logical-success', 'logical-success', ''), ('manual-raw', 'manual-raw', ''),
+            ('logical-success', 'logical-success', ''),
+            ('logical-wrong-manifest', 'logical-success', 'wrong-manifest'),
+            ('logical-unbound', 'logical-unbound', ''), ('manual-raw', 'manual-raw', ''),
             ('manual-error', 'manual-error', ''), ('manual-logical', 'manual-logical', ''), ('partial', 'partial', ''), ('large', 'large', ''),
             ('drop-ack', 'normal', 'drop-ack'), ('corrupt', 'normal', 'corrupt'),
             ('drop-data', 'normal', 'drop-data'), ('wrong-ack', 'timeout-ack', 'wrong-ack'),
@@ -136,7 +146,9 @@ def main():
             ('invalid-kind', 'invalid-kind', ''), ('expired', 'expired', ''),
             ('cancel-early', 'cancel-early', ''), ('logical', 'logical', ''),
         ):
-            process = subprocess.Popen([str(binary), mode, str(logical_wire)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            if args.logical_only and not name.startswith('logical'):
+                continue
+            process = subprocess.Popen([str(binary), mode, str(logical_wire), logical_manifest], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, bufsize=0)
             io = FaultLines(process, fault)
             session = Session(directory/name, PINS[1], PINS[2], 'L' if mode.startswith('logical') or mode == 'manual-logical' else 'R', True)
@@ -159,6 +171,10 @@ def main():
             committed = success or name in ('late-fail', 'source-error')
             check((state['error'] == 0) == success, name+' device result')
             check(state['ack'] == committed and state['leaks'] == 0, name+' commit/heap')
+            check(state['manifest_verified'] == (name == 'logical-success'), name+' bound logical manifest outcome')
+            if name in ('logical-wrong-manifest', 'logical-unbound'):
+                check(not state['complete'] and session.committed and not session.confirmed,
+                    name+' rejects final ACK but preserves host evidence')
             if committed or name == 'nul-final':
                 check(answer is not None and answer['source_complete'] == (name != 'source-error'), name+' host durable result')
                 if answer is None:
@@ -168,6 +184,7 @@ def main():
                     receipt = logical.verify_bundle(session.evidence, answer['manifest_sha256'])
                     check((session.evidence/'wire.bin').read_bytes() == logical_wire.read_bytes(), 'logical transcript exact')
                     check(not receipt['repair_authorized'] and answer['device_received_commit_ack'], 'logical durable delivery/authority')
+                    check(state['rechecked'], 'logical receipt usable only for the same device and capture')
                     continue
                 receipt = raw.verify_bundle(session.evidence, answer['manifest_sha256'], True)
                 image = (session.evidence/'main-flash.bin').read_bytes()
@@ -189,7 +206,7 @@ def main():
             if name in ('wrong-ack', 'no-ack', 'nul-ack'):
                 check(state['bytes'] == 0, name+' invalid ACK cannot advance progress')
         # Host durability failures must prevent both group and final ACKs.
-        for failure in ('checkpoint', 'verify', 'delivery-sync'):
+        for failure in (() if args.logical_only else ('checkpoint', 'verify', 'delivery-sync')):
             process = subprocess.Popen([str(binary), 'normal'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
             io = FaultLines(process, ''); session = Session(directory/('fault-'+failure), PINS[1], PINS[2], 'R', True)
             written = []; original = io.write

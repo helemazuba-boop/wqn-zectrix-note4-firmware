@@ -27,6 +27,12 @@ class Case:
 
 def cases():
     result = []
+    result.append(Case('logical_manifest_binding', 'R-08: device-computed logical export manifest and repeated source binding',
+                       'runtime', ('test_evidence_transfer.py', '--logical-only')))
+    result.append(Case('logical-manifest-skip-binding', 'R-08: USB commit ACK requires a device-matching logical manifest',
+                       'controls', ('test_evidence_transfer.py', '--logical-only', '--mutation', 'skip-logical-manifest'),
+                       r'^FAIL transfer: logical-',
+                       r'Evidence transfer: \d+ checks, [1-9]\d* failures'))
     result.append(Case('recovery_context_wire', 'R-08: bounded native SQL-origin context pages and receipt binding',
                        'runtime', ('test_recovery_context_wire.py',)))
     result.append(Case('recovery_history_client', 'R-08: one recovery HTTPS context round with source and pairing checks',

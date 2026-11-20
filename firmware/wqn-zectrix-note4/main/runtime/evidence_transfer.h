@@ -14,6 +14,7 @@ struct EvidenceTransferResult {
     uint32_t persisted_frames = 0, persisted_data_bytes = 0;
     bool commit_acknowledged = false;
     bool source_complete_reported = false;
+    bool logical_manifest_verified = false;
     std::array<uint8_t, 32> manifest_sha256{};
 };
 // A single owner owns the whole synchronous session. Keep this 11 KiB object
@@ -22,6 +23,7 @@ class EvidenceTransfer {
 public:
     esp_err_t Begin(const EvidenceTransferIo&, const StorageEvidenceIdentity&, char kind,
                     bool (*cancelled)(void*), void*, int64_t deadline_us);
+    esp_err_t ExpectLogicalManifest(const std::array<uint8_t,32>&);
     esp_err_t Emit(const uint8_t*, size_t);
     void Abort(esp_err_t error);
     const EvidenceTransferResult& result() const { return result_; }
@@ -41,6 +43,7 @@ private:
     std::array<uint16_t, 16> sizes_{};
     uint32_t next_ = 0, count_ = 0, pending_data_bytes_ = 0;
     bool pending_source_complete_ = false;
+    std::array<uint8_t,32> expected_logical_manifest_{};
     char line_[1024]{};
     uint8_t input_[128]{};
     size_t input_at_ = 0, input_size_ = 0;

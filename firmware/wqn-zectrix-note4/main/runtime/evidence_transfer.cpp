@@ -75,6 +75,7 @@ esp_err_t EvidenceTransfer::Begin(const EvidenceTransferIo& io, const StorageEvi
     char kind, bool (*cancelled)(void*), void* context, int64_t deadline)
 {
     result_ = {}; count_ = next_ = pending_data_bytes_ = 0; input_at_ = input_size_ = 0;
+    expected_logical_manifest_ = {};
     pending_source_complete_ = false;
     io_ = io; cancelled_ = cancelled; cancel_context_ = context; deadline_ = deadline; kind_ = kind; last_yield_ = esp_timer_get_time();
     if (io.open == nullptr || io.read == nullptr || io.write == nullptr || (kind != 'R' && kind != 'L'))
@@ -98,6 +99,15 @@ esp_err_t EvidenceTransfer::Begin(const EvidenceTransferIo& io, const StorageEvi
         if (error != ESP_ERR_TIMEOUT) break;
     }
     return result_.error = error;
+}
+esp_err_t EvidenceTransfer::ExpectLogicalManifest(const std::array<uint8_t,32>& digest)
+{
+    const std::array<uint8_t,32> empty{};
+    if(kind_!='L'||result_.error!=ESP_OK||result_.commit_acknowledged||expected_logical_manifest_!=empty)
+        return ESP_ERR_INVALID_STATE;
+    if(digest==empty)return ESP_ERR_INVALID_ARG;
+    expected_logical_manifest_=digest;
+    return ESP_OK;
 }
 esp_err_t EvidenceTransfer::Emit(const uint8_t* data, size_t size)
 {
@@ -154,8 +164,13 @@ esp_err_t EvidenceTransfer::Flush(bool final)
                 result_.persisted_frames = next_; result_.persisted_data_bytes += pending_data_bytes_;
                 count_ = pending_data_bytes_ = 0; return ESP_OK;
             }
+            std::array<uint8_t,32> received_manifest{};
             if (final && std::strncmp(line_, expected, prefix) == 0 && line_[prefix] == ' ' &&
-                Unhex(line_+prefix+1, result_.manifest_sha256.data(), 32)) {
+                Unhex(line_+prefix+1, received_manifest.data(), 32)) {
+                if (kind_=='L' && (!pending_source_complete_ || expected_logical_manifest_!=received_manifest ||
+                    expected_logical_manifest_==std::array<uint8_t,32>{})) return ESP_ERR_INVALID_RESPONSE;
+                result_.manifest_sha256=received_manifest;
+                result_.logical_manifest_verified=kind_=='L';
                 result_.persisted_frames = next_; result_.persisted_data_bytes += pending_data_bytes_;
                 count_ = pending_data_bytes_ = 0; result_.commit_acknowledged = true;
                 result_.source_complete_reported = pending_source_complete_;

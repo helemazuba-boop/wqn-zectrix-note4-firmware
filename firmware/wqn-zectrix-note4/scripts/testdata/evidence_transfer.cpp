@@ -17,6 +17,7 @@ std::string mode;
 unsigned reads=0, opens=0, allocations=0, progress_bytes=0, yields=0;
 size_t flash_size=32769;
 std::string logical_wire;
+std::array<uint8_t,32> logical_manifest{},logical_transcript{};
 bool owner=true;
 // Owner-thread-only clock fault: expire after a complete bad control line
 // when parsing has not resumed output, instead of racing host fsync latency.
@@ -43,16 +44,33 @@ bool HasActivePackStreamPath() { return false; }
 // Logical collector has separate full production coverage. This fixture tests
 // its worker dispatch refusal; transport success below exercises real raw code.
 esp_err_t CaptureStorageEvidenceOnOwner(const StorageEvidenceIdentity&, const StorageEvidenceSink& sink, StorageEvidenceSummary* summary) {
-    if (mode!="logical-success") return ESP_ERR_NOT_SUPPORTED;
+    if (mode!="logical-success"&&mode!="logical-unbound") return ESP_ERR_NOT_SUPPORTED;
     std::ifstream input(logical_wire,std::ios::binary);
     uint8_t frame[kStorageEvidenceMaxFrameBytes];
     while (input.read(reinterpret_cast<char*>(frame),11)) {
         const unsigned length=frame[5] | (unsigned(frame[6])<<8);
         if (length+11>sizeof(frame) || !input.read(reinterpret_cast<char*>(frame+11),length)) return ESP_FAIL;
+        if(frame[4]==5){
+            if(length!=48||!sink.expect_manifest)return ESP_ERR_INVALID_RESPONSE;
+            std::copy_n(frame+25,logical_transcript.size(),logical_transcript.begin());
+            summary->transcript_sha256=logical_transcript;
+            summary->manifest_sha256=logical_manifest;
+            if(mode!="logical-unbound"){
+                const auto ready=sink.expect_manifest(logical_manifest,sink.context);
+                if(ready!=ESP_OK)return ready;
+            }
+        }
         const int error=sink.emit(frame,length+11,sink.context);
         if (error!=ESP_OK) return error;
     }
     summary->capture_complete=true; return ESP_OK;
+}
+esp_err_t RecheckStorageEvidenceOnOwner(const StorageEvidenceIdentity& capture,
+    const std::array<uint8_t,32>& transcript,const std::array<uint8_t,32>& manifest,bool (*)(void*),void*,int64_t)
+{
+    if(capture.capture_id.front()!=0x11||capture.mac.front()!=0x22||capture.firmware_elf_sha256.front()!=0x33||
+        transcript!=logical_transcript||manifest!=logical_manifest)return ESP_ERR_INVALID_CRC;
+    return ESP_OK;
 }
 }
 namespace wqn::recovery_usb {
@@ -100,8 +118,15 @@ esp_err_t esp_flash_read(esp_flash_t*,void* data,uint32_t address,uint32_t size)
 bool Cancel(void*) { return mode=="cancel-early"; }
 void Progress(uint32_t bytes,void*) { if (bytes<progress_bytes) std::abort(); progress_bytes=bytes; }
 int main(int argc,char** argv) {
-    if (argc<2 || argc>3) return 2;
-    if (argc==3) logical_wire=argv[2];
+    if (argc<2 || argc>4) return 2;
+    if (argc>=3) logical_wire=argv[2];
+    if(argc==4){
+        if(std::strlen(argv[3])!=64)return 2;
+        for(size_t i=0;i<logical_manifest.size();++i){
+            const char byte[]={argv[3][i*2],argv[3][i*2+1],0};
+            logical_manifest[i]=std::strtoul(byte,nullptr,16);
+        }
+    }
     mode=argv[1]; if (mode=="large") flash_size=1024*1024;
     owner=mode!="off-owner";
     if (mode.rfind("manual-",0)==0) {
@@ -110,7 +135,7 @@ int main(int argc,char** argv) {
     } else if (mode!="not-mode") wqn::runtime::EnterStorageEvidenceBootRecovery(ESP_ERR_INVALID_CRC,3);
     wqn::services::StorageRecoveryExportResult result;
     const auto kind=mode=="invalid-kind" ? static_cast<wqn::services::StorageRecoveryExportKind>(99) :
-        (mode=="logical" || mode=="logical-success" || mode=="manual-logical") ? wqn::services::StorageRecoveryExportKind::kLogical : wqn::services::StorageRecoveryExportKind::kRaw;
+        (mode.rfind("logical",0)==0 || mode=="manual-logical") ? wqn::services::StorageRecoveryExportKind::kLogical : wqn::services::StorageRecoveryExportKind::kRaw;
     const int64_t budget=mode=="final-retry" ? 1500000000LL : (mode=="no-ready" || mode=="zero-write") ? 200000 : mode=="timeout-ack" ? 350000 : 15000000;
     const int error=wqn::services::RunStorageRecoveryExportOnOwner(kind,Cancel,nullptr,
         mode=="expired" ? 1 : esp_timer_get_time()+budget,Progress,&result);
@@ -120,7 +145,18 @@ int main(int argc,char** argv) {
         std::all_of(result.firmware_elf_sha256.begin(),result.firmware_elf_sha256.end(),[](uint8_t b){return b==0x33;});
     if ((result.identity_available && !pins_valid) || (error==ESP_OK && !pins_valid)) return 92;
     if ((mode=="mac-error" || mode=="app-error") && (result.identity_available || opens!=0)) return 93;
-    std::fprintf(stderr,"{\"error\":%d,\"source_error\":%d,\"transfer_error\":%d,\"ack\":%s,\"complete\":%s,\"reads\":%u,\"opens\":%u,\"leaks\":%u,\"bytes\":%u,\"progress\":%u,\"yields\":%u}\n",
-        error,result.source_error,result.transfer_error,result.commit_acknowledged ? "true":"false",result.source_complete ? "true":"false",reads,opens,allocations,result.persisted_data_bytes,progress_bytes,yields);
+    bool rechecked=false;
+    if (mode=="logical-success" && error==ESP_OK && result.logical_manifest_verified) {
+        const auto verify=[](const auto& receipt){
+            return wqn::services::RecheckStorageRecoveryExportOnOwner(receipt,Cancel,nullptr,esp_timer_get_time()+1000000);
+        };
+        rechecked=verify(result)==ESP_OK;
+        auto wrong=result;wrong.mac[0]^=1;rechecked=rechecked&&verify(wrong)==ESP_ERR_INVALID_STATE;
+        wrong=result;wrong.firmware_elf_sha256[0]^=1;rechecked=rechecked&&verify(wrong)==ESP_ERR_INVALID_STATE;
+        wrong=result;wrong.logical_manifest_verified=false;rechecked=rechecked&&verify(wrong)==ESP_ERR_INVALID_STATE;
+    }
+    std::fprintf(stderr,"{\"error\":%d,\"source_error\":%d,\"transfer_error\":%d,\"ack\":%s,\"complete\":%s,\"reads\":%u,\"opens\":%u,\"leaks\":%u,\"bytes\":%u,\"progress\":%u,\"yields\":%u,\"manifest_verified\":%s,\"rechecked\":%s}\n",
+        error,result.source_error,result.transfer_error,result.commit_acknowledged ? "true":"false",result.source_complete ? "true":"false",reads,opens,allocations,result.persisted_data_bytes,progress_bytes,yields,
+        result.logical_manifest_verified?"true":"false",rechecked?"true":"false");
     return 0;
 }
