@@ -44,7 +44,7 @@ enum class Fault {
     kReceiptTime, kReceiptSequence, kReceiptAction, kIncomplete, kCancelled, kTimeout,
     kRecheckDrift, kRecheckUnproven, kFingerprint, kLateCancel,
     kCandidatePrefix, kCandidateSpoolDrift, kCandidateOtherExport, kCandidateCheckpoint, kCandidateMetadata,
-    kBatchUnknownAck, kBatchSecondReceiptMissing, kBatchOriginalDrift, kBatchStageDrift, kBatchCancel,
+    kBatchUnknownAck, kBatchSecondReceiptMissing, kBatchOriginalDrift, kBatchStageDrift, kBatchCancel, kBatchNoMemory,
 };
 
 unsigned checks=0, failures=0, cases=0;
@@ -229,6 +229,7 @@ esp_err_t Originals(const RecoveryNativeStateRequest& request, const RecoverySes
 int64_t esp_timer_get_time() { return now; }
 void* heap_caps_malloc(size_t bytes, unsigned caps) {
     CHECK(caps == 3);
+    if (fault==Fault::kBatchNoMemory) return nullptr;
     return std::malloc(bytes);
 }
 void heap_caps_free(void* value) { std::free(value); }
@@ -572,7 +573,7 @@ void BatchTest(std::string_view name,Fault which,esp_err_t expected,bool swapped
             result.found_receipts==0 && result.originals_fingerprint[0]==0 &&
             result.candidate_manifest_sha256[0]==0 && result.candidate_wire_sha256[0]==0);
         if (which==Fault::kBatchOriginalDrift) CHECK(candidate_rechecks==2 && history_reads==2);
-        if (swapped_pin) CHECK(steps.empty());
+        if (swapped_pin || which==Fault::kBatchNoMemory) CHECK(steps.empty());
     }
     batch_active=false;
 }
@@ -631,6 +632,7 @@ int main() {
     Test("fingerprint mismatch", Fault::kFingerprint, K::kNote, ESP_ERR_INVALID_STATE, P::kRecheck, true, true);
     Test("late cancel after recheck", Fault::kLateCancel, K::kNote, ESP_ERR_INVALID_STATE, P::kRecheck, true, true);
     BatchTest("batch Word two modes",Fault::kNone,ESP_OK);
+    BatchTest("no PSRAM for batch snapshots",Fault::kBatchNoMemory,ESP_ERR_NO_MEM);
     BatchTest("batch cannot publish an ACK outside the confirmed sessions",Fault::kBatchUnknownAck,ESP_ERR_INVALID_RESPONSE);
     BatchTest("batch second receipt missing discards the first result",Fault::kBatchSecondReceiptMissing,ESP_ERR_INVALID_RESPONSE);
     BatchTest("batch earlier original changed after second HTTPS round",Fault::kBatchOriginalDrift,ESP_ERR_INVALID_STATE);

@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <new>
 #include <string_view>
+#include <type_traits>
 #include "device_protocol/receipt_values.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "runtime/recovery_native_state.h"
 #include "runtime/recovery_candidate_journal.h"
 #include "services/storage_recovery_history.h"
@@ -418,6 +421,20 @@ struct BatchRecheck {
     std::array<std::array<uint8_t,32>,kRecoveryCandidateReviewSessions> fingerprints{};
 };
 
+struct BatchWorkspace {
+    const StorageRecoveryVerificationPlan plan;
+    const StorageRecoveryExportResult exported;
+    const RecoveryCandidateStage stage;
+    BatchRecheck recheck;
+    StorageRecoveryVerificationResult combined, session;
+    std::array<std::array<char,64>,kRecoveryCandidateReviewSessions> contexts{};
+
+    BatchWorkspace(const StorageRecoveryVerificationPlan& input,
+        const StorageRecoveryExportResult& evidence,const RecoveryCandidateStage& candidate,
+        const RecoverySessionSourceBudget& budget)
+        : plan(input),exported(evidence),stage(candidate),recheck{plan,exported,stage,budget} {}
+};
+
 esp_err_t RecheckBatch(void* context)
 {
     const auto& batch=*static_cast<const BatchRecheck*>(context);
@@ -453,14 +470,24 @@ esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationP
     if(!result)return ESP_ERR_INVALID_ARG;
     if(g_verifying.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;
     Release release;
-    // Snapshot the entire selection and stage before any owner callback.
-    const auto plan=input;
-    const auto exported=evidence;
-    const auto stage=candidate;
     *result={};
     const auto fail=[&](esp_err_t error){return result->error=error;};
+    // Keep the selection, stage and aggregate scratch off the coordinator
+    // stack, which also carries the HTTPS and TLS call chain.
+    static_assert(std::is_trivially_destructible_v<BatchWorkspace>);
+    auto* memory=heap_caps_malloc(sizeof(BatchWorkspace),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if(!memory)return fail(ESP_ERR_NO_MEM);
+    std::unique_ptr<BatchWorkspace,decltype(&heap_caps_free)> scratch(
+        new(memory) BatchWorkspace(input,evidence,candidate,{deadline,cancelled,context}),heap_caps_free);
+    const auto& plan=scratch->plan;
+    const auto& exported=scratch->exported;
+    const auto& stage=scratch->stage;
     if(plan.sessions<2 || plan.sessions>kRecoveryCandidateReviewSessions ||
         !Present(plan.candidate_manifest_sha256))return fail(ESP_ERR_INVALID_ARG);
+    if(cancelled&&cancelled(context))return fail(ESP_ERR_INVALID_STATE);
+    const auto now=esp_timer_get_time();
+    if(deadline<=now)return fail(ESP_ERR_TIMEOUT);
+    if(deadline-now>kRoundBudgetUs)return fail(ESP_ERR_INVALID_ARG);
     if(!stage.staged || stage.candidate.domain!=RecoveryCandidateDomain::kWord ||
         stage.candidate.manifest_sha256!=plan.candidate_manifest_sha256 ||
         stage.transfer.files!=plan.sessions+3)return fail(ESP_ERR_INVALID_STATE);
@@ -475,9 +502,10 @@ esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationP
                 return fail(ESP_ERR_INVALID_ARG);
     }
 
-    BatchRecheck recheck{plan,exported,stage,{deadline,cancelled,context}};
-    StorageRecoveryVerificationResult combined;
-    std::array<std::array<char,64>,kRecoveryCandidateReviewSessions> contexts{};
+    auto& recheck=scratch->recheck;
+    auto& combined=scratch->combined;
+    auto& session=scratch->session;
+    auto& contexts=scratch->contexts;
     uint16_t total_acks=0;
     size_t source_observations=0, seen=0;
     const auto add=[](uint16_t& destination,uint16_t value) {
@@ -487,7 +515,6 @@ esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationP
     };
     for(uint8_t i=0;i<plan.sessions;++i){
         const auto row=plan.Request(i);
-        StorageRecoveryVerificationResult session;
         uint16_t journal_total=0;
         const auto error=VerifySession(row,exported,cancelled,context,deadline,&session,&stage,
             {plan.sessions,i},&journal_total);
