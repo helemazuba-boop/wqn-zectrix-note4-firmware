@@ -219,7 +219,9 @@ void JournalCases(bool note)
     }
     const Bytes rows[] = {NativeRow(note,5,1), NativeRow(note,3,1), NativeRow(note,4,1,true),
                           NativeRow(note,1,1), NativeRow(note,1,2,false,true),
-                          NativeRow(note,2,1), NativeRow(note,2,3)};
+                          NativeRow(note,2,1), NativeRow(note,2,3),
+                          NativeRow(note,6,1), NativeRow(note,6,2), NativeRow(note,6,1),
+                          NativeRow(note,7,1), NativeRow(note,7,3), NativeRow(note,7,1)};
     const auto count = sizeof(rows)/sizeof(rows[0]);
     Bytes prefix;
     Check(original->journal.Begin(domain,count)==ESP_OK,"original native journal begins");
@@ -227,7 +229,7 @@ void JournalCases(bool note)
         Check(original->journal.Feed(row.data(),row.size())==ESP_OK,"original observation/ACK/suspend from native bytes decodes");
         prefix.insert(prefix.end(),row.begin(),row.end());
     }
-    Check(original->journal.Finish()==ESP_OK && original->journal.summary().pending==3,
+    Check(original->journal.Finish()==ESP_OK && original->journal.summary().pending==5,
         "original native pending, ACK and parked partitions present");
     original->material_policy.observation_policy_complete = true;
     original->journal_source.source_bytes_decoded = true;
@@ -270,6 +272,8 @@ void JournalCases(bool note)
     submit({NativeRow(note,4,2)},ESP_ERR_INVALID_STATE);
     submit({NativeRow(note,1,2)},ESP_ERR_NOT_FOUND);
     submit({NativeRow(note,2,2)},ESP_ERR_NOT_FOUND);
+    submit({NativeRow(note,6,2)},ESP_ERR_INVALID_STATE);
+    submit({NativeRow(note,7,2)},ESP_ERR_INVALID_STATE);
     submit({NativeRow(note,99,2)},ESP_ERR_NOT_FOUND);
     submit({},ESP_ERR_INVALID_SIZE);
     cancelled = true;

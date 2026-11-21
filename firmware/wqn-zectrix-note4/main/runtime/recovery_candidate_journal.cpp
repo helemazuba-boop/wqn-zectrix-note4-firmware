@@ -1,6 +1,7 @@
 #include "runtime/recovery_candidate_journal.h"
 
 #include <algorithm>
+#include <bitset>
 #include <cstring>
 #include <string_view>
 
@@ -27,6 +28,7 @@ struct Reader {
     const size_t pending = original.journal.summary().pending;
     std::unique_ptr<uint16_t[],IndexDeleter> pending_order;
     RecoveryCandidateJournalReview result;
+    std::bitset<kWordObservationOutboxCapacity> terminal_conflicts;
     RecoveryCandidateRole role = RecoveryCandidateRole::kManifest;
     mbedtls_sha256_context prefix_hash;
     size_t prefix_read = 0, marker_bytes = 0, markers_expected = 0;
@@ -45,6 +47,29 @@ struct Reader {
 
     const RecoveryJournalRecord* Pending(size_t slot) const {
         return original.journal.record(RecoveryJournalGroup::kPending,slot);
+    }
+
+    size_t FindPending(const char* id) const {
+        const auto domain = original.domain;
+        const uint16_t* first = pending_order.get();
+        const uint16_t* last = first+pending;
+        const auto* found = std::lower_bound(first,last,id,[&](uint16_t entry,const char* key) {
+            return std::strcmp(Pending(entry)->request_id(domain),key) < 0;
+        });
+        return found != last && std::strcmp(Pending(*found)->request_id(domain),id)==0 ? *found : pending;
+    }
+
+    esp_err_t IndexTerminalConflicts(RecoveryJournalGroup group,size_t count) {
+        for (size_t i = 0; i < count; ++i) {
+            if ((i&63)==0) {
+                const auto error = Check();
+                if (error != ESP_OK) return error;
+            }
+            const auto* terminal = original.journal.record(group,i);
+            const size_t slot = FindPending(terminal->request_id(original.domain));
+            if (slot < pending) terminal_conflicts.set(slot);
+        }
+        return Check();
     }
 
     esp_err_t Begin(const RecoveryCandidateFile& file) {
@@ -71,6 +96,11 @@ struct Reader {
         std::sort(pending_order.get(),pending_order.get()+pending,[&](uint16_t a,uint16_t b) {
             return std::strcmp(Pending(a)->request_id(domain),Pending(b)->request_id(domain)) < 0;
         });
+        const auto& summary = original.journal.summary();
+        auto error = IndexTerminalConflicts(RecoveryJournalGroup::kAcknowledged,summary.acknowledged);
+        if (error != ESP_OK) return error;
+        error = IndexTerminalConflicts(RecoveryJournalGroup::kSuspended,summary.suspended);
+        if (error != ESP_OK) return error;
         if (mbedtls_sha256_starts(&prefix_hash,0) != 0) return ESP_FAIL;
         return Check();
     }
@@ -81,12 +111,10 @@ struct Reader {
         if (error != ESP_OK) return error;
         const char* id = marker.request_id(domain);
         if (!RequestId(id) || result.acknowledgements >= markers_expected) return ESP_ERR_INVALID_RESPONSE;
-        const auto* end = pending_order.get()+pending;
-        const auto* found = std::lower_bound(static_cast<const uint16_t*>(pending_order.get()),end,id,
-            [&](uint16_t entry,const char* key) { return std::strcmp(Pending(entry)->request_id(domain),key) < 0; });
-        if (found == end) return ESP_ERR_NOT_FOUND;
-        const auto* row = Pending(*found);
-        if (std::strcmp(row->request_id(domain),id)!=0) return ESP_ERR_NOT_FOUND;
+        const size_t slot = FindPending(id);
+        if (slot == pending) return ESP_ERR_NOT_FOUND;
+        if (terminal_conflicts.test(slot)) return ESP_ERR_INVALID_STATE;
+        const auto* row = Pending(slot);
         if (session != row->session_id(domain) || original.session_mode != row->mode())
             return ESP_ERR_INVALID_STATE;
         result.proposed[result.acknowledgements++] = row;

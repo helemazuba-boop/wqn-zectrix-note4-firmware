@@ -17,6 +17,8 @@ MUTATIONS = {
     "ignore-readback-digest": ("recovery_candidate_stage.cpp", "if (digest != expected)", "if (digest != expected && false)"),
     "ignore-capacity": ("recovery_candidate_stage.cpp", "if (used > total || bytes > total-used)",
                         "if ((used > total || bytes > total-used) && false)"),
+    "ignore-candidate-terminal-conflicts": ("recovery_candidate_journal.cpp",
+        "if (terminal_conflicts.test(slot))", "if (terminal_conflicts.test(slot) && false)"),
     "ignore-candidate-journal-prefix": ("recovery_candidate_journal.cpp",
         "if (digest != original.journal_source.selected.sha256)",
         "if (digest != original.journal_source.selected.sha256 && false)"),

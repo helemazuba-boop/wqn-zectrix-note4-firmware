@@ -195,7 +195,8 @@ def cases():
                            r'Recovery Word context total: \d+ cases, \d+ checks, [1-9]\d* failures; production/SDK; NOT HIL'))
     result.append(Case('recovery_candidate_stage', 'R-08: read-back staging with storage capacity and export-bound USB',
                        'runtime', ('test_recovery_candidate_stage.py',)))
-    for mutation in ('ignore-readback-digest', 'ignore-capacity', 'ignore-candidate-journal-prefix'):
+    for mutation in ('ignore-readback-digest', 'ignore-capacity', 'ignore-candidate-journal-prefix',
+                     'ignore-candidate-terminal-conflicts'):
         result.append(Case(f'candidate-stage-{mutation}', 'R-08: bounded capacity, exact source prefix and complete spool readback required',
                            'controls', ('test_recovery_candidate_stage.py', '--mutation', mutation),
                            r'^FAIL candidate-stage', r'Recovery candidate staging: \d+ checks, [1-9]\d* failures'))
