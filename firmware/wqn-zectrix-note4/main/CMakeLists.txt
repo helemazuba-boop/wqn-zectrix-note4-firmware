@@ -31,6 +31,7 @@ idf_component_register(
         "runtime/evidence_transfer.cpp"
         "runtime/recovery_candidate.cpp"
         "runtime/recovery_candidate_stage.cpp"
+        "runtime/recovery_install_material.cpp"
         "runtime/recovery_candidate_journal.cpp"
         "runtime/recovery_candidate_checkpoint.cpp"
         "runtime/recovery_candidate_metadata.cpp"

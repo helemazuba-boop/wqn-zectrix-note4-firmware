@@ -72,7 +72,8 @@ set(spiffs_writer_files
     main/word_pack.cpp
     main/note_pack.cpp
     main/problem_pack.cpp
-    main/runtime/recovery_candidate_stage.cpp)
+    main/runtime/recovery_candidate_stage.cpp
+    main/runtime/recovery_install_material.cpp)
 
 set(deep_sleep_call_count 0)
 foreach(source IN LISTS firmware_sources)

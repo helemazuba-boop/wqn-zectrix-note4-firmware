@@ -6,6 +6,7 @@
 #include <mutex>
 #include <thread>
 #include "services/storage_recovery_service.h"
+#include "runtime/recovery_install_material.h"
 #include "runtime/recovery_candidate_stage.h"
 #include "services/storage_service.h"
 #include "psram_task_stack.h"
@@ -108,7 +109,8 @@ esp_err_t ReceiveStorageRecoveryPlanOnOwner(const StorageRecoveryExportResult& e
 }
 esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationRequest& request,
     const StorageRecoveryExportResult& exported, bool(*cancelled)(void*), void* context,
-    int64_t deadline, StorageRecoveryVerificationResult* result,const wqn::runtime::RecoveryCandidateStage* candidate) {
+    int64_t deadline, StorageRecoveryVerificationResult* result,const wqn::runtime::RecoveryCandidateStage* candidate,
+    wqn::runtime::RecoveryInstallPlan* material) {
     CHECK(!storage_owner && deadline == 91000000LL);
     CHECK(candidate && candidate->staged && candidate->source.capture_id == request.capture_id);
     verification_entered.fetch_add(1);
@@ -122,6 +124,12 @@ esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationReques
     result->complete = true;
     result->phase = RecoveryVerificationPhase::kComplete;
     result->manifest_sha256 = exported.manifest_sha256;
+    result->install_plan_error=ESP_OK;
+    result->install_targets=2;
+    result->install_plan_sha256.fill(0xab);
+    CHECK(material!=nullptr);
+    material->bytes=1;
+    material->sha256=result->install_plan_sha256;
     // Return successful work even if cancelled to exercise the race at the
     // coordinator's publication boundary.
     if (cancelled(context)) result->found_receipts = 123;
@@ -129,7 +137,8 @@ esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationReques
 }
 esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationPlan& plan,
     const StorageRecoveryExportResult& exported, bool(*cancelled)(void*), void* context, int64_t deadline,
-    StorageRecoveryVerificationResult* result,const wqn::runtime::RecoveryCandidateStage& stage) {
+    StorageRecoveryVerificationResult* result,const wqn::runtime::RecoveryCandidateStage& stage,
+    wqn::runtime::RecoveryInstallPlan*) {
     CHECK(!storage_owner && !cancelled(context) && deadline==91000000LL);
     CHECK(plan.sessions==2 && plan.Session(0).mode==0 && plan.Session(1).mode==2);
     CHECK(plan.Request(1).journal.role==wqn::runtime::RecoveryJournalCopyRole::kInterrupted &&
@@ -140,6 +149,11 @@ esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationP
     result->verified_sessions=2;
     result->phase=RecoveryVerificationPhase::kComplete;
     return ESP_OK;
+}
+esp_err_t RecheckStorageRecoveryExportOnOwner(const StorageRecoveryExportResult& record,
+    bool (*cancelled)(void*),void* context,int64_t deadline) {
+    CHECK(storage_owner && record.logical_manifest_verified && deadline==91000000LL);
+    return cancelled(context)?ESP_ERR_INVALID_STATE:ESP_OK;
 }
 esp_err_t ReceiveStorageRecoveryCandidateOnOwner(const StorageRecoveryExportResult& exported,
     bool (*cancelled)(void*),void* context,int64_t deadline,wqn::runtime::RecoveryCandidateStage* stage,
@@ -171,6 +185,12 @@ esp_err_t ExecuteStorageTransactionNamed(StorageTransaction transaction, void* c
 }
 }
 namespace wqn::runtime {
+esp_err_t PreserveRecoveryInstallMaterialOnOwner(const RecoveryInstallPlan& plan,
+    const RecoveryCandidateStage& candidate,const RecoveryCandidateBudget& budget) {
+    CHECK(storage_owner && plan.bytes==1 && plan.sha256[31]==0xab && candidate.staged);
+    CHECK(budget.deadline_us==91000000LL && !budget.cancelled(budget.context));
+    return ESP_OK;
+}
 esp_err_t ReadStorageEvidenceBootContextOnOwner(StorageEvidenceBootContext* out) {
     CHECK(storage_owner); out->preservation_only = preservation_only; return ESP_OK;
 }
@@ -347,14 +367,28 @@ int main() {
         CHECK(AcknowledgeStorageRecoveryResult(id));
         CHECK(!ReadStorageRecoveryVerificationResult(id, &verified));
         CHECK(!SubmitStorageRecoveryVerification(plan_id, true, &id)); // Single use.
+        uint32_t material_id=0;
+        auto wrong_sha=verified.install_plan_sha256;
+        wrong_sha[31]^=1;
+        CHECK(!SubmitStorageRecoveryMaterialPreserve(id,verified.install_plan_sha256,false,&material_id));
+        CHECK(!SubmitStorageRecoveryMaterialPreserve(id+1,verified.install_plan_sha256,true,&material_id));
+        CHECK(!SubmitStorageRecoveryMaterialPreserve(id,wrong_sha,true,&material_id));
+        CHECK(SubmitStorageRecoveryMaterialPreserve(id,verified.install_plan_sha256,true,&material_id)==!cancel);
+        if (!cancel) {
+            CHECK(Wait([&] { return ReadStorageRecoveryResult(&result); }));
+            CHECK(result.operation==StorageRecoveryOperation::kPreserveInstallMaterial &&
+                result.operation_id==material_id && result.error==ESP_OK);
+            CHECK(AcknowledgeStorageRecoveryResult(material_id));
+            CHECK(!SubmitStorageRecoveryMaterialPreserve(id,verified.install_plan_sha256,true,&material_id));
+        }
     }
     CHECK(SubmitStorageRecoveryPlanReceive(true, &plan_id));
     CHECK(Wait([&] { return ReadStorageRecoveryResult(&result); }));
     CHECK(result.error == ESP_OK && AcknowledgeStorageRecoveryResult(plan_id));
     service_now.fetch_add(120000000);
     CHECK(!SubmitStorageRecoveryVerification(plan_id, true, &id));
-    CHECK(owner_entered.load() == owner_before+3);
-    CHECK(Wait([] { return ui_notifications.load() == 20; }));
+    CHECK(owner_entered.load() == owner_before+4);
+    CHECK(Wait([] { return ui_notifications.load() == 21; }));
     word_batch=true;
     service_now=1000000;
     for (bool matching : {false,true}) {

@@ -12,7 +12,7 @@
 namespace wqn::services {
 
 enum class StorageRecoveryOperation : uint8_t { kInspect, kAuthorizeReset, kExportLogical, kExportRaw,
-    kVerifyHistory, kReceiveVerificationPlan, kReceiveCandidate };
+    kVerifyHistory, kReceiveVerificationPlan, kReceiveCandidate, kPreserveInstallMaterial };
 
 struct StorageRecoveryResult {
     uint32_t operation_id = 0;
@@ -38,6 +38,8 @@ bool SubmitStorageRecoveryPlanReceive(bool device_confirmed, uint32_t* operation
 bool ReadStorageRecoveryPlan(uint32_t operation_id, StorageRecoveryPlanSummary*);
 bool SubmitStorageRecoveryVerification(uint32_t plan_id, bool device_confirmed, uint32_t* operation_id);
 bool SubmitStorageRecoveryCandidateReceive(bool device_confirmed, uint32_t* operation_id);
+bool SubmitStorageRecoveryMaterialPreserve(uint32_t verification_id,
+    const std::array<uint8_t,32>& plan_sha256, bool device_confirmed, uint32_t* operation_id);
 bool CancelStorageRecoveryRead(uint32_t operation_id);
 bool ReadStorageRecoveryVerificationResult(uint32_t operation_id,StorageRecoveryVerificationResult*);
 

@@ -37,4 +37,10 @@ esp_err_t StageRecoveryCandidateOnOwner(const StorageEvidenceIdentity&,
 esp_err_t RecheckRecoveryCandidateStageOnOwner(const RecoveryCandidateStage&,
     const RecoveryCandidateBudget&, const RecoveryCandidateSink* scratch_reader = nullptr);
 
+// Stream exact wire bytes into a disposable owner-only sink. No caller may
+// publish its output until the complete staged SHA passes.
+using RecoveryCandidateWireSink = esp_err_t (*)(const uint8_t*,size_t,void*);
+esp_err_t CopyRecoveryCandidateWireOnOwner(const RecoveryCandidateStage&,
+    const RecoveryCandidateBudget&, RecoveryCandidateWireSink, void*);
+
 } // namespace wqn::runtime

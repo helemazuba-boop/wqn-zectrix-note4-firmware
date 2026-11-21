@@ -8,6 +8,7 @@
 #include "device_protocol/receipt_values.h"
 
 namespace wqn::runtime { struct RecoveryCandidateStage; }
+namespace wqn::runtime { struct RecoveryInstallPlan; }
 
 namespace wqn::services {
 
@@ -116,10 +117,12 @@ struct StorageRecoveryVerificationResult {
 // these outputs convey no write authorization.
 esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationRequest&,
     const StorageRecoveryExportResult&, bool (*cancelled)(void*), void* context,
-    int64_t deadline_us, StorageRecoveryVerificationResult*, const runtime::RecoveryCandidateStage* = nullptr);
+    int64_t deadline_us, StorageRecoveryVerificationResult*, const runtime::RecoveryCandidateStage* = nullptr,
+    runtime::RecoveryInstallPlan* = nullptr);
 
 esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationPlan&,
     const StorageRecoveryExportResult&, bool (*cancelled)(void*), void* context,
-    int64_t deadline_us, StorageRecoveryVerificationResult*, const runtime::RecoveryCandidateStage&);
+    int64_t deadline_us, StorageRecoveryVerificationResult*, const runtime::RecoveryCandidateStage&,
+    runtime::RecoveryInstallPlan* = nullptr);
 
 } // namespace wqn::services

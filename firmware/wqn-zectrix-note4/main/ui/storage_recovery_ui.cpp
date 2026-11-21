@@ -299,6 +299,23 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
             std::snprintf(text, sizeof(text), "%s  HTTP %d", esp_err_to_name(result.error), result.http_status); line(text);
             line("请保留原始数据和导出证据。");
         }
+        line(model.CanPreserveMaterial() ? "下键查看保全确认，确认返回。" : "确认返回导出结果。");
+    } else if (model.page()==Page::kConfirmMaterial) {
+        line("保全本次维修材料");
+        std::snprintf(text,sizeof(text),"另存候选和 %u 项原主文件状态。",unsigned(model.verification().install_targets));
+        line(text,wqn::UiTextStyle::kWrappedBody);
+        line("安装计划 SHA-256");
+        char hex[33];
+        const auto& digest=model.verification().install_plan_sha256;
+        Hex16(digest.data(),hex); line(hex);
+        Hex16(digest.data()+16,hex); line(hex);
+        line("按住确认满 2 秒，再松开。上键取消。");
+    } else if (model.page()==Page::kMaterialResult) {
+        if (model.error()==ESP_OK) line("维修材料已保全并读回。");
+        else {
+            line("维修材料待复查。",wqn::UiTextStyle::kWarning);
+            std::snprintf(text,sizeof(text),"状态：%s",esp_err_to_name(model.error())); line(text);
+        }
         line("确认返回导出结果。");
     } else if (model.page() == Page::kDiagnostics) {
         std::snprintf(text, sizeof(text), "读取结果：%s", esp_err_to_name(model.error())); line(text);
@@ -323,6 +340,7 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
         } else if (model.reading()) {
             line(model.cancel_requested() ? "正在停止…" :
                 model.operation() == Action::kReceivePlan ? "等待电脑发送核验计划…" :
+                model.operation() == Action::kPreserveMaterial ? "正在保全维修材料…" :
                 model.operation() == Action::kReceiveCandidate ? "等待电脑发送候选或正在暂存…" : "正在只读核验…");
             line("上键可停止。");
         } else line(model.operation() == Action::kInspect ? "正在读取诊断状态…" : "正在保存重置请求…");
@@ -369,6 +387,9 @@ void SubmitAction(Model* model, Action action, TaskHandle_t ui)
         accepted = wqn::services::SubmitStorageRecoveryCandidateReceive(true, &id);
     else if (action == Action::kVerifyHistory)
         accepted = wqn::services::SubmitStorageRecoveryVerification(model->plan_id(), true, &id);
+    else if (action == Action::kPreserveMaterial)
+        accepted = wqn::services::SubmitStorageRecoveryMaterialPreserve(model->verification_id(),
+            model->verification().install_plan_sha256,true,&id);
     if (accepted) model->Begin(action, id);
     else model->SubmissionFailed(ESP_ERR_INVALID_STATE);
 }
@@ -413,6 +434,8 @@ esp_err_t RunStorageRecoveryUi(esp_err_t boot_error, bool preservation_only)
                 applied = model.VerificationFinished(storage_result.operation_id, verified);
             } else if (storage_result.operation == wqn::services::StorageRecoveryOperation::kReceiveCandidate) {
                 applied = model.CandidateFinished(storage_result.operation_id, storage_result.candidate, storage_result.error);
+            } else if (storage_result.operation==wqn::services::StorageRecoveryOperation::kPreserveInstallMaterial) {
+                applied = model.MaterialFinished(storage_result.operation_id,storage_result.error);
             } else applied = model.ExportFinished(storage_result.operation_id, storage_result.exported, storage_result.error);
             if (applied) wqn::services::AcknowledgeStorageRecoveryResult(storage_result.operation_id);
         }

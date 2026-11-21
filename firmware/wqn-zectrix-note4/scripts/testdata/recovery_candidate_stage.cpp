@@ -14,6 +14,8 @@
 #include "runtime/recovery_candidate_stage.h"
 #include "runtime/recovery_candidate_journal.h"
 #include "runtime/storage_repair_intent.h"
+#include "runtime/storage_schema.h"
+#include "runtime/recovery_install_material.h"
 #include "services/storage_recovery_candidate.h"
 #include "services/storage_recovery_export.h"
 
@@ -27,11 +29,15 @@ namespace {
 constexpr char kA[] = "/storage/r08cand-a.wqc";
 constexpr char kB[] = "/storage/r08cand-b.wqc";
 constexpr char kOriginal[] = "/storage/wout.rec";
+constexpr char kTarget[] = "/storage/nout.v1";
+constexpr char kMissingTarget[] = "/storage/nses.v1";
+constexpr char kRepair[] = "/storage/r08repair.txn";
+constexpr char kRepairDraft[] = "/storage/r08repair.tmp";
 constexpr int64_t kDeadline = 100000000;
 enum class Fault { kNone, kCapacity, kCapacityQuery, kWrite, kNoSpace, kZeroWrite, kInterrupt, kFlush,
     kWriterClose, kReaderClose, kVerifyBytes, kReadbackShort, kReadbackStat, kAbortCleanup,
     kOwner, kBoot, kRaw, kLease, kMount, kCancel, kExpired, kInputTruncate, kEnd, kLateCancel, kReenter,
-    kArchiveDrift, kUsbAck, kRepairPending, kRepairUnreadable };
+    kArchiveDrift, kUsbAck, kRepairPending, kRepairUnreadable, kRename, kPublishedDamage };
 Fault fault;
 bool cancelled = false, interactive = false;
 unsigned created = 0, reserved = 0, fsyncs = 0, writes = 0;
@@ -708,12 +714,135 @@ bool ReviewHostCandidate(const char* session_path,const char* journal_path,Recov
     return error==ESP_OK && result.checkpoint_error==ESP_OK && result.metadata_error==ESP_OK &&
         result.acknowledgements==1 && result.total_acknowledgements==slot.count && files==before && handles.empty();
 }
+RecoveryInstallPlan MaterialPlan(const Input& candidate)
+{
+    Bytes data;
+    const auto add=[&](const auto& bytes) { data.insert(data.end(),bytes.begin(),bytes.end()); };
+    const auto size=[&](uint32_t value) {
+        for (unsigned i=0;i<4;++i) data.push_back(uint8_t(value>>(8*i)));
+    };
+    add(std::string_view(kRecoveryInstallPlanTag));
+    data.push_back(static_cast<uint8_t>(accepted.candidate.domain));
+    add(accepted.source.capture_id);
+    add(accepted.source.mac);
+    add(accepted.source.firmware_elf_sha256);
+    add(accepted.source_manifest_sha256);
+    add(Bytes(32,0x55));
+    add(accepted.candidate.manifest_sha256);
+    size(accepted.wire_bytes);
+    add(accepted.wire_sha256);
+    add(Bytes(32,0x56));
+    add(Bytes(64,'a'));
+    add(Bytes(32,0x57));
+    data.push_back(2);
+    const auto target=[&](std::string_view name,RecoveryCandidateRole role,const Bytes& body,const Bytes* prior) {
+        data.push_back(name.size());
+        add(name);
+        data.push_back(static_cast<uint8_t>(role));
+        data.push_back(0);
+        data.push_back(prior!=nullptr);
+        size(prior?prior->size():0);
+        add(prior?Hash(*prior):std::array<uint8_t,32>{});
+        size(body.size());
+        add(Hash(body));
+    };
+    target("nout.v1",RecoveryCandidateRole::kJournal,candidate.files[2],&files.at(kTarget));
+    target("nses.v1",RecoveryCandidateRole::kCheckpoint,candidate.files[3],nullptr);
+    RecoveryInstallPlan plan;
+    plan.bytes=data.size();
+    std::copy(data.begin(),data.end(),plan.wire.begin());
+    plan.sha256=Hash(data);
+    return plan;
+}
+
+void MaterialCases(const Input& note)
+{
+    StageCase(note,Fault::kNone,ESP_OK);
+    files[kTarget]={1,9,1,2};
+    const auto before=files;
+    const auto plan=MaterialPlan(note);
+    RecoveryInstallPlanView checked;
+    Check(DecodeRecoveryInstallPlan(plan,&checked)==ESP_OK && checked.count==2 &&
+        checked.targets[0].original.sha256==Hash(files.at(kTarget)) &&
+        checked.targets[1].original.presence==StorageEvidenceFilePresence::kAbsent,
+        "decode typed plan and physical rollback pins");
+    auto damaged=plan;
+    damaged.wire[0]^=1;
+    Check(DecodeRecoveryInstallPlan(damaged,&checked)==ESP_ERR_INVALID_CRC,"changed canonical plan rejected");
+    auto redirected=plan;
+    constexpr std::string_view primary="nout.v1";
+    const auto found=std::search(redirected.wire.begin(),redirected.wire.begin()+redirected.bytes,
+        primary.begin(),primary.end());
+    if (found!=redirected.wire.begin()+redirected.bytes) *found='w';
+    redirected.sha256=Hash(Bytes(redirected.wire.begin(),redirected.wire.begin()+redirected.bytes));
+    Check(DecodeRecoveryInstallPlan(redirected,&checked)==ESP_ERR_INVALID_RESPONSE,
+        "rehashing a redirected plan cannot change the native target allowlist");
+    auto substituted=accepted;
+    substituted.wire_sha256[0]^=1;
+    Check(PreserveRecoveryInstallMaterialOnOwner(plan,substituted,Budget())==ESP_ERR_INVALID_STATE &&
+        files==before,"spool substitution rejected before draft creation");
+    for (const auto injection : {Fault::kOwner,Fault::kRaw,Fault::kRepairPending,Fault::kRepairUnreadable,
+             Fault::kCapacity,Fault::kNoSpace,Fault::kFlush,Fault::kWriterClose,Fault::kVerifyBytes,
+             Fault::kReadbackShort,Fault::kRename,Fault::kCancel,Fault::kExpired}) {
+        Prepare(injection);
+        Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,Budget())!=ESP_OK &&
+            files==before && handles.empty(),"failed preservation keeps originals and staged candidate intact");
+    }
+    Prepare();
+    files[kMissingTarget]={2};
+    Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,Budget())==ESP_ERR_INVALID_STATE &&
+        files.at(kMissingTarget)==Bytes{2} && !files.count(kRepair),"formerly absent original must still be absent");
+    files.erase(kMissingTarget);
+    files[kTarget].back()^=1;
+    Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,Budget())==ESP_ERR_INVALID_CRC &&
+        !files.count(kRepair),"changed live original content rejected even at same length");
+    files=before;
+    files[kRepairDraft]={8,7,6};
+    Prepare(Fault::kRepairPending);
+    Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,Budget())==ESP_ERR_INVALID_STATE &&
+        files.at(kRepairDraft)==Bytes({8,7,6}),"active repair retains abandoned scratch for inspection");
+    Prepare(Fault::kPublishedDamage);
+    Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,Budget())==ESP_ERR_INVALID_CRC &&
+        files.count(kRepair) && !files.count(kRepairDraft),
+        "post-rename corruption is detected and the suspect published bundle is preserved");
+    const auto suspect=files.at(kRepair);
+    Prepare();
+    Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,Budget())==ESP_ERR_INVALID_CRC &&
+        writes==0 && files.at(kRepair)==suspect,"retry does not replace a corrupt published bundle");
+    files=before;
+    files[kRepairDraft]={4,2};
+    Prepare();
+    Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,Budget())==ESP_OK &&
+        !files.count(kRepairDraft) && fsyncs==1,"abandoned scratch reclaimed and new bundle synchronized");
+    if (!files.count(kRepair)) return;
+    Bytes expected{'W','Q','N','R','0','8','T',1,uint8_t(plan.bytes),uint8_t(plan.bytes>>8)};
+    expected.insert(expected.end(),plan.wire.begin(),plan.wire.begin()+plan.bytes);
+    expected.insert(expected.end(),note.bytes.begin(),note.bytes.end());
+    expected.insert(expected.end(),before.at(kTarget).begin(),before.at(kTarget).end());
+    auto with_bundle=before;
+    with_bundle[kRepair]=expected;
+    Check(files==with_bundle && handles.empty(),"published bundle contains exact candidate and original bytes only");
+    Prepare();
+    Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,Budget())==ESP_OK &&
+        writes==0 && files==with_bundle,"same plan verifies idempotently without rewriting retained bytes");
+    accepted={};
+    Prepare(Fault::kRepairPending);
+    Check(VerifyRetainedRecoveryInstallMaterialOnOwner(plan.sha256,Budget())==ESP_OK &&
+        files==with_bundle,"retained material can be verified by identity while repair is pending");
+    auto foreign=plan.sha256;
+    foreign[0]^=1;
+    Check(VerifyRetainedRecoveryInstallMaterialOnOwner(foreign,Budget())==ESP_ERR_INVALID_CRC &&
+        files==with_bundle,"foreign transaction identity cannot claim the retained bundle");
+}
 } // namespace
 
 extern "C" int __wrap_open(const char* name,int flags, ...)
 {
     const bool writable = (flags & O_WRONLY) != 0;
-    if (std::strcmp(name,kA) && std::strcmp(name,kB)) std::abort();
+    if (std::strcmp(name,kA) && std::strcmp(name,kB) && std::strcmp(name,kRepair) &&
+        std::strcmp(name,kRepairDraft) && std::strcmp(name,kTarget) && std::strcmp(name,kMissingTarget)) std::abort();
+    if (writable && (!std::strcmp(name,kRepair) || !std::strcmp(name,kTarget) ||
+        !std::strcmp(name,kMissingTarget))) std::abort();
     if (writable) {
         if ((flags & (O_CREAT|O_EXCL)) != (O_CREAT|O_EXCL)) std::abort();
         if (files.count(name)) { errno = EEXIST; return -1; }
@@ -729,6 +858,10 @@ extern "C" ssize_t __wrap_write(int fd,const void* data,size_t size)
     auto& handle = handles.at(fd);
     if (!handle.writable || size > 512) std::abort();
     ++writes;
+    if (handle.name==kRepairDraft && writes==3) {
+        if (fault==Fault::kCancel) cancelled=true;
+        if (fault==Fault::kExpired) now_us=kDeadline;
+    }
     if (fault == Fault::kInterrupt && writes == 1) { errno = EINTR; return -1; }
     if (writes == 2) {
         if (fault == Fault::kWrite || fault == Fault::kAbortCleanup) { errno = EIO; return -1; }
@@ -790,9 +923,19 @@ extern "C" int __wrap_fstat(int fd,struct stat* value)
 
 extern "C" int __wrap_unlink(const char* name)
 {
-    if (std::strcmp(name,kA) && std::strcmp(name,kB)) std::abort();
+    if (std::strcmp(name,kA) && std::strcmp(name,kB) && std::strcmp(name,kRepairDraft)) std::abort();
     if (fault == Fault::kAbortCleanup) return -1;
     return files.erase(name) == 1 ? 0 : -1;
+}
+
+extern "C" int __wrap_rename(const char* from,const char* to)
+{
+    if (std::strcmp(from,kRepairDraft) || std::strcmp(to,kRepair) || files.count(to)) std::abort();
+    if (fault==Fault::kRename) return -1;
+    files[to]=std::move(files.at(from));
+    files.erase(from);
+    if (fault==Fault::kPublishedDamage) files.at(to).back()^=1;
+    return 0;
 }
 
 bool esp_spiffs_mounted(const char*) { return fault != Fault::kMount; }
@@ -818,6 +961,13 @@ esp_err_t ReadStorageRepairIntent(StorageRepairIntent* intent) {
     if (fault == Fault::kRepairUnreadable) return ESP_FAIL;
     *intent = {};
     if (fault == Fault::kRepairPending) intent->status.phase = StorageRepairPhase::kPublishing;
+    return ESP_OK;
+}
+esp_err_t InspectStorageRecovery(StorageRecoverySnapshot* snapshot) {
+    if (fault==Fault::kRepairUnreadable) return ESP_FAIL;
+    snapshot->observed_generation=3;
+    snapshot->reset_policy=fault==Fault::kRepairPending ?
+        StorageRecoveryResetPolicy::kUnavailable : StorageRecoveryResetPolicy::kAllowed;
     return ESP_OK;
 }
 } // namespace wqn::runtime
@@ -939,6 +1089,7 @@ int main(int argc,char** argv)
     CandidateCheckpointCases(false,true,false,true);
     CandidateCheckpointCases(true);
     CandidateCheckpointCases(true,false,true);
+    MaterialCases(note);
     std::printf("Recovery candidate staging: %d checks, %d failures (production USB and storage owner, host VFS ports; NOT HIL)\n",checks,failures);
     return failures != 0;
 }

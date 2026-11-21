@@ -14,9 +14,9 @@ public:
                       kConfirmRestart, kBusy, kRecorded, kUncertain, kError, kConfirmExport, kExportResult,
                       kExportIdentity, kExportDigest, kExportWordOutbox, kExportNoteOutbox,
                       kConfirmPlanReceive, kReviewPlan, kPlanError,
-                      kVerificationResult, kConfirmCandidate, kCandidateResult };
+                      kVerificationResult, kConfirmCandidate, kCandidateResult, kConfirmMaterial, kMaterialResult };
     enum class Action { kNone, kInspect, kAuthorizeReset, kRestart, kExportLogical, kExportRaw, kCancelExport,
-                        kReceivePlan, kVerifyHistory, kReceiveCandidate, kCancelRead };
+                        kReceivePlan, kVerifyHistory, kReceiveCandidate, kPreserveMaterial, kCancelRead };
     explicit StorageRecoveryModel(esp_err_t boot_error, bool preservation_only = false)
         : error_(boot_error), preservation_only_(preservation_only), export_raw_(preservation_only) {}
 
@@ -31,7 +31,7 @@ public:
     bool exporting() const { return operation_ == Action::kExportLogical || operation_ == Action::kExportRaw; }
     bool reading() const {
         return operation_ == Action::kReceivePlan || operation_ == Action::kVerifyHistory ||
-            operation_ == Action::kReceiveCandidate;
+            operation_ == Action::kReceiveCandidate || operation_ == Action::kPreserveMaterial;
     }
     bool cancel_requested() const { return cancel_requested_; }
     uint32_t exported_bytes() const { return exported_bytes_; }
@@ -49,6 +49,11 @@ public:
     uint32_t plan_id() const { return plan_id_; }
     uint8_t plan_index() const { return plan_index_; }
     const wqn::services::StorageRecoveryVerificationResult& verification() const { return verification_; }
+    uint32_t verification_id() const { return verification_id_; }
+    bool CanPreserveMaterial() const {
+        return CanReset() && verification_id_!=0 && verification_.complete &&
+            verification_.install_plan_error==ESP_OK && verification_.install_targets!=0;
+    }
     const wqn::services::StorageRecoveryCandidateSummary& candidate() const { return candidate_; }
     void ExportProgress(uint32_t bytes) {
         if (exporting() && exported_bytes_ != bytes) { exported_bytes_ = bytes; ++version_; }
@@ -121,8 +126,18 @@ public:
         operation_id_ = 0;
         operation_ = Action::kNone;
         verification_ = result;
+        verification_id_ = result.complete ? id : 0;
         error_ = result.error;
         SetPage(Page::kVerificationResult);
+        return true;
+    }
+    bool MaterialFinished(uint32_t id, esp_err_t error) {
+        if (id==0 || id!=operation_id_ || operation_!=Action::kPreserveMaterial) return false;
+        operation_id_=0;
+        operation_=Action::kNone;
+        error_=error;
+        verification_id_=0;
+        SetPage(Page::kMaterialResult);
         return true;
     }
     bool CandidateFinished(uint32_t id, const wqn::services::StorageRecoveryCandidateSummary& result,
@@ -138,6 +153,11 @@ public:
     void SubmissionFailed(esp_err_t error) {
         if (operation_id_ != 0) return;
         error_ = error;
+        if (page_==Page::kConfirmMaterial) {
+            verification_id_=0;
+            SetPage(Page::kMaterialResult);
+            return;
+        }
         if (page_ == Page::kConfirmCandidate) {
             candidate_ = {};
             SetPage(Page::kCandidateResult);
@@ -188,9 +208,10 @@ public:
             }
             return Action::kNone;
         }
-        if (page_ == Page::kConfirmReset) {
+        if (page_ == Page::kConfirmReset || page_ == Page::kConfirmMaterial) {
+            const bool material=page_==Page::kConfirmMaterial;
             if (event.button == ButtonId::kUp && event.type == ButtonEventType::kPress) {
-                SetPage(Page::kOverview);
+                SetPage(material?Page::kVerificationResult:Page::kOverview);
                 return Action::kNone;
             }
             if (!presented_ || event.occurred_at_ms <= presented_at_ms_) {
@@ -205,9 +226,9 @@ public:
             if (event.type == ButtonEventType::kRelease) {
                 const int64_t held = held_at_ms_;
                 held_at_ms_ = 0;
-                if (CanReset() && held > presented_at_ms_ &&
+                if ((material?CanPreserveMaterial():CanReset()) && held > presented_at_ms_ &&
                     event.occurred_at_ms >= held && event.occurred_at_ms - held >= 2000 &&
-                    event.duration_ms >= 2000) return Action::kAuthorizeReset;
+                    event.duration_ms >= 2000) return material?Action::kPreserveMaterial:Action::kAuthorizeReset;
             }
             return Action::kNone;
         }
@@ -265,7 +286,12 @@ public:
             }
             return Action::kNone;
         }
-        if (page_ == Page::kPlanError || page_ == Page::kVerificationResult || page_ == Page::kCandidateResult) {
+        if (page_==Page::kVerificationResult && event.button==ButtonId::kDownPower && CanPreserveMaterial()) {
+            SetPage(Page::kConfirmMaterial);
+            return Action::kNone;
+        }
+        if (page_ == Page::kPlanError || page_ == Page::kVerificationResult || page_ == Page::kCandidateResult ||
+            page_==Page::kMaterialResult) {
             if (event.button == ButtonId::kUp || event.button == ButtonId::kConfirm) SetPage(Page::kExportResult);
             return Action::kNone;
         }
@@ -333,6 +359,7 @@ private:
     uint32_t exported_bytes_ = 0;
     wqn::services::StorageRecoveryExportResult exported_;
     uint32_t plan_id_ = 0;
+    uint32_t verification_id_ = 0;
     uint8_t plan_index_ = 0;
     wqn::services::StorageRecoveryPlanSummary plan_;
     wqn::services::StorageRecoveryVerificationResult verification_;

@@ -83,7 +83,8 @@ bool SameFile(const struct stat& value, uint32_t expected_bytes)
 }
 
 esp_err_t CheckSpool(const char* path, uint32_t bytes, const std::array<uint8_t,32>& expected,
-    const RecoveryCandidateBudget& budget, RecoveryCandidateReceiver* decoder = nullptr)
+    const RecoveryCandidateBudget& budget, RecoveryCandidateReceiver* decoder = nullptr,
+    RecoveryCandidateWireSink copy = nullptr, void* context = nullptr)
 {
     auto error = Check(budget);
     if (error != ESP_OK) return error;
@@ -106,6 +107,7 @@ esp_err_t CheckSpool(const char* path, uint32_t bytes, const std::array<uint8_t,
         if (got <= 0 || static_cast<size_t>(got) > want || offset == bytes) return ESP_FAIL;
         if (mbedtls_sha256_update(&hash.context, buffer, got) != 0) return ESP_FAIL;
         if (decoder && (error = decoder->Feed(buffer, static_cast<size_t>(got))) != ESP_OK) return error;
+        if (copy && (error = copy(buffer, static_cast<size_t>(got), context)) != ESP_OK) return error;
         offset += static_cast<size_t>(got);
     }
     struct stat closed{}, named{};
@@ -269,8 +271,9 @@ esp_err_t StageRecoveryCandidateOnOwner(const StorageEvidenceIdentity& source_in
     return ESP_OK;
 }
 
-esp_err_t RecheckRecoveryCandidateStageOnOwner(const RecoveryCandidateStage& requested,
-    const RecoveryCandidateBudget& requested_budget, const RecoveryCandidateSink* scratch_reader)
+static esp_err_t Recheck(const RecoveryCandidateStage& requested,
+    const RecoveryCandidateBudget& requested_budget, const RecoveryCandidateSink* scratch_reader,
+    RecoveryCandidateWireSink copy, void* context)
 {
     if (busy.test_and_set(std::memory_order_acquire)) return ESP_ERR_INVALID_STATE;
     Release release;
@@ -293,12 +296,26 @@ esp_err_t RecheckRecoveryCandidateStageOnOwner(const RecoveryCandidateStage& req
         requested.transfer.bytes != active_stage.transfer.bytes ||
         requested.transfer.files != active_stage.transfer.files) return ESP_ERR_INVALID_STATE;
     const char* path = kPaths[active_slot];
-    if (!scratch_reader) return CheckSpool(path, active_stage.wire_bytes, active_stage.wire_sha256, budget);
+    if (!scratch_reader) return CheckSpool(path, active_stage.wire_bytes, active_stage.wire_sha256, budget,
+        nullptr, copy, context);
     RecoveryCandidateReceiver decoder;
     error = decoder.Begin(active_stage.candidate,*scratch_reader,budget);
     if (error != ESP_OK) return error;
     error = CheckSpool(path,active_stage.wire_bytes,active_stage.wire_sha256,budget,&decoder);
     return error == ESP_OK ? decoder.Finish() : error;
+}
+
+esp_err_t RecheckRecoveryCandidateStageOnOwner(const RecoveryCandidateStage& requested,
+    const RecoveryCandidateBudget& budget, const RecoveryCandidateSink* scratch_reader)
+{
+    return Recheck(requested,budget,scratch_reader,nullptr,nullptr);
+}
+
+esp_err_t CopyRecoveryCandidateWireOnOwner(const RecoveryCandidateStage& requested,
+    const RecoveryCandidateBudget& budget, RecoveryCandidateWireSink copy, void* context)
+{
+    if (!copy) return ESP_ERR_INVALID_ARG;
+    return Recheck(requested,budget,nullptr,copy,context);
 }
 
 } // namespace wqn::runtime

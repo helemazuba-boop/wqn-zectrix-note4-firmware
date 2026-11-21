@@ -16,6 +16,8 @@ from test_recovery_session_source import session_codecs
 from test_storage_recovery import RTOS
 
 MUTATIONS = {
+    "skip-install-readback": ("recovery_install_material.cpp",
+        "return VerifyRetainedRecoveryInstallMaterialOnOwner(plan.sha256,budget);", "return ESP_OK;"),
     "ignore-repair-hold": ("recovery_candidate_stage.cpp",
         "if (repair.status.phase != StorageRepairPhase::kNone)", "if (false)"),
     "ignore-readback-digest": ("recovery_candidate_stage.cpp", "if (digest != expected)", "if (digest != expected && false)"),
@@ -62,7 +64,7 @@ def build(directory, mutation, sdk):
     runtime = ROOT / "main/runtime"
     sources = {name: runtime / name for name in (
         "recovery_candidate_stage.cpp", "recovery_candidate_journal.cpp", "recovery_candidate_checkpoint.cpp",
-        "recovery_candidate_metadata.cpp",
+        "recovery_candidate_metadata.cpp", "recovery_install_material.cpp",
     )}
     if mutation:
         filename, old, new = MUTATIONS[mutation]
@@ -93,7 +95,7 @@ def build(directory, mutation, sdk):
         str(ROOT/"main/runtime/recovery_material_policy.cpp"),
         *session_codecs(directory), str(crc),
         "-lcrypto", "-o", str(target),
-        *[f"-Wl,--wrap={call}" for call in ("open", "write", "read", "fsync", "close", "stat", "fstat", "unlink")],
+        *[f"-Wl,--wrap={call}" for call in ("open", "write", "read", "fsync", "close", "stat", "fstat", "unlink", "rename")],
     ], check=True, timeout=60)
     return target
 

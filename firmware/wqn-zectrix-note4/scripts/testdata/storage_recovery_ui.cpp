@@ -36,6 +36,8 @@ bool saw_word_outbox = false, saw_note_outbox = false;
 bool review_presented = false, saw_verification = false, failed_review = false;
 uint32_t plan_id = 0;
 bool candidate_presented = false, saw_candidate = false;
+bool material_presented = false, saw_material = false, stale_material = false;
+bool material_confirm_command = false;
 unsigned export_progress_polls = 0;
 esp_err_t input_error = ESP_OK, button_task_error = ESP_OK;
 unsigned restarts = 0;
@@ -141,6 +143,20 @@ bool ReadStorageRecoveryVerificationResult(uint32_t id, StorageRecoveryVerificat
     verification->install_plan_sha256.fill(0xab);
     return true;
 }
+bool SubmitStorageRecoveryMaterialPreserve(uint32_t verification_id,
+    const std::array<uint8_t,32>& sha, bool confirmed, uint32_t* id) {
+    CHECK(scenario==10 && material_presented && material_confirm_command && confirmed && !operation_pending);
+    CHECK(verification_id==result.operation_id && result.operation==StorageRecoveryOperation::kVerifyHistory);
+    CHECK(sha[0]==0xab && sha[31]==0xab);
+    result={};
+    *id=++operation_count;
+    result.operation_id=*id;
+    result.operation=StorageRecoveryOperation::kPreserveInstallMaterial;
+    result.error=ESP_OK;
+    operation_pending=true;
+    operation_ready=false;
+    return true;
+}
 bool SubmitStorageRecoveryCandidateReceive(bool confirmed, uint32_t* id) {
     CHECK(scenario == 11 && candidate_presented && confirmed && export_started && !operation_pending);
     operation_pending = true; operation_ready = false;
@@ -230,6 +246,10 @@ DisplaySubmission RequestEpdUiRefresh(const UiFrame& input, const std::string& s
         CHECK(Contains("909192939495969798999a9b9c9d9e9f"));
         CHECK(frame.lines.size() <= 9);
     }
+    if (Contains("保全本次维修材料")) {
+        CHECK(scenario==10 && Contains("安装计划 SHA-256") && frame.lines.size()<=8);
+        CHECK(Contains("abababababababababababababababab"));
+    }
     if (Contains("Word 学习记录副本")) {
         saw_word_outbox=true;
         CHECK(Contains("发布恢复副本") && Contains("400 B") && Contains("未发布") &&
@@ -274,12 +294,19 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay) {
         }
         now += 50;
         const bool plan_review = Contains("联网只读核验");
+        const bool material_review = Contains("保全本次维修材料");
         const bool fail_review = scenario == 10 && plan_review && !failed_review;
         if (fail_review) {
             CHECK(operation_count == 3);
             failed_review = true;
             Event(ButtonId::kConfirm, ButtonEventType::kPress, now);
             now += 2500;
+            Event(ButtonId::kConfirm, ButtonEventType::kRelease, now, 2500);
+        }
+        if (material_review && !stale_material) {
+            stale_material=true;
+            Event(ButtonId::kConfirm, ButtonEventType::kPress, now);
+            now+=2500;
             Event(ButtonId::kConfirm, ButtonEventType::kRelease, now, 2500);
         }
         const bool fail = (scenario == 1 && warning && attempts++ == 0) ||
@@ -292,6 +319,8 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay) {
             results.push_back({outstanding, DisplayStatus::kPresented, outstanding, 0, ESP_OK});
             if (warning) warning_presented = true;
             if (plan_review) review_presented = true;
+            if (material_review) material_presented=true;
+            if (Contains("维修材料已保全并读回")) saw_material=true;
             if (Contains("接收本次导出的维修候选")) candidate_presented = true;
             if (Contains("候选已暂存")) {
                 CHECK(Contains("等待独立核验") && Contains("1438 B") && Contains("可能未收到"));
@@ -339,6 +368,7 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay) {
     if (command == Confirm) Event(ButtonId::kConfirm, ButtonEventType::kShortPress, now);
     if (command == Press) Event(ButtonId::kConfirm, ButtonEventType::kPress, now);
     if (command == Hold) {
+        if (Contains("保全本次维修材料")) material_confirm_command=true;
         Event(ButtonId::kConfirm, ButtonEventType::kPress, now);
         now += 2500; Event(ButtonId::kConfirm, ButtonEventType::kRelease, now, 2500);
     }
@@ -355,6 +385,8 @@ int main() {
         saw_export_identity = saw_export_digest = saw_word_outbox = saw_note_outbox = false;
         review_presented = saw_verification = failed_review = false; plan_id = 0;
         candidate_presented = saw_candidate = false;
+        material_presented = saw_material = stale_material = false;
+        material_confirm_command = false;
         recovery = {};
         if (scenario == 0) commands = {Confirm, Confirm, Down, Confirm, Press, Confirm};
         else if (scenario == 3) commands = {Down, Down, Down, Confirm, Up, Up, Confirm, Press, Confirm};
@@ -364,7 +396,7 @@ int main() {
         else if (scenario == 8) commands = {Confirm, Hold, Down, Down, Down, Confirm, Down, Confirm, Press, Confirm};
         else if (scenario == 9) commands = {Down, Confirm, Press, Confirm};
         else if (scenario == 10) commands = {Down, Down, Confirm, Press, Confirm, Hold,
-            Down, Down, Down, Down, Up, Press, Confirm, Hold, Hold, Confirm, Up, Up, Confirm, Press, Confirm};
+            Down, Down, Down, Down, Up, Press, Confirm, Hold, Hold, Down, Hold, Confirm, Up, Up, Confirm, Press, Confirm};
         else if (scenario == 11) commands = {Down, Down, Confirm, Press, Confirm, Hold,
             Down, Down, Press, Confirm, Hold, Confirm, Up, Up, Confirm, Press, Confirm};
         else if (scenario >= 12) commands = {Confirm, Confirm, Down, Down, Down, Confirm, Hold,
@@ -388,6 +420,7 @@ int main() {
         CHECK(scenario != 7 || !saw_export_digest);
         CHECK((scenario != 8 && scenario != 9) || (inspect_count == 0 && reset_count == 0));
         CHECK(scenario != 10 || (inspect_count == 1 && failed_review && review_presented && saw_verification));
+        CHECK(scenario != 10 || (material_presented && stale_material && saw_material));
         CHECK(scenario != 10 || (saw_word_outbox && saw_note_outbox));
         CHECK(scenario != 5 || (startup_failed && saw_diagnostics && inspect_count == 1));
         CHECK(scenario < 12 || (saw_repair_hold && (saw_repair_progress == (scenario == 12)) && !warning_presented));

@@ -11,6 +11,7 @@
 #include "esp_rom_crc.h"
 #include "runtime/recovery_native_state.h"
 #include "runtime/recovery_candidate_journal.h"
+#include "runtime/recovery_install_plan.h"
 #include "services/storage_recovery_history.h"
 #include "services/storage_recovery_verification.h"
 #include "services/storage_service.h"
@@ -546,8 +547,10 @@ StorageRecoveryVerificationResult Test(std::string_view name, Fault injection, R
     staged.candidate.manifest_sha256.fill(8);
     staged.candidate.domain = Word()?RecoveryCandidateDomain::kWord:RecoveryCandidateDomain::kNote;
     if (fault == Fault::kCandidateOtherExport) staged.source_manifest_sha256[0] ^= 1;
+    RecoveryInstallPlan material;
+    material.bytes=10;
     const auto status = RunStorageRecoveryVerification(request, exported, poll, &cancelled,
-        fault == Fault::kBudget ? kDeadline+1 : kDeadline, &result,proposed_id<0 ? nullptr : &staged);
+        fault == Fault::kBudget ? kDeadline+1 : kDeadline, &result,proposed_id<0 ? nullptr : &staged,&material);
     CHECK(status == expected && result.error == expected && result.phase == phase);
     CHECK((std::find(steps.begin(), steps.end(), "history") != steps.end()) == history);
     CHECK((std::find(steps.begin(), steps.end(), damaged?"recovery-recheck-originals":"recheck") != steps.end()) == recheck);
@@ -576,6 +579,7 @@ StorageRecoveryVerificationResult Test(std::string_view name, Fault injection, R
         CHECK(result.dispositions_sha256!=empty);
         CHECK(result.install_targets==(plan_ready?2:0) && (result.install_plan_sha256!=empty)==plan_ready);
         CHECK(result.install_plan_error==(plan_ready?ESP_OK:recheck_archive?ESP_ERR_INVALID_STATE:ESP_ERR_NOT_FOUND));
+        CHECK(plan_ready ? (material.bytes>0 && material.sha256==result.install_plan_sha256) : material.bytes==0);
         CHECK(candidate_rechecks == unsigned(candidate_status==ESP_OK || fault==Fault::kCandidateSpoolDrift));
         CHECK(result.found_receipts == (damaged?kDamagedObservations-1:kObservations-2) &&
             result.missing_receipts == 1 && result.conflicting_receipts == unsigned(!damaged) &&
@@ -592,6 +596,7 @@ StorageRecoveryVerificationResult Test(std::string_view name, Fault injection, R
             result.install_plan_error==ESP_ERR_NOT_FOUND);
         const std::array<uint8_t,32> empty{};
         CHECK(result.install_plan_sha256==empty && result.dispositions_sha256==empty);
+        CHECK(material.bytes==0);
     }
     damaged_active=false;
     return result;
@@ -645,7 +650,9 @@ void BatchTest(std::string_view name,Fault which,esp_err_t expected,bool swapped
     StorageRecoveryVerificationResult result;
     result.verified_sessions=80;
     result.complete=true;
-    const auto error=RunStorageRecoveryVerificationBatch(plan,exported,poll,nullptr,kDeadline,&result,stage);
+    RecoveryInstallPlan material;
+    material.bytes=10;
+    const auto error=RunStorageRecoveryVerificationBatch(plan,exported,poll,nullptr,kDeadline,&result,stage,&material);
     CHECK(error==expected && result.error==expected && live_originals==0);
     if (expected==ESP_OK) {
         CHECK(result.complete && result.verified_sessions==2 && result.candidate_acknowledgements==2 &&
@@ -658,10 +665,12 @@ void BatchTest(std::string_view name,Fault which,esp_err_t expected,bool swapped
         CHECK(result.dispositions_sha256!=empty);
         CHECK(result.install_targets==(plan_ready?3:0) && (result.install_plan_sha256!=empty)==plan_ready);
         CHECK(result.install_plan_error==(plan_ready?ESP_OK:ESP_ERR_INVALID_STATE));
+        CHECK(plan_ready ? (material.bytes>0 && material.sha256==result.install_plan_sha256) : material.bytes==0);
     } else {
         CHECK(!result.complete && result.verified_sessions==0 && result.candidate_acknowledgements==0 &&
             result.found_receipts==0 && result.originals_fingerprint[0]==0 &&
             result.candidate_manifest_sha256[0]==0 && result.candidate_wire_sha256[0]==0);
+        CHECK(material.bytes==0);
         if (which==Fault::kBatchOriginalDrift) CHECK(candidate_rechecks==2 && history_reads==2);
         if (swapped_pin || which==Fault::kBatchNoMemory) CHECK(steps.empty());
     }

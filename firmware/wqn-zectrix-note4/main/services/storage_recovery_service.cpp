@@ -8,6 +8,7 @@
 #include "esp_timer.h"
 #include "psram_task_stack.h"
 #include "runtime/recovery_candidate_stage.h"
+#include "runtime/recovery_install_material.h"
 #include "services/storage_service.h"
 
 namespace {
@@ -36,6 +37,9 @@ uint32_t g_plan_id = 0;
 int64_t g_plan_expires_us = 0;
 StorageRecoveryVerificationResult g_verification;
 runtime::RecoveryCandidateStage g_staged_candidate;
+runtime::RecoveryInstallPlan g_install_plan;
+uint32_t g_material_id = 0;
+int64_t g_material_expires_us = 0;
 std::atomic<State> g_state{State::kIdle};
 std::atomic<uint32_t> g_next_id{1};
 std::atomic<uint32_t> g_active_export{0}, g_export_progress{0};
@@ -94,6 +98,13 @@ esp_err_t RunOnStorageOwner(void*)
     } else if (g_request.operation == StorageRecoveryOperation::kReceiveCandidate) {
         g_result.error = ReceiveStorageRecoveryCandidateOnOwner(g_last_logical_export, ReadCancelled,
             nullptr, g_request.deadline_us, &g_staged_candidate, &g_result.candidate);
+    } else if (g_request.operation == StorageRecoveryOperation::kPreserveInstallMaterial) {
+        g_result.error = RecheckStorageRecoveryExportOnOwner(g_last_logical_export, ReadCancelled,
+            nullptr, g_request.deadline_us);
+        if (g_result.error == ESP_OK) {
+            g_result.error = runtime::PreserveRecoveryInstallMaterialOnOwner(
+                g_install_plan,g_staged_candidate,{g_request.deadline_us,ReadCancelled,nullptr});
+        }
     } else if (g_request.operation == StorageRecoveryOperation::kExportLogical ||
                g_request.operation == StorageRecoveryOperation::kExportRaw) {
         g_result.error = RunStorageRecoveryExportOnOwner(
@@ -119,15 +130,18 @@ void Coordinator(void*)
         g_result.operation = g_request.operation;
         if (g_request.operation == StorageRecoveryOperation::kVerifyHistory) {
             g_verification = {};
+            g_install_plan.bytes = 0;
             const bool candidate=HasCandidateFor(g_received_plan);
             if (g_received_plan.sessions>1) {
                 g_result.error = candidate ? RunStorageRecoveryVerificationBatch(g_received_plan, g_last_logical_export,
-                    ReadCancelled, nullptr, g_request.deadline_us, &g_verification, g_staged_candidate) : ESP_ERR_INVALID_STATE;
+                    ReadCancelled, nullptr, g_request.deadline_us, &g_verification, g_staged_candidate,
+                    &g_install_plan) : ESP_ERR_INVALID_STATE;
             } else {
                 auto request=g_received_plan.first;
                 if(g_received_plan.damaged.count)request.damaged=&g_received_plan.damaged;
                 g_result.error = RunStorageRecoveryVerification(request, g_last_logical_export,
-                    ReadCancelled, nullptr, g_request.deadline_us, &g_verification, candidate ? &g_staged_candidate : nullptr);
+                    ReadCancelled, nullptr, g_request.deadline_us, &g_verification,
+                    candidate ? &g_staged_candidate : nullptr,&g_install_plan);
             }
             g_received_plan.sessions = 0;
             if (g_active_read.exchange(0, std::memory_order_acq_rel) == 0 && g_verification.complete) {
@@ -135,6 +149,11 @@ void Coordinator(void*)
                 g_result.error = ESP_ERR_INVALID_STATE;
             }
             g_verification.error = g_result.error;
+            if (g_verification.complete && g_result.error==ESP_OK && g_verification.install_plan_error==ESP_OK &&
+                g_install_plan.bytes && g_install_plan.sha256==g_verification.install_plan_sha256) {
+                g_material_id=g_result.operation_id;
+                g_material_expires_us=esp_timer_get_time()+kPlanReviewUs;
+            }
         } else {
             const esp_err_t delivery = ExecuteStorageTransactionNamed(
                 RunOnStorageOwner, nullptr, "boot-storage-recovery");
@@ -145,7 +164,8 @@ void Coordinator(void*)
             }
             if (g_request.operation == StorageRecoveryOperation::kExportLogical)
                 g_last_logical_export = g_result.exported;
-            if (g_request.operation == StorageRecoveryOperation::kReceiveCandidate)
+            if (g_request.operation == StorageRecoveryOperation::kReceiveCandidate ||
+                g_request.operation == StorageRecoveryOperation::kPreserveInstallMaterial)
                 g_active_read.store(0, std::memory_order_release);
             if (g_request.operation == StorageRecoveryOperation::kReceiveVerificationPlan) {
                 if (g_active_read.exchange(0, std::memory_order_acq_rel) == 0 && g_result.error == ESP_OK)
@@ -164,7 +184,7 @@ void Coordinator(void*)
 
 bool Submit(StorageRecoveryOperation operation,
             const runtime::StorageRecoverySnapshot& snapshot, uint32_t* operation_id,
-            uint32_t plan_id = 0)
+            uint32_t plan_id = 0, const std::array<uint8_t,32>* material_sha = nullptr)
 {
     if (operation_id == nullptr) return false;
     taskENTER_CRITICAL(&g_start_lock);
@@ -175,9 +195,15 @@ bool Submit(StorageRecoveryOperation operation,
     if (!g_state.compare_exchange_strong(expected, State::kFilling,
             std::memory_order_acq_rel, std::memory_order_acquire)) return false;
     const bool verify = operation == StorageRecoveryOperation::kVerifyHistory;
+    const bool preserve = operation == StorageRecoveryOperation::kPreserveInstallMaterial;
     const auto now = esp_timer_get_time();
     if (verify && (plan_id == 0 || plan_id != g_plan_id || now >= g_plan_expires_us ||
         g_received_plan.sessions==0 || (g_received_plan.sessions>1 && !HasCandidateFor(g_received_plan)))) {
+        g_state.store(State::kIdle, std::memory_order_release);
+        return false;
+    }
+    if (preserve && (!material_sha || plan_id==0 || plan_id!=g_material_id ||
+        now>=g_material_expires_us || *material_sha!=g_install_plan.sha256)) {
         g_state.store(State::kIdle, std::memory_order_release);
         return false;
     }
@@ -185,6 +211,8 @@ bool Submit(StorageRecoveryOperation operation,
     if (id == 0) id = g_next_id.fetch_add(1, std::memory_order_relaxed);
     g_request = {id, operation, snapshot, 0};
     g_plan_id = 0;
+    g_material_id = 0;
+    if (!preserve) g_install_plan.bytes = 0;
     if (!verify) g_received_plan.sessions = 0;
     const bool export_operation = operation == StorageRecoveryOperation::kExportLogical || operation == StorageRecoveryOperation::kExportRaw;
     g_export_progress.store(0, std::memory_order_relaxed);
@@ -192,9 +220,9 @@ bool Submit(StorageRecoveryOperation operation,
     g_active_export.store(export_operation ? id : 0, std::memory_order_release);
     const bool plan_receive = operation == StorageRecoveryOperation::kReceiveVerificationPlan;
     const bool candidate_receive = operation == StorageRecoveryOperation::kReceiveCandidate;
-    g_active_read.store(verify || plan_receive || candidate_receive ? id : 0, std::memory_order_release);
+    g_active_read.store(verify || preserve || plan_receive || candidate_receive ? id : 0, std::memory_order_release);
     if (export_operation || candidate_receive) g_request.deadline_us = now + 30LL*60*1000000;
-    if (verify) g_request.deadline_us = now + 90LL*1000000;
+    if (verify || preserve) g_request.deadline_us = now + 90LL*1000000;
     if (plan_receive) g_request.deadline_us = now + kPlanIntakeUs;
     *operation_id = id;
     g_state.store(State::kQueued, std::memory_order_release);
@@ -296,6 +324,11 @@ bool SubmitStorageRecoveryVerification(uint32_t plan_id, bool confirmed, uint32_
 bool SubmitStorageRecoveryCandidateReceive(bool confirmed, uint32_t* id)
 {
     return confirmed && Submit(StorageRecoveryOperation::kReceiveCandidate, {}, id);
+}
+bool SubmitStorageRecoveryMaterialPreserve(uint32_t verification_id,
+    const std::array<uint8_t,32>& sha, bool confirmed, uint32_t* id)
+{
+    return confirmed && Submit(StorageRecoveryOperation::kPreserveInstallMaterial,{},id,verification_id,&sha);
 }
 bool CancelStorageRecoveryRead(uint32_t id)
 {

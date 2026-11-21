@@ -11,6 +11,7 @@
 #include "esp_heap_caps.h"
 #include "runtime/recovery_native_state.h"
 #include "runtime/recovery_candidate_journal.h"
+#include "runtime/recovery_install_plan.h"
 #include "services/storage_recovery_history.h"
 #include "services/storage_service.h"
 
@@ -69,9 +70,6 @@ public:
         Add(bytes.data(), bytes.size());
     }
     void Byte(uint8_t value) { Add(&value, 1); }
-    void Size(uint32_t value) {
-        for (unsigned byte=0; byte<4; ++byte) Byte(static_cast<uint8_t>(value >> (byte*8)));
-    }
     bool Finish(std::array<uint8_t,32>* value) {
         return error_ == 0 && mbedtls_sha256_finish(&context_, value->data()) == 0;
     }
@@ -88,6 +86,33 @@ struct InstallTarget {
 
 struct InstallSessionPins {
     InstallTarget journal, checkpoint;
+};
+
+class PlanWriter {
+public:
+    void Add(const void* bytes, size_t count) {
+        if (count > plan.wire.size()-plan.bytes) {
+            overflow = true;
+            return;
+        }
+        std::memcpy(plan.wire.data()+plan.bytes,bytes,count);
+        plan.bytes += count;
+    }
+    template<class T, size_t N>
+    void Add(const std::array<T,N>& bytes) {
+        static_assert(sizeof(T)==1);
+        Add(bytes.data(),bytes.size());
+    }
+    void Byte(uint8_t value) { Add(&value,1); }
+    void Size(uint32_t value) {
+        for (unsigned byte=0; byte<4; ++byte) Byte(static_cast<uint8_t>(value >> (byte*8)));
+    }
+    bool Finish() {
+        return !overflow && mbedtls_sha256(plan.wire.data(),plan.bytes,plan.sha256.data(),0)==0;
+    }
+    RecoveryInstallPlan plan;
+private:
+    bool overflow = false;
 };
 
 bool PinInstallTarget(const char* path, const RecoverySessionSourceObservation& prior,
@@ -121,7 +146,7 @@ bool SameJournalTarget(const InstallTarget& first, const InstallTarget& next)
         first.after.bytes == next.after.bytes && first.after.sha256 == next.after.sha256;
 }
 
-void HashTarget(Digest& hash, const InstallTarget& target)
+void HashTarget(PlanWriter& hash, const InstallTarget& target)
 {
     const auto name_bytes = std::strlen(target.name);
     hash.Byte(static_cast<uint8_t>(name_bytes));
@@ -138,7 +163,7 @@ void HashTarget(Digest& hash, const InstallTarget& target)
 
 esp_err_t MakeInstallPlan(const StorageRecoveryExportResult& exported,
     const RecoveryCandidateStage& stage, const InstallSessionPins* pins,
-    uint8_t sessions, StorageRecoveryVerificationResult* result)
+    uint8_t sessions, StorageRecoveryVerificationResult* result, RecoveryInstallPlan* material)
 {
     if (sessions==0 || !Present(stage.candidate.manifest_sha256) || !Present(stage.wire_sha256) ||
         !Present(exported.transcript_sha256) || stage.wire_bytes < kRecoveryCandidateMinWireBytes ||
@@ -146,7 +171,8 @@ esp_err_t MakeInstallPlan(const StorageRecoveryExportResult& exported,
     for (uint8_t i=1; i<sessions; ++i) {
         if (!SameJournalTarget(pins[0].journal, pins[i].journal)) return ESP_ERR_INVALID_STATE;
     }
-    Digest hash("WQN-R08-INSTALL-PLAN-1");
+    PlanWriter hash;
+    hash.Add(kRecoveryInstallPlanTag,sizeof(kRecoveryInstallPlanTag)-1);
     hash.Byte(static_cast<uint8_t>(stage.candidate.domain));
     hash.Add(exported.capture_id);
     hash.Add(exported.mac);
@@ -163,10 +189,10 @@ esp_err_t MakeInstallPlan(const StorageRecoveryExportResult& exported,
     // Publish the shared ACK journal before its derived checkpoints.
     HashTarget(hash, pins[0].journal);
     for (uint8_t i=0; i<sessions; ++i) HashTarget(hash, pins[i].checkpoint);
-    std::array<uint8_t,32> digest;
-    if (!hash.Finish(&digest)) return ESP_FAIL;
-    result->install_plan_sha256 = digest;
+    if (!hash.Finish()) return ESP_FAIL;
+    result->install_plan_sha256 = hash.plan.sha256;
     result->install_targets = sessions+1;
+    if (material) *material = hash.plan;
     return ESP_OK;
 }
 
@@ -506,7 +532,8 @@ esp_err_t ComparePage(const RecoveryContextPage& page,void* context)
 esp_err_t VerifySession(const StorageRecoveryVerificationRequest& input,
     const StorageRecoveryExportResult& evidence,bool (*cancelled)(void*),void* context,int64_t deadline,
     StorageRecoveryVerificationResult* result,const RecoveryCandidateStage* candidate,
-    RecoveryCandidateReviewSlot slot,uint16_t* candidate_total,InstallSessionPins* batch_pins)
+    RecoveryCandidateReviewSlot slot,uint16_t* candidate_total,InstallSessionPins* batch_pins,
+    RecoveryInstallPlan* material)
 {
     auto request=input;
     const auto exported=evidence;
@@ -622,7 +649,7 @@ esp_err_t VerifySession(const StorageRecoveryVerificationRequest& input,
         InstallSessionPins pins;
         round.staged.install_plan_error=CollectInstallPins(round,&pins);
         if(round.staged.install_plan_error==ESP_OK)
-            round.staged.install_plan_error=MakeInstallPlan(exported,staged_candidate,&pins,1,&round.staged);
+            round.staged.install_plan_error=MakeInstallPlan(exported,staged_candidate,&pins,1,&round.staged,material);
     }
     if((error=round.Check())!=ESP_OK)return fail(error);
     *result=round.staged;
@@ -672,21 +699,25 @@ esp_err_t RecheckBatch(void* context)
 
 esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationRequest& input,
     const StorageRecoveryExportResult& evidence,bool (*cancelled)(void*),void* context,int64_t deadline,
-    StorageRecoveryVerificationResult* result,const RecoveryCandidateStage* candidate)
+    StorageRecoveryVerificationResult* result,const RecoveryCandidateStage* candidate,RecoveryInstallPlan* material)
 {
     if(!result)return ESP_ERR_INVALID_ARG;
     if(g_verifying.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;
     Release release;
-    return VerifySession(input,evidence,cancelled,context,deadline,result,candidate,{},nullptr,nullptr);
+    if(material)material->bytes=0;
+    const auto error=VerifySession(input,evidence,cancelled,context,deadline,result,candidate,{},nullptr,nullptr,material);
+    if(error!=ESP_OK && material)material->bytes=0;
+    return error;
 }
 
 esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationPlan& input,
     const StorageRecoveryExportResult& evidence,bool (*cancelled)(void*),void* context,int64_t deadline,
-    StorageRecoveryVerificationResult* result,const RecoveryCandidateStage& candidate)
+    StorageRecoveryVerificationResult* result,const RecoveryCandidateStage& candidate,RecoveryInstallPlan* material)
 {
     if(!result)return ESP_ERR_INVALID_ARG;
     if(g_verifying.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;
     Release release;
+    if(material)material->bytes=0;
     *result={};
     const auto fail=[&](esp_err_t error){return result->error=error;};
     if(input.damaged.count||input.first.damaged)return fail(ESP_ERR_INVALID_ARG);
@@ -738,7 +769,7 @@ esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationP
         const auto row=plan.Request(i);
         uint16_t journal_total=0;
         const auto error=VerifySession(row,exported,cancelled,context,deadline,&session,&stage,
-            {plan.sessions,i},&journal_total,&scratch->install[i]);
+            {plan.sessions,i},&journal_total,&scratch->install[i],nullptr);
         result->phase=session.phase;
         result->http_status=session.http_status;
         if(error!=ESP_OK)return fail(error);
@@ -797,9 +828,11 @@ esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationP
     combined.other_session_observations=source_observations-seen;
     combined.verified_sessions=plan.sessions;
     if(combined.install_plan_error==ESP_OK)
-        combined.install_plan_error=MakeInstallPlan(exported,stage,scratch->install.data(),plan.sessions,&combined);
-    if(cancelled&&cancelled(context))return fail(ESP_ERR_INVALID_STATE);
-    if(esp_timer_get_time()>=deadline)return fail(ESP_ERR_TIMEOUT);
+        combined.install_plan_error=MakeInstallPlan(exported,stage,scratch->install.data(),plan.sessions,&combined,material);
+    if((cancelled&&cancelled(context)) || esp_timer_get_time()>=deadline) {
+        if(material)material->bytes=0;
+        return fail(esp_timer_get_time()>=deadline?ESP_ERR_TIMEOUT:ESP_ERR_INVALID_STATE);
+    }
     *result=combined;
     return ESP_OK;
 }
