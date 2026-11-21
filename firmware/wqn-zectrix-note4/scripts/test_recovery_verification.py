@@ -12,6 +12,10 @@ from test_storage_recovery import RTOS
 
 ROOT = Path(__file__).resolve().parents[1]
 MUTATIONS = {
+    "skip-damaged-fingerprint-recheck": (
+        "round.rechecked.fingerprint=round.admitted.fingerprint;",
+        "round.rechecked.fingerprint=fingerprint;",
+    ),
     "allow-unconfirmed-candidate-acks": (
         "round.matched_candidate_acks!=round.candidate_journal.acknowledgements",
         "(round.matched_candidate_acks!=round.candidate_journal.acknowledgements && false)",

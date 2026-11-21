@@ -224,7 +224,10 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
         const auto domain = entry.kind == wqn::services::RecoveryVerificationKind::kNote
             ? wqn::runtime::RecoveryJournalDomain::kNote : wqn::runtime::RecoveryJournalDomain::kWord;
         const char* path = wqn::runtime::RecoveryJournalCopyPath(domain, model.plan().journal_role);
-        if (path) {
+        if(plan.damaged_observations){
+            std::snprintf(text,sizeof(text),"损坏副本中核验 %u 条观察",unsigned(plan.damaged_observations));
+            line(text);
+        } else if (path) {
             std::snprintf(text, sizeof(text), "记录来源：%s", path + sizeof("/storage/") - 1);
             line(text);
         }
@@ -238,7 +241,10 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
     } else if (model.page() == Page::kVerificationResult) {
         const auto& result = model.verification();
         if (result.complete) {
-            if (result.verified_sessions>1) {
+            if(result.damaged_observations){
+                std::snprintf(text,sizeof(text),"已只读核验 %u 条损坏副本观察",unsigned(result.damaged_observations));
+                line(text);
+            } else if (result.verified_sessions>1) {
                 std::snprintf(text,sizeof(text),"已只读核验 %u 个会话",unsigned(result.verified_sessions));
                 line(text);
             } else line("只读核验完成");

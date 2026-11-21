@@ -31,7 +31,7 @@ def cases():
                        'controls', ('test_sync_boot_recovery.py', '--mutation', 'ignore-outbox-hold'), r'^FAIL:',
                        r'Sync boot recovery: 3 configurations, [1-9]\d* failures'))
     for mutation in ('skip-interrupted', 'ignore-captured-sha', 'use-temporary-at-boot',
-                     'scan-only-before-first-fault'):
+                     'scan-only-before-first-fault', 'ignore-damaged-observation-sha'):
         result.append(Case(f'journal-source-{mutation}', 'R-08: native source precedence and exact archived bytes',
                            'controls', ('test_recovery_journal.py', '--source', '--mutation', mutation),
                            r'^FAIL bounded-journal:', r'Recovery journal source: \d+ cases, \d+ checks, [1-9]\d* failures'))
@@ -47,7 +47,7 @@ def cases():
                        'runtime', ('test_recovery_verification.py',)))
     for mutation in ('duplicate-receipts', 'skip-source-recheck', 'ignore-receipt-time', 'ignore-retained-candidate',
                      'use-policy-version-as-ordering', 'allow-unconfirmed-candidate-acks', 'skip-candidate-spool-recheck',
-                     'skip-batch-original-recheck', 'skip-batch-ack-coverage'):
+                     'skip-batch-original-recheck', 'skip-batch-ack-coverage', 'skip-damaged-fingerprint-recheck'):
         result.append(Case(f'recovery-verification-{mutation}', 'R-08: unchanged source, unique receipts and exact semantic binding',
                            'controls', ('test_recovery_verification.py', '--mutation', mutation), r'^FAIL verification ',
                            r'Recovery verification: \d+ cases, \d+ checks, [1-9]\d* failures \(host ports; NOT HIL\)'))

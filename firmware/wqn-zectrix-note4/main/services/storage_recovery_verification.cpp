@@ -117,7 +117,7 @@ esp_err_t ReadOriginals(void* context)
     const RecoveryNativeStateRequest source{domain,
         {request.mode,request.session.backup,request.session.bytes,request.session.sha256},
         {domain,request.journal.role,request.journal.bytes,request.journal.sha256},
-        round.candidate!=nullptr};
+        round.candidate!=nullptr,request.damaged,request.expected_session_id};
     if(round.Local()){
         const RecoveryDescriptorPin descriptor{request.descriptor.backup,request.descriptor.bytes,request.descriptor.sha256};
         const RecoveryWordTraversalOptions options{request.mode==static_cast<uint8_t>(word::Mode::kShuffle),
@@ -128,6 +128,7 @@ esp_err_t ReadOriginals(void* context)
     }
     if(error!=ESP_OK)return error;
     if(!round.native||round.native->domain!=domain||!round.native->journal.complete()||
+        round.native->damaged_selection!=(request.damaged!=nullptr)||
         (round.Word()?!round.native->word:!round.native->note)||
         !round.admitted.native_state_complete||!round.admitted.contexts_rechecked||
         !round.admitted.content_source_complete||!round.native->context.pairing_binding_found||
@@ -145,6 +146,16 @@ esp_err_t ReadOriginals(void* context)
 esp_err_t RecheckOriginals(void* context)
 {
     auto& round=*static_cast<Round*>(context);
+    if(round.request.damaged){
+        const auto fingerprint=round.admitted.fingerprint;
+        round.native.reset();
+        const auto error=ReadOriginals(&round);
+        if(error!=ESP_OK)return error;
+        round.rechecked.originals_rechecked=true;
+        round.rechecked.fingerprint=round.admitted.fingerprint;
+        round.admitted.fingerprint=fingerprint;
+        return ESP_OK;
+    }
     const auto error=RecheckRecoverySourcesOnOwner(*round.native,round.admitted,round.budget,&round.rechecked);
     if(error!=ESP_OK)return error;
     if(round.candidate&&round.staged.candidate_journal_error==ESP_OK){
@@ -263,6 +274,14 @@ bool ReceiptMatches(Round& round,const RecoveryJournalRecord& row,const ContextR
         receipt.sequence>=round.staged.server_next_sequence||
         !values::SameUuid(View(receipt.item_id),row.item_id(domain))||
         !SameInstant(View(receipt.occurred_at),row.occurred_at(domain)))return false;
+    if(round.request.damaged){
+        const auto& selection=*round.request.damaged;
+        const auto end=selection.pins.begin()+selection.count;
+        const auto pin=std::find_if(selection.pins.begin(),end,[&](const auto& candidate){
+            return View(candidate.request_id)==row.request_id(domain);
+        });
+        if(pin==end||!values::SameUuid(View(receipt.observation_id),View(pin->receipt_id)))return false;
+    }
     ++round.staged.found_receipts;
     if(round.candidate_journal.Contains(row.request_id(domain),domain))++round.matched_candidate_acks;
     return true;
@@ -320,7 +339,7 @@ esp_err_t VerifySession(const StorageRecoveryVerificationRequest& input,
     StorageRecoveryVerificationResult* result,const RecoveryCandidateStage* candidate,
     RecoveryCandidateReviewSlot slot,uint16_t* candidate_total)
 {
-    const auto request=input;
+    auto request=input;
     const auto exported=evidence;
     *result={};
     const auto fail=[&](esp_err_t error){return result->error=error;};
@@ -329,7 +348,9 @@ esp_err_t VerifySession(const StorageRecoveryVerificationRequest& input,
         request.kind!=RecoveryVerificationKind::kNote)||!values::Uuid(View(request.user_id))||!values::Uuid(View(request.device_id))||
         !values::Uuid(View(request.expected_session_id))||
         !Present(request.capture_id)||!Present(request.manifest_sha256)||!Present(request.session.sha256)||
-        !Present(request.journal.sha256)||!IsPublishedRecoveryJournalCopy(request.journal.role))return fail(ESP_ERR_INVALID_ARG);
+        (!request.damaged&&(!Present(request.journal.sha256)||!IsPublishedRecoveryJournalCopy(request.journal.role)))||
+        (request.damaged&&(candidate||!request.damaged->count||request.damaged->count>kRecoveryDamagedSelectionMax)))
+        return fail(ESP_ERR_INVALID_ARG);
     const bool local=request.kind==RecoveryVerificationKind::kLocalWord;
     const bool shuffle=request.mode==static_cast<uint8_t>(word::Mode::kShuffle);
     const bool has_descriptor=Present(request.descriptor.sha256);
@@ -339,10 +360,20 @@ esp_err_t VerifySession(const StorageRecoveryVerificationRequest& input,
     if(!exported.logical_manifest_verified||!exported.source_complete||!exported.commit_acknowledged||
         request.capture_id!=exported.capture_id||request.manifest_sha256!=exported.manifest_sha256)
         return fail(ESP_ERR_INVALID_STATE);
+    if(request.damaged&&(exported.outbox_inspection_error!=ESP_OK||
+        !exported.outbox[request.kind==RecoveryVerificationKind::kNote?1:0].damaged_frames_scanned))
+        return fail(ESP_ERR_INVALID_STATE);
     const int64_t now=esp_timer_get_time();
     if(deadline<=now)return fail(ESP_ERR_TIMEOUT);
     if(deadline-now>kRoundBudgetUs)return fail(ESP_ERR_INVALID_ARG);
 
+    std::unique_ptr<RecoveryDamagedJournalSelection,decltype(&heap_caps_free)> pins(nullptr,heap_caps_free);
+    if(request.damaged){
+        auto* memory=heap_caps_malloc(sizeof(RecoveryDamagedJournalSelection),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+        if(!memory)return fail(ESP_ERR_NO_MEM);
+        pins.reset(new(memory) RecoveryDamagedJournalSelection(*request.damaged));
+        request.damaged=pins.get();
+    }
     Round round{request,exported,{deadline,cancelled,context},{},{},{},{},{}};
     round.slot=slot;
     const RecoveryCandidateStage staged_candidate=candidate?*candidate:RecoveryCandidateStage{};
@@ -379,6 +410,10 @@ esp_err_t VerifySession(const StorageRecoveryVerificationRequest& input,
         if(!values::SameUuid(sid,entry->session_id(journal.domain())))++round.staged.other_session_observations;
         else if(round.native->material_policy.duplicate_observations[i])++round.staged.duplicate_observations;
         else ++query.receipt_count;
+    }
+    if(request.damaged){
+        if(query.receipt_count!=request.damaged->count)return fail(ESP_ERR_INVALID_RESPONSE);
+        round.staged.damaged_observations=request.damaged->count;
     }
     result->phase=RecoveryVerificationPhase::kHistory;
     RecoveryHistoryProof history;
@@ -472,6 +507,7 @@ esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationP
     Release release;
     *result={};
     const auto fail=[&](esp_err_t error){return result->error=error;};
+    if(input.damaged.count||input.first.damaged)return fail(ESP_ERR_INVALID_ARG);
     // Keep the selection, stage and aggregate scratch off the coordinator
     // stack, which also carries the HTTPS and TLS call chain.
     static_assert(std::is_trivially_destructible_v<BatchWorkspace>);

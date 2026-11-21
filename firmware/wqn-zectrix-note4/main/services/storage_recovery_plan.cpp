@@ -89,7 +89,7 @@ bool Uuid(std::string_view text, std::array<char,37>* output)
     return true;
 }
 
-bool Decode(std::string_view line, StorageRecoveryVerificationRequest* request)
+bool Decode(std::string_view line, StorageRecoveryVerificationRequest* request,bool damaged=false)
 {
     // Nine space-delimited fields after the validated challenge.
     std::array<std::string_view,9> fields;
@@ -113,9 +113,30 @@ bool Decode(std::string_view line, StorageRecoveryVerificationRequest* request)
     return Uuid(fields[2], &request->user_id) && Uuid(fields[3], &request->device_id) &&
         Uuid(fields[4], &request->expected_session_id) &&
         File(fields[5], &request->session) && request->session.bytes != 0 &&
-        Journal(fields[6], &request->journal) &&
+        (damaged ? fields[6]=="-" : Journal(fields[6], &request->journal)) &&
         (local ? File(fields[7], &request->descriptor) && request->descriptor.bytes != 0 : fields[7] == "-") &&
         (local && shuffle ? File(fields[8], &request->eligibility) && request->eligibility.bytes != 0 : fields[8] == "-");
+}
+
+bool DamagedFrame(std::string_view line,runtime::RecoveryDamagedObservationPin* pin)
+{
+    constexpr size_t kUuidAt=90,kRequestAt=kUuidAt+37;
+    if(line.size()<=kRequestAt||line[kUuidAt-1]!=' '||line[kRequestAt-1]!=' '||
+       !Uuid(line.substr(kUuidAt,36),&pin->receipt_id))return false;
+    RecoveryVerificationJournal location;
+    if(!Journal(line.substr(0,73),&location))return false;
+    pin->role=location.role;
+    pin->offset=location.bytes;
+    pin->sha256=location.sha256;
+    for(const char c:line.substr(73,16)){
+        const int digit=Nibble(c);
+        if(digit<0)return false;
+        pin->sequence=(pin->sequence<<4)|static_cast<uint64_t>(digit);
+    }
+    const auto request=line.substr(kRequestAt);
+    if(!protocol::outbox::values::RequestId(request))return false;
+    std::memcpy(pin->request_id.data(),request.data(),request.size());
+    return true;
 }
 
 esp_err_t Write(std::string_view line, const Budget& budget)
@@ -178,7 +199,7 @@ esp_err_t ReceiveStorageRecoveryPlanOnOwner(const StorageRecoveryExportResult& e
     if (error != ESP_OK) return error;
 
     used=0;
-    uint8_t announced=0;
+    uint8_t announced=0,damaged_announced=0;
     for (size_t consumed=0; consumed<kMaxInput;) {
         error=budget.Check();
         if (error != ESP_OK) return error;
@@ -204,10 +225,18 @@ esp_err_t ReceiveStorageRecoveryPlanOnOwner(const StorageRecoveryExportResult& e
         const char role=line.front();
         line.remove_prefix(2+challenge.size());
         if (role=='E') {
-            if (!line.empty() || announced==0 || output->sessions!=announced) return ESP_ERR_INVALID_RESPONSE;
+            if (!line.empty() || (damaged_announced?
+                output->sessions!=1||output->damaged.count!=damaged_announced:
+                announced==0||output->sessions!=announced)) return ESP_ERR_INVALID_RESPONSE;
         } else {
             if (line.empty()) return ESP_ERR_INVALID_RESPONSE;
             line.remove_prefix(1);
+            if(role=='F'){
+                if(!damaged_announced||output->damaged.count>=damaged_announced||
+                   !DamagedFrame(line,&output->damaged.pins[output->damaged.count]))return ESP_ERR_INVALID_RESPONSE;
+                ++output->damaged.count;
+                continue;
+            }
             if (role=='B') {
                 if (announced!=0 || output->sessions!=0 || line.size()!=66 || line[1]!=' ' ||
                     line[0]<'2' || line[0]>'0'+runtime::kRecoveryCandidateReviewSessions)
@@ -222,14 +251,27 @@ esp_err_t ReceiveStorageRecoveryPlanOnOwner(const StorageRecoveryExportResult& e
                         [](uint8_t byte){return byte!=0;})) return ESP_ERR_INVALID_RESPONSE;
                 continue;
             }
-            if (role!='P' || (announced!=0 && output->sessions>=announced)) return ESP_ERR_INVALID_RESPONSE;
+            if(damaged_announced||(role!='P'&&role!='D')||(announced!=0&&output->sessions>=announced))
+                return ESP_ERR_INVALID_RESPONSE;
+            const bool damaged=role=='D';
+            if(damaged){
+                if(announced||output->sessions||line.size()<4||line[2]!=' ')return ESP_ERR_INVALID_RESPONSE;
+                const int high=Nibble(line[0]),low=Nibble(line[1]);
+                if(high<0||low<0||high*16+low<1||
+                   high*16+low>static_cast<int>(runtime::kRecoveryDamagedSelectionMax))return ESP_ERR_INVALID_RESPONSE;
+                damaged_announced=static_cast<uint8_t>(high*16+low);
+                line.remove_prefix(3);
+            }
             StorageRecoveryVerificationRequest request;
-            if (!Decode(line,&request)) return ESP_ERR_INVALID_RESPONSE;
+            if (!Decode(line,&request,damaged)) return ESP_ERR_INVALID_RESPONSE;
+            if(damaged&&(exported.outbox_inspection_error!=ESP_OK||
+                !exported.outbox[request.kind==RecoveryVerificationKind::kNote?1:0].damaged_frames_scanned))
+                return ESP_ERR_INVALID_STATE;
             if (announced!=0 && request.kind==RecoveryVerificationKind::kNote) return ESP_ERR_INVALID_RESPONSE;
             request.capture_id=exported.capture_id;
             request.manifest_sha256=exported.manifest_sha256;
             if (!output->Add(request)) return ESP_ERR_INVALID_RESPONSE;
-            if (announced!=0) continue;
+            if (announced!=0||damaged_announced) continue;
         }
         append("WQVP1 A "sv); append({challenge.data(),challenge.size()}); append("\n"sv);
         error=Write({text,used},budget);

@@ -95,7 +95,9 @@ esp_err_t ContentRun(esp_err_t expected,size_t expected_candidates=1,size_t expe
  C(standard_allocations==0,"zero ordinary C++ allocation in full chain");
  if(expected==ESP_OK&&error==ESP_OK){
   C(np.native_state_complete&&np.content_source_complete&&np.contexts_rechecked,"all three joint completion flags");
-  C(no&&no->content_binding.content_complete&&no->replay.native_replay_complete&&no->material_policy.observation_policy_complete,"real content and native replay both complete");
+  C(no&&no->content_binding.content_complete&&no->material_policy.observation_policy_complete&&
+    (nr.damaged?no->damaged_selection&&!no->replay.native_replay_complete&&!no->journal_source.source_bytes_decoded:
+        !no->damaged_selection&&no->replay.native_replay_complete),"only a complete journal grants native replay proof");
   if(no){const auto& p=no->content_binding;
    C(p.pack_count==pack_fixtures.size()&&p.candidates==expected_candidates&&p.matching==expected_matching&&p.other_sessions==expected_other,"complete source membership counts");
    C(p.source_observations==no->journal.source_observation_count(),"ALL original history counted");
@@ -108,6 +110,36 @@ esp_err_t ContentRun(esp_err_t expected,size_t expected_candidates=1,size_t expe
   C(no.get()==owner_before&&Snapshot()==previous,"failure retains previous entire native/content owner");
  }
  return error;
+}
+void DamagedContentCases(){
+ const auto run=[](bool invalid_item){
+    label=invalid_item?"damaged fact fails actual pack/snapshot membership":"damaged fact binds real session and pack without replay";
+    ContentInit();
+    const auto record=ContentFact(0,invalid_item?missing_item:content_item);
+    auto damaged=record;
+    damaged.back()^=1;
+    Append(&damaged,record);
+    Journal(damaged);
+    RecoveryDamagedJournalSelection selection;
+    selection.count=1;
+    auto& pin=selection.pins[0];
+    pin.offset=record.size();
+    std::strcpy(pin.request_id.data(),"content-request-0001");
+    pin.sha256=Digest(record);
+    nr.damaged=&selection;
+    std::memcpy(nr.damaged_session_id.data(),sid,36);
+    const auto status=ContentRun(invalid_item?ESP_ERR_INVALID_STATE:ESP_OK);
+    if(!invalid_item&&status==ESP_OK){
+        C((word?no->word->remote.next_sequence:no->note->remote.next_sequence)==0,
+          "selected damage evidence never advances the retained session");
+        RecoverySourceRecheckProof normal;
+        C(RecheckRecoverySourcesOnOwner(*no,np,budget,&normal)==ESP_ERR_INVALID_STATE,
+          "normal journal source recheck cannot inherit selected evidence authority");
+    }
+    nr.damaged=nullptr;
+ };
+ run(false);
+ run(true);
 }
 RecoveryContentBindingProof* direct_proof=nullptr;
 RecoverySessionSourceBudget direct_budget;
@@ -204,7 +236,7 @@ void ContentMatrix(bool quick){
 #ifndef WQN_RECOVERY_CONTENT_STATE_HELPERS_ONLY
 int main(int argc,char**){
  cJSON_Hooks hooks{JsonAllocate,std::free};cJSON_InitHooks(&hooks);
- for(bool domain:{true,false}){word=domain;ContentMatrix(argc>1);no.reset();}
+ for(bool domain:{true,false}){word=domain;ContentMatrix(argc>1);DamagedContentCases();no.reset();}
  std::printf("Recovery content state: %u cases, %u checks, %u failures; production source/policy/pack/replay, NVS/VFS ports; NOT HIL\n",content_cases,checks,failures);
  return failures?1:0;
 }

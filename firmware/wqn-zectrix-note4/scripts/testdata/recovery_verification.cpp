@@ -45,6 +45,7 @@ enum class Fault {
     kRecheckDrift, kRecheckUnproven, kFingerprint, kLateCancel,
     kCandidatePrefix, kCandidateSpoolDrift, kCandidateOtherExport, kCandidateCheckpoint, kCandidateMetadata,
     kBatchUnknownAck, kBatchSecondReceiptMissing, kBatchOriginalDrift, kBatchStageDrift, kBatchCancel, kBatchNoMemory,
+    kDamagedFingerprint, kDamagedExportDrift, kDamagedUnheld, kDamagedReceiptIdentity,
 };
 
 unsigned checks=0, failures=0, cases=0;
@@ -64,6 +65,8 @@ int candidate_id = -1;
 unsigned candidate_rechecks = 0;
 bool batch_active=false,batch_rechecking=false;
 unsigned history_reads=0, live_originals=0;
+bool damaged_active=false;
+constexpr unsigned kDamagedObservations=3;
 bool Second() { return batch_active && word_mode==word::Mode::kDictionary; }
 const char* ActiveSid() { return Second() ? kOtherSid : kSid; }
 
@@ -177,11 +180,20 @@ esp_err_t Originals(const RecoveryNativeStateRequest& request, const RecoverySes
     state->domain = request.domain;
     state->context.pairing_binding_found = true;
     state->context.pairing_binding[0] = 19;
-    CHECK(state->journal.Begin(request.domain, kObservations+3) == ESP_OK);
-    CHECK(Feed(state->journal, 0) == ESP_OK && Feed(state->journal, 0, false, true) == ESP_OK);
-    CHECK(Feed(state->journal, 0) == ESP_OK);
-    CHECK(Feed(state->journal, 98, true) == ESP_OK);
-    for (unsigned i=1; i<kObservations; ++i) CHECK(Feed(state->journal, i) == ESP_OK);
+    CHECK((request.damaged!=nullptr)==damaged_active);
+    state->damaged_selection=damaged_active;
+    if(damaged_active){
+        CHECK(request.damaged->count==kDamagedObservations&&
+              std::string_view(request.damaged_session_id.data())==kSid);
+        CHECK(state->journal.Begin(request.domain,kDamagedObservations)==ESP_OK);
+        for(unsigned i=0;i<kDamagedObservations;++i)CHECK(Feed(state->journal,i)==ESP_OK);
+    }else{
+        CHECK(state->journal.Begin(request.domain, kObservations+3) == ESP_OK);
+        CHECK(Feed(state->journal, 0) == ESP_OK && Feed(state->journal, 0, false, true) == ESP_OK);
+        CHECK(Feed(state->journal, 0) == ESP_OK);
+        CHECK(Feed(state->journal, 98, true) == ESP_OK);
+        for (unsigned i=1; i<kObservations; ++i) CHECK(Feed(state->journal, i) == ESP_OK);
+    }
     CHECK(state->journal.Finish() == ESP_OK);
     const RecoveryJournalReplayBudget replay{budget.deadline_us, budget.cancelled, budget.context};
     esp_err_t status;
@@ -201,8 +213,9 @@ esp_err_t Originals(const RecoveryNativeStateRequest& request, const RecoverySes
         NoteSession(state->note->remote);
         status = ValidateRecoveryNoteMaterial(*state->note, state->journal, replay, &state->material_policy);
     }
-    CHECK(status == ESP_OK && state->material_policy.identical_duplicates == 1 &&
-        !state->material_policy.duplicate_observations[0] && state->material_policy.duplicate_observations[1]);
+    CHECK(status == ESP_OK && state->material_policy.identical_duplicates == unsigned(!damaged_active) &&
+        !state->material_policy.duplicate_observations[0] &&
+        state->material_policy.duplicate_observations[1]==!damaged_active);
     if (status != ESP_OK) return status;
     auto& pack = state->content_binding.packs[0];
     state->content_binding.pack_count = 1;
@@ -216,6 +229,7 @@ esp_err_t Originals(const RecoveryNativeStateRequest& request, const RecoverySes
     proof->native_state_complete = proof->contexts_rechecked = true;
     proof->local_descriptor_complete = proof->word_traversal_complete = Local();
     proof->fingerprint[0] = 9;
+    if(damaged_active&&history_reads&&fault==Fault::kDamagedFingerprint)++proof->fingerprint[0];
     if (batch_active) {
         proof->fingerprint[1] = request.session.mode+1;
         if (batch_rechecking && !Second() && fault==Fault::kBatchOriginalDrift) proof->fingerprint[3]=1;
@@ -325,7 +339,8 @@ esp_err_t RecheckStorageRecoveryExportOnOwner(const StorageRecoveryExportResult&
     CHECK(owner && deadline == kDeadline && cancel && !cancel(context));
     CHECK(exported.capture_id[0] == 5 && exported.manifest_sha256[0] == 6);
     steps.push_back("export");
-    return fault == Fault::kExportDrift ? ESP_ERR_INVALID_STATE : ESP_OK;
+    return fault == Fault::kExportDrift || (fault==Fault::kDamagedExportDrift&&history_reads)
+        ? ESP_ERR_INVALID_STATE : ESP_OK;
 }
 esp_err_t FetchStorageRecoveryHistory(const RecoveryHistoryQuery& query, const RecoveryReceiptBudget& budget,
     const RecoveryHistorySink& sink, RecoveryHistoryProof* proof) {
@@ -334,7 +349,8 @@ esp_err_t FetchStorageRecoveryHistory(const RecoveryHistoryQuery& query, const R
     CHECK(std::string_view(query.session_id.data()) == ActiveSid() && std::string_view(query.user_id.data()) == kUser &&
         std::string_view(query.device_id.data()) == kDevice);
     CHECK(query.pairing_binding[0] == 19 && query.source_mac[0] == 2 &&
-        query.elf_sha256[0] == 4 && query.manifest_sha256[0] == 6 && query.receipt_count == (Second()?1:kObservations));
+        query.elf_sha256[0] == 4 && query.manifest_sha256[0] == 6 &&
+        query.receipt_count == (damaged_active?kDamagedObservations:Second()?1:kObservations));
     steps.push_back("history");
     ++history_reads;
     proof->http_status = 200;
@@ -413,6 +429,7 @@ esp_err_t FetchStorageRecoveryHistory(const RecoveryHistoryQuery& query, const R
                 index == 16 ? ReceiptState::kConflict : ReceiptState::kFound;
             row.sequence = fault == Fault::kReceiptSequence && index == 0 ? 19 : index;
             Set(row.item_id, fault == Fault::kWrongReceiptItem && index == 0 ? kSecondItem : kItem);
+            Set(row.observation_id,fault==Fault::kDamagedReceiptIdentity?kSecondItem:kItem);
             Set(row.action, fault == Fault::kReceiptAction && index == 0 ? "unknown" : Action());
             Set(row.occurred_at, fault == Fault::kReceiptTime && index == 0 ?
                 "2026-11-20T00:15:00.011Z" : kSameInstant);
@@ -436,7 +453,7 @@ namespace {
 void Test(std::string_view name, Fault injection, RecoveryVerificationKind domain, esp_err_t expected,
     RecoveryVerificationPhase phase, bool history=false, bool recheck=false,
     word::Mode mode=word::Mode::kSequential, RecoveryJournalCopyRole role=RecoveryJournalCopyRole::kPrimary,
-    int proposed_id=-1, esp_err_t candidate_status=ESP_ERR_NOT_FOUND) {
+    int proposed_id=-1, esp_err_t candidate_status=ESP_ERR_NOT_FOUND,bool damaged=false) {
     ++cases;
     label = name;
     fault = injection;
@@ -444,6 +461,8 @@ void Test(std::string_view name, Fault injection, RecoveryVerificationKind domai
     word_mode = mode;
     journal_role = role;
     candidate_id = proposed_id;
+    damaged_active=damaged;
+    history_reads=0;
     candidate_rechecks = 0;
     now = 1000000;
     owner = fault == Fault::kOnOwner;
@@ -469,6 +488,17 @@ void Test(std::string_view name, Fault injection, RecoveryVerificationKind domai
     request.session.sha256[0] = 10;
     request.journal.role = role;
     request.journal.sha256[0] = 11;
+    RecoveryDamagedJournalSelection selection;
+    if(damaged){
+        selection.count=kDamagedObservations;
+        for(unsigned i=0;i<selection.count;++i){
+            Set(selection.pins[i].request_id,RequestId(i));
+            Set(selection.pins[i].receipt_id,kItem);
+        }
+        request.damaged=&selection;
+        exported.outbox_inspection_error=ESP_OK;
+        exported.outbox[Word()?0:1].damaged_frames_scanned=fault!=Fault::kDamagedUnheld;
+    }
     if (Local()) request.descriptor.sha256[0] = 12;
     if (Local() && word_mode == word::Mode::kShuffle && fault != Fault::kMissingEligibility)
         request.eligibility.sha256[0] = 13;
@@ -485,9 +515,11 @@ void Test(std::string_view name, Fault injection, RecoveryVerificationKind domai
         fault == Fault::kBudget ? kDeadline+1 : kDeadline, &result,proposed_id<0 ? nullptr : &staged);
     CHECK(status == expected && result.error == expected && result.phase == phase);
     CHECK((std::find(steps.begin(), steps.end(), "history") != steps.end()) == history);
-    CHECK((std::find(steps.begin(), steps.end(), "recheck") != steps.end()) == recheck);
+    CHECK((std::find(steps.begin(), steps.end(), damaged?"recovery-recheck-originals":"recheck") != steps.end()) == recheck);
     if (expected == ESP_OK) {
-        CHECK((steps == std::vector<std::string_view>{"recovery-admit-originals", "export", "native",
+        if(damaged) CHECK((steps==std::vector<std::string_view>{"recovery-admit-originals","export","native",
+            "history","recovery-recheck-originals","export","native"}));
+        else CHECK((steps == std::vector<std::string_view>{"recovery-admit-originals", "export", "native",
             "history", "recovery-recheck-originals", "recheck"}));
         CHECK(result.complete && result.http_status == 200 && result.manifest_sha256 == exported.manifest_sha256 &&
             result.originals_fingerprint[0] == 9 && result.context_sha256[0] == 'c');
@@ -501,8 +533,10 @@ void Test(std::string_view name, Fault injection, RecoveryVerificationKind domai
             ESP_ERR_INVALID_RESPONSE : ESP_OK;
         CHECK(result.candidate_metadata_error == (candidate_status==ESP_OK ? metadata_status : ESP_ERR_NOT_FOUND));
         CHECK(candidate_rechecks == unsigned(candidate_status==ESP_OK || fault==Fault::kCandidateSpoolDrift));
-        CHECK(result.found_receipts == kObservations-2 && result.missing_receipts == 1 && result.conflicting_receipts == 1 &&
-            result.duplicate_observations == 1 && result.other_session_observations == 1);
+        CHECK(result.found_receipts == (damaged?kDamagedObservations-1:kObservations-2) &&
+            result.missing_receipts == 1 && result.conflicting_receipts == unsigned(!damaged) &&
+            result.duplicate_observations == unsigned(!damaged) && result.other_session_observations == unsigned(!damaged) &&
+            result.damaged_observations==(damaged?kDamagedObservations:0));
     } else {
         CHECK(!result.complete && result.manifest_sha256[0] == 0 && result.originals_fingerprint[0] == 0 &&
             result.context_sha256[0] == 0 && result.pins == 0 && result.retained_candidates == 0 &&
@@ -512,6 +546,7 @@ void Test(std::string_view name, Fault injection, RecoveryVerificationKind domai
             result.candidate_acknowledgements == 0 && result.candidate_checkpoint_error == ESP_ERR_NOT_FOUND &&
             result.candidate_metadata_error == ESP_ERR_NOT_FOUND);
     }
+    damaged_active=false;
 }
 void BatchTest(std::string_view name,Fault which,esp_err_t expected,bool swapped_pin=false)
 {
@@ -582,6 +617,16 @@ void BatchTest(std::string_view name,Fault which,esp_err_t expected,bool swapped
 int main() {
     using K = RecoveryVerificationKind;
     using P = RecoveryVerificationPhase;
+    for(const auto& [name,kind,fault,error,phase,history,recheck]:{
+        std::tuple{"damaged Note read-only with one missing receipt",K::kNote,Fault::kNone,ESP_OK,P::kComplete,true,true},
+        std::tuple{"damaged local shuffle verifies frozen round",K::kLocalWord,Fault::kNone,ESP_OK,P::kComplete,true,true},
+        std::tuple{"damaged source fingerprint changes after history",K::kNote,Fault::kDamagedFingerprint,ESP_ERR_INVALID_STATE,P::kRecheck,true,true},
+        std::tuple{"damaged export changes after history",K::kNote,Fault::kDamagedExportDrift,ESP_ERR_INVALID_STATE,P::kRecheck,true,true},
+        std::tuple{"damaged receipt mismatch with local bytes",K::kServerWord,Fault::kReceiptTime,ESP_ERR_INVALID_RESPONSE,P::kHistory,true,false},
+        std::tuple{"damaged receipt canonical identity changes",K::kNote,Fault::kDamagedReceiptIdentity,ESP_ERR_INVALID_RESPONSE,P::kHistory,true,false},
+        std::tuple{"damaged request lacks archive hold",K::kNote,Fault::kDamagedUnheld,ESP_ERR_INVALID_STATE,P::kExport,false,false},
+    }) Test(name,fault,kind,error,phase,history,recheck,kind==K::kLocalWord?word::Mode::kShuffle:word::Mode::kSequential,
+        RecoveryJournalCopyRole::kPrimary,-1,ESP_ERR_NOT_FOUND,true);
     Test("server word and two receipt batches", Fault::kNone, K::kServerWord, ESP_OK, P::kComplete, true, true);
     Test("word local segment", Fault::kNone, K::kLocalWord, ESP_OK, P::kComplete, true, true);
     Test("word local shuffle", Fault::kNone, K::kLocalWord, ESP_OK, P::kComplete, true, true, word::Mode::kShuffle);

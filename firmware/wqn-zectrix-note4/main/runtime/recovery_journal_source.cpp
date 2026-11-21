@@ -4,9 +4,11 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <new>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "esp_spiffs.h"
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "mbedtls/sha256.h"
 #include "runtime/storage_evidence.h"
@@ -14,6 +16,8 @@
 #include "runtime/storage_temp_file_lease.h"
 #include "runtime/pack_stream_path_lease.h"
 #include "services/storage_service.h"
+#include "device_protocol/receipt_values.h"
+#include "device_protocol/v3.h"
 
 namespace wqn::runtime {
 namespace {
@@ -36,10 +40,14 @@ esp_err_t Check(const RecoverySessionSourceBudget& budget){
 bool Same(const struct stat& a,const struct stat& b){
     return S_ISREG(a.st_mode)&&S_ISREG(b.st_mode)&&a.st_size==b.st_size&&a.st_mtime==b.st_mtime;
 }
-enum class ReadMode { kSelect, kInspect, kBoot, kTemporary };
+enum class ReadMode { kSelect, kInspect, kBoot, kTemporary, kConflictScan };
+struct FrameVisitor {
+    esp_err_t (*visit)(const RecoveryJournalRecord&,uint32_t,void*);
+    void* context;
+};
 esp_err_t Read(const char* path,RecoveryJournalDomain domain,const RecoverySessionSourceBudget& budget,
     RecoveryJournal* output,RecoverySessionSourceObservation* observed,ReadMode mode=ReadMode::kSelect,
-    RecoveryJournalFrameScan* scan=nullptr){
+    RecoveryJournalFrameScan* scan=nullptr,const FrameVisitor* visitor=nullptr){
     observed->checked=true;const auto fail=[&](esp_err_t e){return observed->read_error=e;};
     if(!observed->RecordPath(path))return fail(ESP_ERR_INVALID_ARG);
     auto e=Check(budget);if(e!=ESP_OK)return fail(e);
@@ -57,7 +65,8 @@ esp_err_t Read(const char* path,RecoveryJournalDomain domain,const RecoverySessi
     const bool boot=mode==ReadMode::kBoot;
     const bool unpublished=mode==ReadMode::kTemporary;
     esp_err_t decode=ESP_OK;
-    if(!boot&&!unpublished){
+    const bool reduce=!boot&&!unpublished&&mode!=ReadMode::kConflictScan;
+    if(reduce){
         decode=observed->size>replay_limit?ESP_ERR_NO_MEM:parsed.Begin(domain,observed->size/row_bytes);
         if(decode!=ESP_OK&&mode==ReadMode::kSelect)return fail(decode);
     }
@@ -82,15 +91,19 @@ esp_err_t Read(const char* path,RecoveryJournalDomain domain,const RecoverySessi
             const size_t take=std::min(row_bytes-used,static_cast<size_t>(got)-at);
             std::memcpy(row.raw.data()+used,scratch+at,take);at+=take;used+=take;
             if(used==row_bytes){
-                if(decode==ESP_OK)decode=boot?CheckRecoveryJournalRecordHeader(domain,row.raw.data(),row_bytes):
+                if(decode==ESP_OK&&(boot||reduce))decode=boot?CheckRecoveryJournalRecordHeader(domain,row.raw.data(),row_bytes):
                     parsed.Feed(row.raw.data(),row_bytes);
                 if(inspect_frames){
                     const auto shape=CheckRecoveryJournalRecordShape(domain,row);
+                    const size_t first=offset+at-row_bytes;
+                    if(visitor&&shape==ESP_OK){
+                        e=visitor->visit(row,first,visitor->context);
+                        if(e!=ESP_OK)return fail(e);
+                    }
                     if(shape==ESP_ERR_INVALID_CRC)++frames.damaged;
                     else if(shape!=ESP_OK)++frames.unsupported;
                     else if(row.kind()!=1)++frames.markers;
                     else{
-                        const size_t first=offset+at-row_bytes;
                         const uint8_t le[]{uint8_t(first),uint8_t(first>>8),uint8_t(first>>16),uint8_t(first>>24)};
                         if(mbedtls_sha256_update(&observation_hash.context,le,sizeof(le))!=0||
                            mbedtls_sha256_update(&observation_hash.context,row.raw.data(),row_bytes)!=0)return fail(ESP_FAIL);
@@ -102,7 +115,7 @@ esp_err_t Read(const char* path,RecoveryJournalDomain domain,const RecoverySessi
         }
         offset+=got;
     }
-    if(decode==ESP_OK&&!boot&&!unpublished){
+    if(decode==ESP_OK&&reduce){
         if(used)decode=ESP_ERR_INVALID_SIZE;
         else{
             decode=parsed.Finish();
@@ -152,6 +165,134 @@ RecoveryJournalCopyState Classify(const RecoverySessionSourceObservation& seen,b
     if(Corrupt(seen))return State::kDamaged;
     return State::kUnsupported;
 }
+
+namespace values=protocol::outbox::values;
+struct DamagedSelection {
+    RecoveryJournalDomain domain;
+    std::array<char,37> session;
+    std::array<RecoveryDamagedObservationPin,kRecoveryDamagedSelectionMax> pins{};
+    std::array<RecoveryJournalRecord,kRecoveryDamagedSelectionMax> frames{};
+    std::bitset<kRecoveryDamagedSelectionMax> found;
+    size_t count;
+    size_t role=0;
+    size_t frame_bytes;
+};
+struct FreeSelection {
+    void operator()(DamagedSelection* value) const {heap_caps_free(value);}
+};
+
+esp_err_t VisitDamaged(const RecoveryJournalRecord& row,uint32_t offset,void* context){
+    auto& review=*static_cast<DamagedSelection*>(context);
+    const auto request=std::string_view(row.request_id(review.domain));
+    const bool observation=row.kind()==1;
+    const bool published=review.role<static_cast<size_t>(RecoveryJournalCopyRole::kTemporary);
+    const bool rejected=review.role>=kRecoveryJournalCopies;
+    const auto sid=observation?std::string_view(row.session_id(review.domain)):std::string_view{};
+    const std::string_view expected_session(review.session.data(),36);
+    const bool same_session=observation&&values::SameUuid(sid,expected_session);
+    const auto sequence=observation?row.sequence(review.domain):0;
+    for(size_t i=0;i<review.count;++i){
+        const auto& pin=review.pins[i];
+        const bool selected=published&&review.role==static_cast<size_t>(pin.role)&&offset==pin.offset;
+        const bool same_request=request==pin.request_id.data();
+        if(!observation){
+            if(selected||(same_request&&row.kind()==3))return ESP_ERR_INVALID_RESPONSE;
+            continue;
+        }
+        const bool same_sequence=same_session&&sequence==pin.sequence;
+        if(!selected&&!same_request&&!same_sequence)continue;
+        if(rejected||!same_request||!same_sequence||sid!=expected_session)
+            return ESP_ERR_INVALID_RESPONSE;
+        Hash hash;
+        std::array<uint8_t,32> digest;
+        if(mbedtls_sha256_starts(&hash.context,0)!=0||
+           mbedtls_sha256_update(&hash.context,row.raw.data(),review.frame_bytes)!=0||
+           mbedtls_sha256_finish(&hash.context,digest.data())!=0)return ESP_FAIL;
+        if(digest!=pin.sha256)return ESP_ERR_INVALID_CRC;
+        if(selected){
+            review.frames[i]=row;
+            review.found.set(i);
+        }
+    }
+    return ESP_OK;
+}
+}
+
+esp_err_t ReadRecoveryDamagedJournalOnOwner(RecoveryJournalDomain domain,
+    const std::array<char,37>& session_id,const RecoveryDamagedObservationPin* pins,size_t count,
+    const RecoverySessionSourceBudget& input,RecoveryJournal* output,std::array<uint8_t,32>* proof){
+    if(!output||!proof||!pins||count==0||count>kRecoveryDamagedSelectionMax||
+       !RecoveryJournalCopyPath(domain,RecoveryJournalCopyRole::kPrimary)||
+       session_id.back()!=0||!values::Uuid(std::string_view(session_id.data(),36)))return ESP_ERR_INVALID_ARG;
+    if(g_reading.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;
+    Release release;
+    const auto budget=input;
+    StorageEvidenceBootContext boot;
+    if(!services::IsStorageServiceTask()||ReadStorageEvidenceBootContextOnOwner(&boot)!=ESP_OK||
+       boot.preservation_only||boot.observed_generation!=kStorageSchemaGeneration||!SourceIdle())return ESP_ERR_INVALID_STATE;
+    const bool word=domain==RecoveryJournalDomain::kWord;
+    const size_t frame_bytes=word?kRecoveryWordRecordBytes:kRecoveryNoteRecordBytes;
+    auto* storage=heap_caps_malloc(sizeof(DamagedSelection),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if(!storage)return ESP_ERR_NO_MEM;
+    std::unique_ptr<DamagedSelection,FreeSelection> review(new(storage) DamagedSelection{domain,session_id,{}, {}, {}, count,0,frame_bytes});
+    std::copy_n(pins,count,review->pins.begin());
+    for(size_t i=0;i<count;++i){
+        const auto& pin=review->pins[i];
+        if(!IsPublishedRecoveryJournalCopy(pin.role)||pin.offset%frame_bytes||pin.offset/frame_bytes>=kRecoveryJournalMaxRecords||
+           pin.request_id.back()!=0||!values::RequestId(pin.request_id.data())||pin.sequence>=protocol::v3::kMaxSafeJsonInteger||
+           std::none_of(pin.sha256.begin(),pin.sha256.end(),[](uint8_t byte){return byte!=0;}))return ESP_ERR_INVALID_ARG;
+        for(size_t j=0;j<i;++j){
+            const auto& earlier=review->pins[j];
+            if(earlier.sequence==pin.sequence||std::strcmp(earlier.request_id.data(),pin.request_id.data())==0||
+               (earlier.role==pin.role&&earlier.offset==pin.offset))return ESP_ERR_INVALID_ARG;
+        }
+    }
+    const char* rejected[][3]={{"/storage/wrej.v1","/storage/wrej.bak","/storage/wrej.tmp"},
+                               {"/storage/nrej.v1","/storage/nrej.bak","/storage/nrej.tmp"}};
+    const FrameVisitor visitor{VisitDamaged,review.get()};
+    Hash fingerprint;
+    if(mbedtls_sha256_starts(&fingerprint.context,0)!=0)return ESP_FAIL;
+    bool any_damaged=false;
+    for(size_t i=0;i<kRecoveryJournalCopies+3;++i){
+        review->role=i;
+        const auto role=static_cast<RecoveryJournalCopyRole>(i);
+        const bool published=IsPublishedRecoveryJournalCopy(role);
+        const char* path=i<kRecoveryJournalCopies?RecoveryJournalCopyPath(domain,role):rejected[word?0:1][i-kRecoveryJournalCopies];
+        RecoverySessionSourceObservation file;
+        RecoveryJournalFrameScan scan;
+        const auto status=Read(path,domain,budget,nullptr,&file,published?ReadMode::kInspect:ReadMode::kConflictScan,&scan,&visitor);
+        const uint8_t absent=file.absent&&status==ESP_ERR_NOT_FOUND;
+        if(!absent){
+            if(file.read_error!=ESP_OK)return file.read_error;
+            if(!scan.complete||scan.unsupported)return ESP_ERR_INVALID_STATE;
+            if(published){
+                if(Classify(file,false)!=RecoveryJournalCopyState::kDamaged)return ESP_ERR_INVALID_STATE;
+                any_damaged=true;
+            }else if(scan.damaged||scan.tail_bytes)return ESP_ERR_INVALID_STATE;
+        }
+        if(mbedtls_sha256_update(&fingerprint.context,&absent,1)!=0||
+           mbedtls_sha256_update(&fingerprint.context,file.sha256.data(),file.sha256.size())!=0||
+           mbedtls_sha256_update(&fingerprint.context,scan.observations_sha256.data(),scan.observations_sha256.size())!=0)
+            return ESP_FAIL;
+    }
+    if(!any_damaged||review->found.count()!=count)return ESP_ERR_NOT_FOUND;
+    RecoveryJournal staged;
+    auto error=staged.Begin(domain,count);if(error!=ESP_OK)return error;
+    for(size_t i=0;i<count;++i){
+        error=staged.Feed(review->frames[i].raw.data(),frame_bytes);if(error!=ESP_OK)return error;
+        const auto& pin=review->pins[i];
+        const uint8_t location[]{static_cast<uint8_t>(pin.role),uint8_t(pin.offset),uint8_t(pin.offset>>8),
+            uint8_t(pin.offset>>16),uint8_t(pin.offset>>24)};
+        if(mbedtls_sha256_update(&fingerprint.context,location,sizeof(location))!=0||
+           mbedtls_sha256_update(&fingerprint.context,pin.sha256.data(),pin.sha256.size())!=0)return ESP_FAIL;
+    }
+    error=staged.Finish();if(error!=ESP_OK)return error;
+    std::array<uint8_t,32> digest;
+    if(mbedtls_sha256_finish(&fingerprint.context,digest.data())!=0)return ESP_FAIL;
+    error=Check(budget);if(error!=ESP_OK)return error;
+    output->Swap(staged);
+    *proof=digest;
+    return ESP_OK;
 }
 uint8_t ProbeRecoveryJournalBootHoldOnOwner(const RecoverySessionSourceBudget& input){
     if(!services::IsStorageServiceTask()||IsStorageEvidenceBootModeActive()||!SourceIdle())return 0;

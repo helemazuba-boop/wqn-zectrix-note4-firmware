@@ -33,6 +33,8 @@ MUTATIONS={
                          'i<kRecoveryJournalCopies;++i)',1),
  'scan-only-before-first-fault':('source','if(inspect_frames){\n                    const auto shape=',
                                 'if(inspect_frames&&decode==ESP_OK){\n                    const auto shape=',1),
+ 'ignore-damaged-observation-sha':('source','if(digest!=pin.sha256)return ESP_ERR_INVALID_CRC;',
+                                    'if(digest!=pin.sha256&&false)return ESP_ERR_INVALID_CRC;',1),
 }
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('--mutation',choices=MUTATIONS);p.add_argument('--source',action='store_true');args=p.parse_args()

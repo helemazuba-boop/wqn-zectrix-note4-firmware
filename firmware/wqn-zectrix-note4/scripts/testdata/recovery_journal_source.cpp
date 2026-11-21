@@ -246,8 +246,49 @@ void CopyCases(){
  fault.clear();cancelled=true;classify("verification cancelled",capture,ESP_ERR_INVALID_STATE);
  J(!status[lane].archive_matches&&!status[lane].held&&status[lane].states[0]==State::kUnchecked,"cancelled result has no committed prefix");
 }
+void DamagedSelectionCases(){
+ const auto domain=word?Domain::kWord:Domain::kNote;
+ const auto original=Row(2,1,0,17,2);
+ auto bad=Row(1,1,0,16,1);
+ bad.back()^=1;
+ auto mixed=bad;
+ Append(mixed,original);
+ std::array<char,37> session{};
+ std::memcpy(session.data(),sid,36);
+ RecoveryDamagedObservationPin pin;
+ pin.offset=RowSize();
+ pin.sequence=17;
+ std::snprintf(pin.request_id.data(),pin.request_id.size(),"journal-request-100002");
+ pin.sha256=Digest(original);
+ const auto valid=pin;
+ const auto verify=[&](const char* name,esp_err_t expected){
+    label=name;++cases;
+    const auto before=files;
+    const auto previous=Snapshot(jo);
+    std::array<uint8_t,32> fingerprint;
+    fingerprint.fill(0xaa);
+    const auto status=ReadRecoveryDamagedJournalOnOwner(domain,session,&pin,1,budget,&jo,&fingerprint);
+    J(status==expected&&files==before&&handles.empty(),"exact disposition with all bytes retained");
+    if(expected==ESP_OK){
+      const auto* row=jo.source_observation(0);
+      J(jo.source_observation_count()==1&&row&&std::equal(original.begin(),original.end(),row->raw.begin())&&
+        fingerprint[0]!=0xaa,"selected frame and family fingerprint returned together");
+    }else J(Snapshot(jo)==previous&&fingerprint[0]==0xaa,"failure preserves previous frame set and fingerprint");
+ };
+ Init(mixed);verify("damaged reader binds both copies and the post-fault offset",ESP_OK);
+ Init(mixed);pin.sha256[0]^=1;verify("damaged selected SHA drift",ESP_ERR_INVALID_CRC);pin=valid;
+ Init(mixed);pin.offset=0;verify("damaged non-observation physical offset",ESP_ERR_NOT_FOUND);pin=valid;
+ Init(mixed);pin.role=CopyRole::kTemporary;verify("unpublished source cannot contribute a selected frame",ESP_ERR_INVALID_ARG);pin=valid;
+ Init(mixed);files[backup]=bad;Append(files[backup],Row(3,1,0,17,2));
+ verify("cross-copy sequence collision",ESP_ERR_INVALID_RESPONSE);
+ Init(mixed);Append(files[backup],Row(2,3,0,0,0));verify("cross-copy suspension",ESP_ERR_INVALID_RESPONSE);
+ Init(mixed);files[word?"/storage/wrej.v1":"/storage/nrej.v1"]=original;
+ verify("rejected copy holds an otherwise exact selected observation",ESP_ERR_INVALID_RESPONSE);
+ Init(mixed);files[backup]=original;verify("readable backup keeps normal journal authority",ESP_ERR_INVALID_STATE);
+ Init(mixed);target="B";fault="close-error";verify("inconclusive close blocks selection",ESP_FAIL);
+}
 int main(){
- for(unsigned domain=0;domain<2;++domain){word=domain==0;SourceCases();CopyCases();}
+ for(unsigned domain=0;domain<2;++domain){word=domain==0;SourceCases();CopyCases();DamagedSelectionCases();}
  std::printf("Recovery journal source: %u cases, %u checks, %u failures; production reader/SDK; NOT HIL\n",cases,checks,failures);
  return failures?1:0;
 }

@@ -51,6 +51,7 @@ bool ExportCancelled(void*) { return g_export_cancelled.load(std::memory_order_a
 bool ReadCancelled(void*) { return g_active_read.load(std::memory_order_acquire) == 0; }
 void ExportProgress(uint32_t bytes, void*) { g_export_progress.store(bytes, std::memory_order_release); }
 bool HasCandidateFor(const StorageRecoveryVerificationPlan& plan) {
+    if(plan.damaged.count)return false;
     const auto domain = plan.first.kind == RecoveryVerificationKind::kNote ?
         runtime::RecoveryCandidateDomain::kNote : runtime::RecoveryCandidateDomain::kWord;
     return g_staged_candidate.staged && g_staged_candidate.candidate.domain == domain &&
@@ -120,7 +121,9 @@ void Coordinator(void*)
                 g_result.error = candidate ? RunStorageRecoveryVerificationBatch(g_received_plan, g_last_logical_export,
                     ReadCancelled, nullptr, g_request.deadline_us, &g_verification, g_staged_candidate) : ESP_ERR_INVALID_STATE;
             } else {
-                g_result.error = RunStorageRecoveryVerification(g_received_plan.first, g_last_logical_export,
+                auto request=g_received_plan.first;
+                if(g_received_plan.damaged.count)request.damaged=&g_received_plan.damaged;
+                g_result.error = RunStorageRecoveryVerification(request, g_last_logical_export,
                     ReadCancelled, nullptr, g_request.deadline_us, &g_verification, candidate ? &g_staged_candidate : nullptr);
             }
             g_received_plan.sessions = 0;
@@ -275,6 +278,7 @@ bool ReadStorageRecoveryPlan(uint32_t id, StorageRecoveryPlanSummary* output)
     output->sessions = g_received_plan.sessions;
     output->journal_role = g_received_plan.first.journal.role;
     output->review_candidate_journal = HasCandidateFor(g_received_plan);
+    output->damaged_observations = g_received_plan.damaged.count;
     for (uint8_t i=0;i<output->sessions;++i) {
         const auto& session=g_received_plan.Session(i);
         auto& target=i==0 ? static_cast<StorageRecoveryPlanSessionSummary&>(*output) : output->remaining[i-1];

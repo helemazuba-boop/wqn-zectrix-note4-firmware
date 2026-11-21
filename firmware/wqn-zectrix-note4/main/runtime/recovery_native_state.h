@@ -14,6 +14,11 @@ struct RecoveryNativeStateRequest {
     RecoverySessionSourceRequest session;
     RecoveryJournalSourceRequest journal;
     bool retain_checkpoint_source=false;
+    // Content verification may use a selected damaged-frame set. In that
+    // path the retained session is never replayed and the journal source
+    // proof remains unset. The selection must remain owned by the caller.
+    const RecoveryDamagedJournalSelection* damaged=nullptr;
+    std::array<char,37> damaged_session_id{};
 };
 // Fixed context allocated in checked PSRAM, never on the owner task's stack.
 // Models and original journal observations are owned; no borrowed input views.
@@ -23,6 +28,8 @@ struct RecoveryNativeState {
     RecoveryWordContextBinding word_binding;
     RecoverySessionSourceProof session_source;
     RecoveryJournalSourceProof journal_source;
+    bool damaged_selection=false;
+    std::array<uint8_t,32> damaged_fingerprint{};
     StorageRecoveryDomainContext context, rechecked_context;
     RecoveryWordContext word_context, rechecked_word_context;
     RecoveryJournal journal;

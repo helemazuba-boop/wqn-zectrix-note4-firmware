@@ -122,6 +122,9 @@ extern "C" int __wrap_open(const char* path,int flags,...){
  for(const auto domain:kJournalDomains)
     for(size_t role=0;role<kRecoveryJournalCopies;++role)
         journal_path|=name==RecoveryJournalCopyPath(domain,static_cast<RecoveryJournalCopyRole>(role));
+ for(const std::string_view rejected:{"/storage/wrej.v1","/storage/wrej.bak","/storage/wrej.tmp",
+                                      "/storage/nrej.v1","/storage/nrej.bak","/storage/nrej.tmp"})
+    journal_path|=name==rejected;
  Test(path==primary||path==backup||journal_path,"only fixed session/journal paths");
  if(path==backup)++backup_opens;
  if(Inject(path)){

@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/recovery_damaged_selection.h"
 #include "runtime/recovery_journal.h"
 #include "runtime/recovery_session_source.h"
 
@@ -29,6 +30,12 @@ struct RecoveryJournalCopies {
     std::array<RecoveryJournalCopyState,kRecoveryJournalCopies> states{};
     std::array<RecoveryJournalFrameScan,kRecoveryJournalCopies> scans;
 };
+// Caller must independently verify the complete logical export before and
+// after networking. Output contains selected observation frames only for
+// content/receipt validation. It cannot stand in for a native replay source.
+esp_err_t ReadRecoveryDamagedJournalOnOwner(RecoveryJournalDomain,
+    const std::array<char,37>& session_id,const RecoveryDamagedObservationPin*,size_t count,
+    const RecoverySessionSourceBudget&,RecoveryJournal*,std::array<uint8_t,32>*);
 // After ordinary mount but before business tasks. Only a complete, proved
 // CRC failure with no readable or inconclusive fallback can request recovery.
 // Timeout and newer formats keep the ordinary boot and its existing guards.

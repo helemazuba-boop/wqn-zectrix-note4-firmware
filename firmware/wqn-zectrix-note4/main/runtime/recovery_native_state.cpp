@@ -46,6 +46,11 @@ esp_err_t Fingerprint(const RecoveryNativeState& state,const StorageRecoveryDoma
     number(static_cast<uint8_t>(state.journal_source.role));
     source(state.journal_source.primary);source(state.journal_source.interrupted);
     source(state.journal_source.selected);
+    if(state.damaged_selection){
+        constexpr char tag[]="WQN-R08-DAMAGED-1";
+        bytes(tag,sizeof(tag)-1);
+        bytes(state.damaged_fingerprint.data(),state.damaged_fingerprint.size());
+    }
     number(c.read_complete);number(c.namespace_found);number(c.word_scope_requested);
     number(c.default_deck_found);bytes(c.default_deck.data(),c.default_deck.size());
     number(c.scope_generation_found);number(c.scope_generation);
@@ -183,7 +188,9 @@ static esp_err_t ReadStateOnOwner(const RecoveryNativeStateRequest& request,
         proof->native_state_complete=proof->contexts_rechecked=proof->content_source_complete=proof->local_descriptor_complete=false;proof->word_traversal_complete=false;proof->fingerprint={};return proof->error=e;
     };
     const bool word=retained.domain==RecoveryJournalDomain::kWord;
+    const bool damaged=retained.damaged!=nullptr;
     if((!word && retained.domain!=RecoveryJournalDomain::kNote) || retained.journal.domain!=retained.domain ||
+        (damaged&&(!verify_content||retained.retain_checkpoint_source))||
         retained_budget.deadline_us<=0 || (verify_descriptor&&(!word||!verify_content||
             (retained.session.mode!=0&&retained.session.mode!=5)))||
        (verify_traversal&&(!verify_descriptor||traversal_options.has_eligibility_pin!=(retained.session.mode==5))))return fail(ESP_ERR_INVALID_ARG);
@@ -229,9 +236,15 @@ static esp_err_t ReadStateOnOwner(const RecoveryNativeStateRequest& request,
         if(retained.retain_checkpoint_source)s.checkpoint_word_source=std::move(s.word);
         s.word=std::move(expanded);
     }
-    error=ReadRecoveryJournalOnOwner(retained.journal,retained_budget,&s.journal,&s.journal_source);
+    if(damaged){
+        const auto sid=word?storage_codec::View(s.word->remote.session_id):storage_codec::View(s.note->remote.session_id);
+        if(sid!=std::string_view(retained.damaged_session_id.data(),36))return fail(ESP_ERR_INVALID_RESPONSE);
+        error=ReadRecoveryDamagedJournalOnOwner(retained.domain,retained.damaged_session_id,
+            retained.damaged->pins.data(),retained.damaged->count,retained_budget,&s.journal,&s.damaged_fingerprint);
+        s.damaged_selection=true;
+    }else error=ReadRecoveryJournalOnOwner(retained.journal,retained_budget,&s.journal,&s.journal_source);
     if(error!=ESP_OK)return fail(error);
-    if(!s.journal_source.source_bytes_decoded || !s.journal.complete())return fail(ESP_ERR_INVALID_STATE);
+    if((!damaged&&!s.journal_source.source_bytes_decoded) || !s.journal.complete())return fail(ESP_ERR_INVALID_STATE);
     const RecoveryJournalReplayBudget replay_budget{retained_budget.deadline_us,retained_budget.cancelled,retained_budget.context};
     error=word?(verify_descriptor?ValidateRecoveryLocalWordMaterial(*s.word,s.journal,replay_budget,&s.material_policy):
         ValidateRecoveryWordMaterial(*s.word,s.journal,replay_budget,&s.material_policy)):
@@ -261,7 +274,9 @@ static esp_err_t ReadStateOnOwner(const RecoveryNativeStateRequest& request,
         if(error!=ESP_OK)return fail(error);
         if(!s.word_traversal.traversal_complete)return fail(ESP_ERR_INVALID_STATE);
     }
-    if(word){
+    if(damaged){
+        if(s.material_policy.matching!=s.journal.source_observation_count())return fail(ESP_ERR_INVALID_RESPONSE);
+    }else if(word){
         BoundedWordSessionOwner replayed;
         error=ReplayRecoveryWordJournal(s.journal,*s.word,replay_budget,&replayed,&s.replay);
         if(error==ESP_OK){
@@ -278,7 +293,7 @@ static esp_err_t ReadStateOnOwner(const RecoveryNativeStateRequest& request,
         }
     }
     if(error!=ESP_OK)return fail(error);
-    if(!s.replay.native_replay_complete || !s.replay.all_groups_covered)return fail(ESP_ERR_INVALID_STATE);
+    if(!damaged&&(!s.replay.native_replay_complete || !s.replay.all_groups_covered))return fail(ESP_ERR_INVALID_STATE);
     error=Check(retained_budget);if(error!=ESP_OK)return fail(error);
     error=Context(word,&s.rechecked_context);if(error!=ESP_OK)return fail(error);
     if(word){

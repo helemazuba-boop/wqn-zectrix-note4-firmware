@@ -111,6 +111,8 @@ int main(int argc, char** argv)
     auto exported = Export();
     if (argc == 3) {
         mode = Mode::kInteractive;
+        exported.outbox_inspection_error=ESP_OK;
+        exported.outbox[0].damaged_frames_scanned=true;
         const std::string manifest(argv[1]);
         if (manifest.size() != 64) return 3;
         for (size_t i = 0; i < 32; ++i)
@@ -118,6 +120,13 @@ int main(int argc, char** argv)
         StorageRecoveryVerificationPlan received;
         if (ReceiveStorageRecoveryPlanOnOwner(exported,nullptr,nullptr,deadline,&received) != ESP_OK) return 1;
         const auto& result=received.first;
+        if(argv[2][0]=='D'){
+            const auto& pin=received.damaged.pins[0];
+            return received.sessions==1&&received.damaged.count==1&&
+                result.kind==RecoveryVerificationKind::kServerWord&&result.mode==0&&
+                pin.role==Role::kPrimary&&pin.offset==200&&pin.sequence==3&&
+                std::string_view(pin.request_id.data())=="request-original-03"?0:2;
+        }
         if (argv[2][0]=='M') {
             return received.sessions==2 && received.candidate_manifest_sha256[0]==0xcc &&
                 received.Session(0).mode==5 && received.Session(1).mode==0 &&
@@ -138,6 +147,17 @@ int main(int argc, char** argv)
     const std::string fields = "L 5 " + std::string(uuid) + " " + uuid + " " + uuid +
         " " + pin + " " + journal + " " + pin + " " + pin;
     const auto accepted = Frame(fields, nonce);
+    const std::string damaged_fields="W 0 "+std::string(uuid)+" "+uuid+" "+uuid+" "+pin+" - - -";
+    const std::string damage_begin="WQVP1 D "+nonce+" 01 "+damaged_fields+"\n";
+    const std::string damage_fact="WQVP1 F "+nonce+" P000000c8"+std::string(64,'b')+
+        "0000000000000003 "+uuid+" request-original-03\n";
+    const std::string damage_end="WQVP1 E "+nonce+"\n";
+    Test("damage admission requires preserved damaged copy status",exported,damage_begin+damage_fact+damage_end,ESP_ERR_INVALID_STATE);
+    auto held=exported;
+    held.outbox_inspection_error=ESP_OK;
+    held.outbox[0].damaged_frames_scanned=true;
+    Test("damage admission requires all announced facts",held,damage_begin+damage_end,ESP_ERR_INVALID_RESPONSE);
+    Test("damage admission rejects additional facts",held,damage_begin+damage_fact+damage_fact+damage_end,ESP_ERR_INVALID_RESPONSE);
     Test("valid after old control and stale plan", exported,
         "WQNT1 F discarded\n"+Frame(fields,std::string(32,'1'))+accepted,ESP_OK);
     const auto batch_begin="WQVP1 B "+nonce+" 2 "+std::string(64,'c')+"\n";

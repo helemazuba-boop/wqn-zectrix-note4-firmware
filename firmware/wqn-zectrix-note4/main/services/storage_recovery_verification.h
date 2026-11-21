@@ -4,6 +4,7 @@
 #include <cstdint>
 #include "services/storage_recovery_export.h"
 #include "runtime/recovery_candidate_scope.h"
+#include "runtime/recovery_damaged_selection.h"
 #include "device_protocol/receipt_values.h"
 
 namespace wqn::runtime { struct RecoveryCandidateStage; }
@@ -38,12 +39,16 @@ struct StorageRecoveryVerificationRequest : RecoveryVerificationSession {
     std::array<uint8_t,16> capture_id{};
     std::array<uint8_t,32> manifest_sha256{};
     RecoveryVerificationJournal journal;
+    // User-confirmed damaged input belongs to the single-session read-only
+    // path. Copied into checked PSRAM before any source or network work.
+    const runtime::RecoveryDamagedJournalSelection* damaged = nullptr;
 };
 
 struct StorageRecoveryVerificationPlan {
     StorageRecoveryVerificationRequest first;
     std::array<RecoveryVerificationSession,runtime::kRecoveryCandidateReviewSessions-1> remaining{};
     std::array<uint8_t,32> candidate_manifest_sha256{};
+    runtime::RecoveryDamagedJournalSelection damaged;
     uint8_t sessions = 0;
 
     const RecoveryVerificationSession& Session(uint8_t index) const {
@@ -56,6 +61,7 @@ struct StorageRecoveryVerificationPlan {
     }
     bool Add(const StorageRecoveryVerificationRequest& request) {
         if (sessions>=runtime::kRecoveryCandidateReviewSessions) return false;
+        if (request.damaged) return false;
         if (sessions==0) {
             first=request;
         } else {
@@ -88,6 +94,7 @@ struct StorageRecoveryVerificationResult {
     esp_err_t candidate_metadata_error = ESP_ERR_NOT_FOUND;
     uint16_t candidate_acknowledgements = 0;
     bool candidate_reviewed = false;
+    uint8_t damaged_observations = 0;
     uint8_t verified_sessions = 0;
     uint64_t server_next_sequence = 0;
     std::array<uint8_t,32> manifest_sha256{}, originals_fingerprint{};
