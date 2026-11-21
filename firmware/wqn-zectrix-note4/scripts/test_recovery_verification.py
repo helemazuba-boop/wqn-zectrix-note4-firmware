@@ -153,6 +153,7 @@ def main():
               ("DEVICE_CONTROL", "WORD_STUDY", "NOTE_STUDY", "OUTBOX_RECEIPTS")),
             str(ROOT / "main/runtime/recovery_journal.cpp"),
             str(ROOT / "main/runtime/recovery_material_policy.cpp"),
+            str(ROOT / "main/runtime/recovery_install_evidence.cpp"),
             str(ROOT / "scripts/testdata/recovery_verification.cpp"),
             str(production), str(names), str(crc), "-lcrypto", "-o", str(binary),
         ], check=True, timeout=60)

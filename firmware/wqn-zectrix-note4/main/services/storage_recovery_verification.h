@@ -9,6 +9,7 @@
 
 namespace wqn::runtime { struct RecoveryCandidateStage; }
 namespace wqn::runtime { struct RecoveryInstallPlan; }
+namespace wqn::runtime { class RecoveryInstallEvidence; }
 
 namespace wqn::services {
 
@@ -118,11 +119,11 @@ struct StorageRecoveryVerificationResult {
 esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationRequest&,
     const StorageRecoveryExportResult&, bool (*cancelled)(void*), void* context,
     int64_t deadline_us, StorageRecoveryVerificationResult*, const runtime::RecoveryCandidateStage* = nullptr,
-    runtime::RecoveryInstallPlan* = nullptr);
+    runtime::RecoveryInstallPlan* = nullptr, runtime::RecoveryInstallEvidence* = nullptr);
 
 esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationPlan&,
     const StorageRecoveryExportResult&, bool (*cancelled)(void*), void* context,
     int64_t deadline_us, StorageRecoveryVerificationResult*, const runtime::RecoveryCandidateStage&,
-    runtime::RecoveryInstallPlan* = nullptr);
+    runtime::RecoveryInstallPlan* = nullptr, runtime::RecoveryInstallEvidence* = nullptr);
 
 } // namespace wqn::services

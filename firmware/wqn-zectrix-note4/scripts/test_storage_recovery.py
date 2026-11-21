@@ -9,7 +9,8 @@ import tempfile
 ERRORS = '''#pragma once
 using esp_err_t=int;
 constexpr int ESP_OK=0, ESP_FAIL=-1, ESP_ERR_NO_MEM=257, ESP_ERR_INVALID_ARG=258,
- ESP_ERR_INVALID_STATE=259, ESP_ERR_NOT_FOUND=261, ESP_ERR_NOT_SUPPORTED=262, ESP_ERR_TIMEOUT=263;
+ ESP_ERR_INVALID_STATE=259, ESP_ERR_NOT_FOUND=261, ESP_ERR_NOT_SUPPORTED=262, ESP_ERR_TIMEOUT=263,
+ ESP_ERR_INVALID_RESPONSE=264;
 inline const char* esp_err_to_name(int) { return "host-error"; }
 '''
 RTOS = '''#pragma once
@@ -73,7 +74,9 @@ def main():
         headers = {
             'esp_err.h': ERRORS, 'freertos/FreeRTOS.h': RTOS,
             'freertos/task.h': '#pragma once\n#include "freertos/FreeRTOS.h"\n',
-            'esp_heap_caps.h': '#pragma once\nvoid heap_caps_free(void*);\n',
+            'esp_heap_caps.h': '#pragma once\n#include <cstddef>\n'
+                'constexpr unsigned MALLOC_CAP_SPIRAM=1,MALLOC_CAP_8BIT=2;\n'
+                'void* heap_caps_malloc(size_t,unsigned);\nvoid heap_caps_free(void*);\n',
             'mbedtls/sha256.h': '#pragma once\nstruct mbedtls_sha256_context {};\n',
             'esp_log.h': '#pragma once\nvoid HostLog(const char*,const char*,...);\n#define ESP_LOGI(...) HostLog(__VA_ARGS__)\n',
             'esp_timer.h': '#pragma once\n#include <cstdint>\nint64_t esp_timer_get_time();\n',
@@ -115,13 +118,16 @@ def main():
         for part in parts:
             binary = tmp/f'fixture-{part}'
             sources = [root/f'scripts/testdata/storage_recovery_{part}.cpp']
-            if part == 'service': sources.append(root/'main/services/storage_recovery_service.cpp')
+            if part == 'service':
+                sources.extend(root/path for path in ('main/services/storage_recovery_service.cpp',
+                    'main/runtime/recovery_install_evidence.cpp'))
             if part == 'ui': sources.append(ui_source)
             subprocess.run(['g++', '-std=c++17', '-pthread', '-Wall', '-Wextra', '-Werror',
                 '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer',
                 '-fno-pie', '-no-pie', f'-DconfigTICK_RATE_HZ={args.tick_hz}',
                 '-I'+str(tmp), '-I'+str(root/'main'), '-I'+str(root/'components/display_service/include'),
                 '-I'+str(root/'components/device_protocol/include'),
+                *(f'-DWQN_{domain}_SCHEMA_SHA256="host"' for domain in ('DEVICE_CONTROL','WORD_STUDY','NOTE_STUDY')),
                 *map(str, sources), '-o', str(binary)], check=True, timeout=60)
             done = subprocess.run([str(binary)], timeout=30, env=dict(os.environ,
                 ASAN_OPTIONS='detect_leaks=1:halt_on_error=1', UBSAN_OPTIONS='halt_on_error=1'))

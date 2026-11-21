@@ -12,6 +12,7 @@
 #include "runtime/recovery_native_state.h"
 #include "runtime/recovery_candidate_journal.h"
 #include "runtime/recovery_install_plan.h"
+#include "runtime/recovery_install_evidence.h"
 #include "services/storage_recovery_history.h"
 #include "services/storage_service.h"
 
@@ -240,6 +241,8 @@ struct Round {
     RecoveryCandidateJournalReview candidate_journal{};
     uint16_t matched_candidate_acks=0;
     Digest dispositions{"WQN-R08-DISPOSITIONS-1"};
+    RecoveryInstallEvidence* install_evidence=nullptr;
+    esp_err_t install_evidence_error=ESP_OK;
 
     RecoveryCandidateBudget CandidateBudget() const { return {budget.deadline_us,budget.cancelled,budget.context}; }
 
@@ -433,6 +436,12 @@ esp_err_t SelectReceipt(size_t at,ContextText<64>* output,void* context)
 void RecordDisposition(Round& round, const RecoveryJournalRecord& row, ReceiptState state,
     bool append_ack, std::string_view observation_id = {})
 {
+    if (round.install_evidence && round.install_evidence_error==ESP_OK) {
+        static_assert(kRecoveryJournalMaxRecords<=UINT16_MAX);
+        const auto index=&row-round.native->journal.source_observation(0);
+        round.install_evidence_error=round.install_evidence->Append(index,static_cast<uint8_t>(state),
+            append_ack,observation_id);
+    }
     round.dispositions.Byte(static_cast<uint8_t>(state));
     round.dispositions.Byte(append_ack);
     round.dispositions.Add(row.raw.data(), round.native->journal.record_bytes());
@@ -533,7 +542,7 @@ esp_err_t VerifySession(const StorageRecoveryVerificationRequest& input,
     const StorageRecoveryExportResult& evidence,bool (*cancelled)(void*),void* context,int64_t deadline,
     StorageRecoveryVerificationResult* result,const RecoveryCandidateStage* candidate,
     RecoveryCandidateReviewSlot slot,uint16_t* candidate_total,InstallSessionPins* batch_pins,
-    RecoveryInstallPlan* material)
+    RecoveryInstallPlan* material,RecoveryInstallEvidence* install_evidence)
 {
     auto request=input;
     const auto exported=evidence;
@@ -601,6 +610,10 @@ esp_err_t VerifySession(const StorageRecoveryVerificationRequest& input,
     std::memcpy(query.session_id.data(),sid.data(),sid.size());
     round.viewport_candidates=round.Word()?round.WordSession().items.size():round.native->note->remote.items.size();
     const auto& journal=round.native->journal;
+    if (install_evidence && round.candidate && round.staged.candidate_journal_error==ESP_OK) {
+        round.install_evidence=install_evidence;
+        round.install_evidence_error=install_evidence->BeginSession(slot.index,journal.summary().records);
+    }
     for(size_t i=0;i<journal.source_observation_count();++i){
         if((error=round.Check())!=ESP_OK)return fail(error);
         const auto* entry=journal.source_observation(i);
@@ -642,7 +655,9 @@ esp_err_t VerifySession(const StorageRecoveryVerificationRequest& input,
     round.staged.complete=true;
     round.staged.verified_sessions=1;
     if(candidate_total)*candidate_total=round.candidate_journal.total_acknowledgements;
-    if(batch_pins && round.staged.candidate_journal_error==ESP_OK &&
+    if(round.install_evidence_error!=ESP_OK) {
+        round.staged.install_plan_error=round.install_evidence_error;
+    } else if(batch_pins && round.staged.candidate_journal_error==ESP_OK &&
         round.staged.candidate_checkpoint_error==ESP_OK && round.staged.candidate_metadata_error==ESP_OK) {
         round.staged.install_plan_error=CollectInstallPins(round,batch_pins);
     } else if(round.staged.install_plan_error==ESP_OK) {
@@ -699,27 +714,36 @@ esp_err_t RecheckBatch(void* context)
 
 esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationRequest& input,
     const StorageRecoveryExportResult& evidence,bool (*cancelled)(void*),void* context,int64_t deadline,
-    StorageRecoveryVerificationResult* result,const RecoveryCandidateStage* candidate,RecoveryInstallPlan* material)
+    StorageRecoveryVerificationResult* result,const RecoveryCandidateStage* candidate,RecoveryInstallPlan* material,
+    RecoveryInstallEvidence* install_evidence)
 {
     if(!result)return ESP_ERR_INVALID_ARG;
     if(g_verifying.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;
     Release release;
     if(material)material->bytes=0;
-    const auto error=VerifySession(input,evidence,cancelled,context,deadline,result,candidate,{},nullptr,nullptr,material);
+    if(install_evidence)*install_evidence={};
+    const auto error=VerifySession(input,evidence,cancelled,context,deadline,result,candidate,
+        {},nullptr,nullptr,material,install_evidence);
     if(error!=ESP_OK && material)material->bytes=0;
+    if(install_evidence && (error!=ESP_OK || result->install_plan_error!=ESP_OK)) *install_evidence={};
     return error;
 }
 
 esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationPlan& input,
     const StorageRecoveryExportResult& evidence,bool (*cancelled)(void*),void* context,int64_t deadline,
-    StorageRecoveryVerificationResult* result,const RecoveryCandidateStage& candidate,RecoveryInstallPlan* material)
+    StorageRecoveryVerificationResult* result,const RecoveryCandidateStage& candidate,RecoveryInstallPlan* material,
+    RecoveryInstallEvidence* install_evidence)
 {
     if(!result)return ESP_ERR_INVALID_ARG;
     if(g_verifying.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;
     Release release;
     if(material)material->bytes=0;
+    if(install_evidence)*install_evidence={};
     *result={};
-    const auto fail=[&](esp_err_t error){return result->error=error;};
+    const auto fail=[&](esp_err_t error){
+        if(install_evidence)*install_evidence={};
+        return result->error=error;
+    };
     if(input.damaged.count||input.first.damaged)return fail(ESP_ERR_INVALID_ARG);
     // Keep the selection, stage and aggregate scratch off the coordinator
     // stack, which also carries the HTTPS and TLS call chain.
@@ -769,7 +793,7 @@ esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationP
         const auto row=plan.Request(i);
         uint16_t journal_total=0;
         const auto error=VerifySession(row,exported,cancelled,context,deadline,&session,&stage,
-            {plan.sessions,i},&journal_total,&scratch->install[i],nullptr);
+            {plan.sessions,i},&journal_total,&scratch->install[i],nullptr,install_evidence);
         result->phase=session.phase;
         result->http_status=session.http_status;
         if(error!=ESP_OK)return fail(error);
@@ -833,6 +857,7 @@ esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationP
         if(material)material->bytes=0;
         return fail(esp_timer_get_time()>=deadline?ESP_ERR_TIMEOUT:ESP_ERR_INVALID_STATE);
     }
+    if(install_evidence && combined.install_plan_error!=ESP_OK)*install_evidence={};
     *result=combined;
     return ESP_OK;
 }

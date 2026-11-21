@@ -31,8 +31,10 @@ constexpr char kB[] = "/storage/r08cand-b.wqc";
 constexpr char kOriginal[] = "/storage/wout.rec";
 constexpr char kTarget[] = "/storage/nout.v1";
 constexpr char kMissingTarget[] = "/storage/nses.v1";
-constexpr char kRepair[] = "/storage/r08repair.txn";
-constexpr char kRepairDraft[] = "/storage/r08repair.tmp";
+constexpr char kRepair[] = "/storage/r08repair-v2.txn";
+constexpr char kRepairDraft[] = "/storage/r08repair-v2.tmp";
+constexpr char kPriorFormat[] = "/storage/r08repair.txn";
+constexpr char kWordTarget[] = "/storage/wout.v1";
 constexpr int64_t kDeadline = 100000000;
 enum class Fault { kNone, kCapacity, kCapacityQuery, kWrite, kNoSpace, kZeroWrite, kInterrupt, kFlush,
     kWriterClose, kReaderClose, kVerifyBytes, kReadbackShort, kReadbackStat, kAbortCleanup,
@@ -714,7 +716,7 @@ bool ReviewHostCandidate(const char* session_path,const char* journal_path,Recov
     return error==ESP_OK && result.checkpoint_error==ESP_OK && result.metadata_error==ESP_OK &&
         result.acknowledgements==1 && result.total_acknowledgements==slot.count && files==before && handles.empty();
 }
-RecoveryInstallPlan MaterialPlan(const Input& candidate)
+RecoveryInstallPlan MaterialPlan(const Input& candidate,const std::array<uint8_t,32>& dispositions)
 {
     Bytes data;
     const auto add=[&](const auto& bytes) { data.insert(data.end(),bytes.begin(),bytes.end()); };
@@ -733,21 +735,25 @@ RecoveryInstallPlan MaterialPlan(const Input& candidate)
     add(accepted.wire_sha256);
     add(Bytes(32,0x56));
     add(Bytes(64,'a'));
-    add(Bytes(32,0x57));
-    data.push_back(2);
-    const auto target=[&](std::string_view name,RecoveryCandidateRole role,const Bytes& body,const Bytes* prior) {
+    add(dispositions);
+    const bool word=accepted.candidate.domain==RecoveryCandidateDomain::kWord;
+    data.push_back(word?3:2);
+    const auto target=[&](std::string_view name,RecoveryCandidateRole role,const Bytes& body,const Bytes* prior,
+        uint8_t slot=0) {
         data.push_back(name.size());
         add(name);
         data.push_back(static_cast<uint8_t>(role));
-        data.push_back(0);
+        data.push_back(slot);
         data.push_back(prior!=nullptr);
         size(prior?prior->size():0);
         add(prior?Hash(*prior):std::array<uint8_t,32>{});
         size(body.size());
         add(Hash(body));
     };
-    target("nout.v1",RecoveryCandidateRole::kJournal,candidate.files[2],&files.at(kTarget));
-    target("nses.v1",RecoveryCandidateRole::kCheckpoint,candidate.files[3],nullptr);
+    target(word?"wout.v1":"nout.v1",RecoveryCandidateRole::kJournal,candidate.files[2],
+        &files.at(word?kWordTarget:kTarget));
+    target(word?"wsq.v1":"nses.v1",RecoveryCandidateRole::kCheckpoint,candidate.files[3],nullptr);
+    if (word) target("wsr.v1",RecoveryCandidateRole::kCheckpoint,candidate.files[4],nullptr,1);
     RecoveryInstallPlan plan;
     plan.bytes=data.size();
     std::copy(data.begin(),data.end(),plan.wire.begin());
@@ -755,12 +761,35 @@ RecoveryInstallPlan MaterialPlan(const Input& candidate)
     return plan;
 }
 
-void MaterialCases(const Input& note)
+void MaterialCases(Input note)
 {
+    const auto first=NativeRow(true,3,1), second=NativeRow(true,2,1), third=NativeRow(true,4,1);
+    const auto ack=NativeRow(true,3,2);
+    note.files[2]=first;
+    for (const auto& bytes : {second,third,ack}) note.files[2].insert(note.files[2].end(),bytes.begin(),bytes.end());
+    Assemble(note);
     StageCase(note,Fault::kNone,ESP_OK);
     files[kTarget]={1,9,1,2};
+    files[kPriorFormat]={1,2,3};
     const auto before=files;
-    const auto plan=MaterialPlan(note);
+    constexpr std::string_view prefix="WQN-R08-DISPOSITIONS-1";
+    Bytes transcript(prefix.begin(),prefix.end());
+    transcript.insert(transcript.end(),{2,2,1});
+    transcript.insert(transcript.end(),first.begin(),first.end());
+    constexpr std::string_view receipt="bbbbbbbb-1111-2222-3333-444444444444";
+    transcript.insert(transcript.end(),receipt.begin(),receipt.end());
+    transcript.insert(transcript.end(),{0,0});
+    transcript.insert(transcript.end(),second.begin(),second.end());
+    transcript.insert(transcript.end(),{1,0});
+    transcript.insert(transcript.end(),third.begin(),third.end());
+    const auto dispositions=Hash(transcript);
+    RecoveryInstallEvidence proof;
+    Check(proof.BeginSession(0,3)==ESP_OK && proof.Append(0,2,true,"BBBBBBBB-1111-2222-3333-444444444444")==ESP_OK &&
+        proof.Append(1,0,false)==ESP_OK && proof.Append(2,1,false)==ESP_OK,"capture compact evidence");
+    const auto plan=MaterialPlan(note,dispositions);
+    const auto preserve=[&](const RecoveryCandidateStage& stage) {
+        return PreserveRecoveryInstallMaterialOnOwner(plan,stage,proof,Budget());
+    };
     RecoveryInstallPlanView checked;
     Check(DecodeRecoveryInstallPlan(plan,&checked)==ESP_OK && checked.count==2 &&
         checked.targets[0].original.sha256==Hash(files.at(kTarget)) &&
@@ -779,51 +808,53 @@ void MaterialCases(const Input& note)
         "rehashing a redirected plan cannot change the native target allowlist");
     auto substituted=accepted;
     substituted.wire_sha256[0]^=1;
-    Check(PreserveRecoveryInstallMaterialOnOwner(plan,substituted,Budget())==ESP_ERR_INVALID_STATE &&
+    Check(preserve(substituted)==ESP_ERR_INVALID_STATE &&
         files==before,"spool substitution rejected before draft creation");
     for (const auto injection : {Fault::kOwner,Fault::kRaw,Fault::kRepairPending,Fault::kRepairUnreadable,
              Fault::kCapacity,Fault::kNoSpace,Fault::kFlush,Fault::kWriterClose,Fault::kVerifyBytes,
              Fault::kReadbackShort,Fault::kRename,Fault::kCancel,Fault::kExpired}) {
         Prepare(injection);
-        Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,Budget())!=ESP_OK &&
+        Check(preserve(accepted)!=ESP_OK &&
             files==before && handles.empty(),"failed preservation keeps originals and staged candidate intact");
     }
     Prepare();
     files[kMissingTarget]={2};
-    Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,Budget())==ESP_ERR_INVALID_STATE &&
+    Check(preserve(accepted)==ESP_ERR_INVALID_STATE &&
         files.at(kMissingTarget)==Bytes{2} && !files.count(kRepair),"formerly absent original must still be absent");
     files.erase(kMissingTarget);
     files[kTarget].back()^=1;
-    Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,Budget())==ESP_ERR_INVALID_CRC &&
+    Check(preserve(accepted)==ESP_ERR_INVALID_CRC &&
         !files.count(kRepair),"changed live original content rejected even at same length");
     files=before;
     files[kRepairDraft]={8,7,6};
     Prepare(Fault::kRepairPending);
-    Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,Budget())==ESP_ERR_INVALID_STATE &&
+    Check(preserve(accepted)==ESP_ERR_INVALID_STATE &&
         files.at(kRepairDraft)==Bytes({8,7,6}),"active repair retains abandoned scratch for inspection");
     Prepare(Fault::kPublishedDamage);
-    Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,Budget())==ESP_ERR_INVALID_CRC &&
+    Check(preserve(accepted)==ESP_ERR_INVALID_CRC &&
         files.count(kRepair) && !files.count(kRepairDraft),
         "post-rename corruption is detected and the suspect published bundle is preserved");
     const auto suspect=files.at(kRepair);
     Prepare();
-    Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,Budget())==ESP_ERR_INVALID_CRC &&
+    Check(preserve(accepted)==ESP_ERR_INVALID_CRC &&
         writes==0 && files.at(kRepair)==suspect,"retry does not replace a corrupt published bundle");
     files=before;
     files[kRepairDraft]={4,2};
     Prepare();
-    Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,Budget())==ESP_OK &&
+    Check(preserve(accepted)==ESP_OK &&
         !files.count(kRepairDraft) && fsyncs==1,"abandoned scratch reclaimed and new bundle synchronized");
     if (!files.count(kRepair)) return;
-    Bytes expected{'W','Q','N','R','0','8','T',1,uint8_t(plan.bytes),uint8_t(plan.bytes>>8)};
+    Bytes expected{'W','Q','N','R','0','8','T',2,uint8_t(plan.bytes),uint8_t(plan.bytes>>8)};
     expected.insert(expected.end(),plan.wire.begin(),plan.wire.begin()+plan.bytes);
     expected.insert(expected.end(),note.bytes.begin(),note.bytes.end());
     expected.insert(expected.end(),before.at(kTarget).begin(),before.at(kTarget).end());
+    expected.insert(expected.end(),{3,0,3,0});
+    expected.insert(expected.end(),proof.data(),proof.data()+proof.size()*kRecoveryInstallEvidenceRowBytes);
     auto with_bundle=before;
     with_bundle[kRepair]=expected;
     Check(files==with_bundle && handles.empty(),"published bundle contains exact candidate and original bytes only");
     Prepare();
-    Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,Budget())==ESP_OK &&
+    Check(preserve(accepted)==ESP_OK &&
         writes==0 && files==with_bundle,"same plan verifies idempotently without rewriting retained bytes");
     accepted={};
     Prepare(Fault::kRepairPending);
@@ -833,6 +864,89 @@ void MaterialCases(const Input& note)
     foreign[0]^=1;
     Check(VerifyRetainedRecoveryInstallMaterialOnOwner(foreign,Budget())==ESP_ERR_INVALID_CRC &&
         files==with_bundle,"foreign transaction identity cannot claim the retained bundle");
+    files.at(kRepair).pop_back();
+    Check(VerifyRetainedRecoveryInstallMaterialOnOwner(plan.sha256,Budget())!=ESP_OK,
+        "truncated evidence is rejected after reboot");
+    files=before;
+    files.erase(kTarget);
+    // A valid wire/plan can still propose an ACK for a missing disposition.
+    // The independent offline check must catch this out-of-set record.
+    const auto wrong_ack=NativeRow(true,2,2);
+    std::copy(wrong_ack.begin(),wrong_ack.end(),note.files[2].end()-wrong_ack.size());
+    Assemble(note);
+    accepted=RecoveryCandidateStage{};
+    Prepare();
+    InputPort input{note};
+    Check(StageRecoveryCandidateOnOwner(source,source_manifest,note.identity,
+        input.Source(note.bytes.size()),Budget(),&accepted)==ESP_OK,"stage digest-valid wrong ACK fixture");
+    files[kTarget]=before.at(kTarget);
+    const auto wrong_plan=MaterialPlan(note,dispositions);
+    Check(PreserveRecoveryInstallMaterialOnOwner(wrong_plan,accepted,proof,Budget())==ESP_ERR_INVALID_RESPONSE &&
+        !files.count(kRepair),"ACK without a matching authenticated disposition is rejected");
+    files.erase(kRepair);
+    note.files[2]=first;
+    for (const auto& bytes:{ack,first,second,third,ack})
+        note.files[2].insert(note.files[2].end(),bytes.begin(),bytes.end());
+    Assemble(note);
+    Prepare();
+    InputPort reused{note};
+    Check(StageRecoveryCandidateOnOwner(source,source_manifest,note.identity,
+        reused.Source(note.bytes.size()),Budget(),&accepted)==ESP_OK,"stage repeated terminal identity fixture");
+    RecoveryInstallEvidence conflict;
+    Check(conflict.BeginSession(0,5)==ESP_OK && conflict.Append(1,2,true,receipt)==ESP_OK &&
+        conflict.Append(2,0,false)==ESP_OK && conflict.Append(3,1,false)==ESP_OK,
+        "capture proof for repeated request identity");
+    Check(PreserveRecoveryInstallMaterialOnOwner(MaterialPlan(note,dispositions),accepted,conflict,Budget())==
+        ESP_ERR_INVALID_RESPONSE && !files.count(kRepair),
+        "a pending row with a historical terminal identity cannot authorize a new ACK");
+}
+
+void BatchMaterialCase(Input word)
+{
+    constexpr std::string_view single="WQN-R08-DISPOSITIONS-1", batch="WQN-R08-DISPOSITIONS-BATCH-1";
+    constexpr std::string_view first_id="11111111-1111-2222-3333-444444444444";
+    constexpr std::string_view second_id="22222222-1111-2222-3333-444444444444";
+    const auto first=NativeRow(false,2,1), second=NativeRow(false,3,1,true);
+    word.files[2]=first;
+    for (const auto& bytes:{second,NativeRow(false,2,2),NativeRow(false,3,2)})
+        word.files[2].insert(word.files[2].end(),bytes.begin(),bytes.end());
+    word.files.push_back(word.files[3]);
+    Assemble(word);
+    Prepare();
+    InputPort input{word};
+    Check(StageRecoveryCandidateOnOwner(source,source_manifest,word.identity,
+        input.Source(word.bytes.size()),Budget(),&accepted)==ESP_OK,"stage Word batch material");
+    files[kWordTarget]={9,8,7};
+    Bytes cumulative(batch.begin(),batch.end());
+    cumulative.push_back(2);
+    const auto add=[&](const Bytes& row,std::string_view id) {
+        Bytes part(single.begin(),single.end());
+        part.insert(part.end(),{1,2,1});
+        part.insert(part.end(),row.begin(),row.end());
+        part.insert(part.end(),id.begin(),id.end());
+        const auto digest=Hash(part);
+        cumulative.insert(cumulative.end(),digest.begin(),digest.end());
+    };
+    add(first,first_id);
+    add(second,second_id);
+    const auto plan=MaterialPlan(word,Hash(cumulative));
+    const auto before=files;
+    RecoveryInstallEvidence duplicate;
+    Check(duplicate.BeginSession(0,2)==ESP_OK && duplicate.Append(0,2,true,first_id)==ESP_OK &&
+        duplicate.BeginSession(1,2)==ESP_OK && duplicate.Append(0,2,true,first_id)==ESP_OK,
+        "construct duplicate cross-session receipt index");
+    Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,duplicate,Budget())==ESP_ERR_INVALID_RESPONSE &&
+        files==before,"one source fact cannot satisfy two session proofs");
+    RecoveryInstallEvidence correct;
+    Check(correct.BeginSession(0,2)==ESP_OK && correct.Append(0,2,true,first_id)==ESP_OK &&
+        correct.BeginSession(1,2)==ESP_OK && correct.Append(1,2,true,second_id)==ESP_OK,
+        "construct two Word session disposition proofs");
+    Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,correct,Budget())==ESP_OK &&
+        files.at(kWordTarget)==before.at(kWordTarget) && files.at(kPriorFormat)==before.at(kPriorFormat),
+        "preserve two Word proofs with legacy bundle and originals intact");
+    accepted={};
+    Check(VerifyRetainedRecoveryInstallMaterialOnOwner(plan.sha256,Budget())==ESP_OK,
+        "verify retained Word session digest ordering independently after clearing stage receipt");
 }
 } // namespace
 
@@ -840,9 +954,9 @@ extern "C" int __wrap_open(const char* name,int flags, ...)
 {
     const bool writable = (flags & O_WRONLY) != 0;
     if (std::strcmp(name,kA) && std::strcmp(name,kB) && std::strcmp(name,kRepair) &&
-        std::strcmp(name,kRepairDraft) && std::strcmp(name,kTarget) && std::strcmp(name,kMissingTarget)) std::abort();
-    if (writable && (!std::strcmp(name,kRepair) || !std::strcmp(name,kTarget) ||
-        !std::strcmp(name,kMissingTarget))) std::abort();
+        std::strcmp(name,kRepairDraft) && std::strcmp(name,kTarget) && std::strcmp(name,kMissingTarget) &&
+        std::strcmp(name,kWordTarget) && std::strcmp(name,"/storage/wsq.v1") && std::strcmp(name,"/storage/wsr.v1")) std::abort();
+    if (writable && std::strcmp(name,kA) && std::strcmp(name,kB) && std::strcmp(name,kRepairDraft)) std::abort();
     if (writable) {
         if ((flags & (O_CREAT|O_EXCL)) != (O_CREAT|O_EXCL)) std::abort();
         if (files.count(name)) { errno = EEXIST; return -1; }
@@ -934,8 +1048,19 @@ extern "C" int __wrap_rename(const char* from,const char* to)
     if (fault==Fault::kRename) return -1;
     files[to]=std::move(files.at(from));
     files.erase(from);
-    if (fault==Fault::kPublishedDamage) files.at(to).back()^=1;
+    if (fault==Fault::kPublishedDamage) {
+        auto& bytes=files.at(to);
+        bytes[bytes.size()-3*kRecoveryInstallEvidenceRowBytes+3]^=1;
+    }
     return 0;
+}
+
+extern "C" off_t __wrap_lseek(int fd,off_t offset,int mode)
+{
+    auto& handle=handles.at(fd);
+    if (mode!=SEEK_SET || offset<0 || static_cast<size_t>(offset)>files.at(handle.name).size()) return -1;
+    handle.offset=offset;
+    return offset;
 }
 
 bool esp_spiffs_mounted(const char*) { return fault != Fault::kMount; }
@@ -1090,6 +1215,7 @@ int main(int argc,char** argv)
     CandidateCheckpointCases(true);
     CandidateCheckpointCases(true,false,true);
     MaterialCases(note);
+    BatchMaterialCase(word);
     std::printf("Recovery candidate staging: %d checks, %d failures (production USB and storage owner, host VFS ports; NOT HIL)\n",checks,failures);
     return failures != 0;
 }

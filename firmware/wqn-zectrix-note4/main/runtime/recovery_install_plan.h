@@ -33,6 +33,7 @@ struct RecoveryInstallPlanView {
     StorageEvidenceIdentity source;
     std::array<uint8_t,32> source_manifest_sha256{}, source_transcript_sha256{};
     std::array<uint8_t,32> candidate_manifest_sha256{}, candidate_wire_sha256{};
+    std::array<uint8_t,32> dispositions_sha256{};
     uint32_t candidate_wire_bytes = 0;
     uint8_t count = 0;
     std::array<RecoveryInstallTarget,kRecoveryInstallTargets> targets;

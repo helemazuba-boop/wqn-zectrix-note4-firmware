@@ -38,6 +38,7 @@ int64_t g_plan_expires_us = 0;
 StorageRecoveryVerificationResult g_verification;
 runtime::RecoveryCandidateStage g_staged_candidate;
 runtime::RecoveryInstallPlan g_install_plan;
+runtime::RecoveryInstallEvidence g_install_evidence;
 uint32_t g_material_id = 0;
 int64_t g_material_expires_us = 0;
 std::atomic<State> g_state{State::kIdle};
@@ -103,7 +104,8 @@ esp_err_t RunOnStorageOwner(void*)
             nullptr, g_request.deadline_us);
         if (g_result.error == ESP_OK) {
             g_result.error = runtime::PreserveRecoveryInstallMaterialOnOwner(
-                g_install_plan,g_staged_candidate,{g_request.deadline_us,ReadCancelled,nullptr});
+                g_install_plan,g_staged_candidate,g_install_evidence,
+                {g_request.deadline_us,ReadCancelled,nullptr});
         }
     } else if (g_request.operation == StorageRecoveryOperation::kExportLogical ||
                g_request.operation == StorageRecoveryOperation::kExportRaw) {
@@ -135,13 +137,13 @@ void Coordinator(void*)
             if (g_received_plan.sessions>1) {
                 g_result.error = candidate ? RunStorageRecoveryVerificationBatch(g_received_plan, g_last_logical_export,
                     ReadCancelled, nullptr, g_request.deadline_us, &g_verification, g_staged_candidate,
-                    &g_install_plan) : ESP_ERR_INVALID_STATE;
+                    &g_install_plan,&g_install_evidence) : ESP_ERR_INVALID_STATE;
             } else {
                 auto request=g_received_plan.first;
                 if(g_received_plan.damaged.count)request.damaged=&g_received_plan.damaged;
                 g_result.error = RunStorageRecoveryVerification(request, g_last_logical_export,
                     ReadCancelled, nullptr, g_request.deadline_us, &g_verification,
-                    candidate ? &g_staged_candidate : nullptr,&g_install_plan);
+                    candidate ? &g_staged_candidate : nullptr,&g_install_plan,&g_install_evidence);
             }
             g_received_plan.sessions = 0;
             if (g_active_read.exchange(0, std::memory_order_acq_rel) == 0 && g_verification.complete) {
@@ -150,11 +152,13 @@ void Coordinator(void*)
             }
             g_verification.error = g_result.error;
             if (g_verification.complete && g_result.error==ESP_OK && g_verification.install_plan_error==ESP_OK &&
-                g_install_plan.bytes && g_install_plan.sha256==g_verification.install_plan_sha256) {
+                g_install_plan.bytes && g_install_plan.sha256==g_verification.install_plan_sha256 &&
+                g_install_evidence.Complete(g_verification.verified_sessions)) {
                 g_material_id=g_result.operation_id;
                 g_material_expires_us=esp_timer_get_time()+kPlanReviewUs;
-            }
+            } else g_install_evidence={};
         } else {
+            if (g_request.operation!=StorageRecoveryOperation::kPreserveInstallMaterial) g_install_evidence={};
             const esp_err_t delivery = ExecuteStorageTransactionNamed(
                 RunOnStorageOwner, nullptr, "boot-storage-recovery");
             if (delivery != ESP_OK) {
@@ -167,6 +171,7 @@ void Coordinator(void*)
             if (g_request.operation == StorageRecoveryOperation::kReceiveCandidate ||
                 g_request.operation == StorageRecoveryOperation::kPreserveInstallMaterial)
                 g_active_read.store(0, std::memory_order_release);
+            if (g_request.operation==StorageRecoveryOperation::kPreserveInstallMaterial) g_install_evidence={};
             if (g_request.operation == StorageRecoveryOperation::kReceiveVerificationPlan) {
                 if (g_active_read.exchange(0, std::memory_order_acq_rel) == 0 && g_result.error == ESP_OK)
                     g_result.error = ESP_ERR_INVALID_STATE;

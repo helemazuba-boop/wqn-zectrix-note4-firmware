@@ -49,7 +49,11 @@ StackType_t* AllocTaskStack(size_t bytes, const char*, bool*) {
     allocation = std::malloc(bytes); return static_cast<StackType_t*>(allocation);
 }
 }
-void heap_caps_free(void* pointer) { CHECK(pointer == allocation); ++frees; std::free(pointer); allocation = nullptr; }
+void* heap_caps_malloc(size_t bytes,unsigned) { return std::malloc(bytes); }
+void heap_caps_free(void* pointer) {
+    if (pointer==allocation) { ++frees; allocation=nullptr; }
+    std::free(pointer);
+}
 TaskHandle_t xTaskCreateStatic(void(*entry)(void*), const char*, uint32_t depth, void* arg,
                              unsigned, StackType_t* stack, StaticTask_t*) {
     CHECK(depth == 8192/sizeof(StackType_t) && stack == allocation);
@@ -110,7 +114,7 @@ esp_err_t ReceiveStorageRecoveryPlanOnOwner(const StorageRecoveryExportResult& e
 esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationRequest& request,
     const StorageRecoveryExportResult& exported, bool(*cancelled)(void*), void* context,
     int64_t deadline, StorageRecoveryVerificationResult* result,const wqn::runtime::RecoveryCandidateStage* candidate,
-    wqn::runtime::RecoveryInstallPlan* material) {
+    wqn::runtime::RecoveryInstallPlan* material, wqn::runtime::RecoveryInstallEvidence* proof) {
     CHECK(!storage_owner && deadline == 91000000LL);
     CHECK(candidate && candidate->staged && candidate->source.capture_id == request.capture_id);
     verification_entered.fetch_add(1);
@@ -126,10 +130,14 @@ esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationReques
     result->manifest_sha256 = exported.manifest_sha256;
     result->install_plan_error=ESP_OK;
     result->install_targets=2;
+    result->verified_sessions=1;
     result->install_plan_sha256.fill(0xab);
     CHECK(material!=nullptr);
     material->bytes=1;
     material->sha256=result->install_plan_sha256;
+    *proof={};
+    CHECK(proof->BeginSession(0,1)==ESP_OK &&
+        proof->Append(0,2,true,"bbbbbbbb-1111-2222-3333-444444444444")==ESP_OK);
     // Return successful work even if cancelled to exercise the race at the
     // coordinator's publication boundary.
     if (cancelled(context)) result->found_receipts = 123;
@@ -138,7 +146,7 @@ esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationReques
 esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationPlan& plan,
     const StorageRecoveryExportResult& exported, bool(*cancelled)(void*), void* context, int64_t deadline,
     StorageRecoveryVerificationResult* result,const wqn::runtime::RecoveryCandidateStage& stage,
-    wqn::runtime::RecoveryInstallPlan*) {
+    wqn::runtime::RecoveryInstallPlan*,wqn::runtime::RecoveryInstallEvidence*) {
     CHECK(!storage_owner && !cancelled(context) && deadline==91000000LL);
     CHECK(plan.sessions==2 && plan.Session(0).mode==0 && plan.Session(1).mode==2);
     CHECK(plan.Request(1).journal.role==wqn::runtime::RecoveryJournalCopyRole::kInterrupted &&
@@ -186,9 +194,10 @@ esp_err_t ExecuteStorageTransactionNamed(StorageTransaction transaction, void* c
 }
 namespace wqn::runtime {
 esp_err_t PreserveRecoveryInstallMaterialOnOwner(const RecoveryInstallPlan& plan,
-    const RecoveryCandidateStage& candidate,const RecoveryCandidateBudget& budget) {
+    const RecoveryCandidateStage& candidate,const RecoveryInstallEvidence& proof,const RecoveryCandidateBudget& budget) {
     CHECK(storage_owner && plan.bytes==1 && plan.sha256[31]==0xab && candidate.staged);
     CHECK(budget.deadline_us==91000000LL && !budget.cancelled(budget.context));
+    CHECK(proof.Complete(1) && proof.count(0)==1);
     return ESP_OK;
 }
 esp_err_t ReadStorageEvidenceBootContextOnOwner(StorageEvidenceBootContext* out) {

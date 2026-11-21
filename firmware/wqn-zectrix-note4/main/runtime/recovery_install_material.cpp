@@ -1,6 +1,7 @@
 #include "runtime/recovery_install_material.h"
 
 #include <algorithm>
+#include <bitset>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -10,9 +11,11 @@
 #include <unistd.h>
 
 #include "esp_spiffs.h"
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "note_store.h"
 #include "runtime/pack_stream_path_lease.h"
+#include "runtime/recovery_journal.h"
 #include "runtime/storage_schema.h"
 #include "runtime/storage_temp_file_lease.h"
 #include "services/storage_service.h"
@@ -20,9 +23,9 @@
 
 namespace wqn::runtime {
 namespace {
-constexpr char kBundle[] = "/storage/r08repair.txn";
-constexpr char kScratch[] = "/storage/r08repair.tmp";
-constexpr uint8_t kBundleTag[]{'W','Q','N','R','0','8','T',1};
+constexpr char kBundle[] = "/storage/r08repair-v2.txn";
+constexpr char kScratch[] = "/storage/r08repair-v2.tmp";
+constexpr uint8_t kBundleTag[]{'W','Q','N','R','0','8','T',2};
 constexpr std::string_view kMount = "/storage/";
 
 struct File {
@@ -190,6 +193,179 @@ esp_err_t CopyOriginal(const RecoveryInstallTarget& target,int copy,const Recove
     return ExactSize(source.fd,pin.bytes) && source.Close()?ESP_OK:ESP_FAIL;
 }
 
+uint16_t Little16(const uint8_t* value)
+{
+    return value[0]|uint16_t(value[1])<<8;
+}
+
+void Put16(uint8_t* out,uint16_t value)
+{
+    out[0]=value&0xff;
+    out[1]=value>>8;
+}
+
+bool Seek(int fd,off_t offset)
+{
+    return lseek(fd,offset,SEEK_SET)==offset;
+}
+
+esp_err_t LocateCandidateJournal(int fd,off_t wire_start,const RecoveryInstallPlanView& view,
+    const RecoveryCandidateBudget& budget,off_t* journal_start)
+{
+    // The complete WQC wire already matched the approved plan SHA. Locate
+    // and bound the journal payload before using its native record bytes.
+    uint8_t header[kRecoveryCandidateFileHeaderBytes];
+    uint64_t at=kRecoveryCandidateHeaderBytes;
+    for (uint8_t ordinal=0;ordinal<3;++ordinal) {
+        if (at+sizeof(header)>view.candidate_wire_bytes || !Seek(fd,wire_start+at)) return ESP_ERR_INVALID_SIZE;
+        const auto error=Read(fd,header,sizeof(header),budget);
+        if (error!=ESP_OK) return error;
+        if (std::memcmp(header,"WQCF",4)!=0 || Little16(header+4)!=ordinal ||
+            header[6]!=ordinal+1 || Little16(header+7)!=0) return ESP_ERR_INVALID_RESPONSE;
+        uint64_t size=0;
+        for (unsigned i=0;i<8;++i) size|=uint64_t(header[9+i])<<(8*i);
+        at+=sizeof(header);
+        if (!size || size>view.candidate_wire_bytes-at) return ESP_ERR_INVALID_SIZE;
+        if (ordinal==2) {
+            if (size!=view.targets[0].candidate_bytes ||
+                !std::equal(view.targets[0].candidate_sha256.begin(),view.targets[0].candidate_sha256.end(),header+17))
+                return ESP_ERR_INVALID_CRC;
+            *journal_start=wire_start+at;
+            return ESP_OK;
+        }
+        at+=size;
+    }
+    return ESP_ERR_INVALID_RESPONSE;
+}
+
+struct AckPointersDeleter {
+    void operator()(const RecoveryJournalRecord** pointers) const { heap_caps_free(pointers); }
+};
+
+esp_err_t VerifyDispositions(int fd,off_t wire_start,off_t proof_start,
+    const RecoveryInstallPlanView& view,const RecoveryCandidateBudget& budget)
+{
+    const uint8_t sessions=view.count-1;
+    uint8_t head[2+2*kRecoveryCandidateReviewSessions];
+    const size_t head_bytes=2+2*sessions;
+    auto error=Read(fd,head,head_bytes,budget);
+    if (error!=ESP_OK) return error;
+    const uint16_t records=Little16(head);
+    if (!records || records>kRecoveryJournalMaxRecords) return ESP_ERR_INVALID_SIZE;
+    size_t rows=0;
+    for (uint8_t slot=0;slot<sessions;++slot) {
+        const auto count=Little16(head+2+2*slot);
+        if (!count) return ESP_ERR_INVALID_SIZE;
+        rows+=count;
+    }
+    if (rows>records || !ExactSize(fd,proof_start+head_bytes+rows*kRecoveryInstallEvidenceRowBytes))
+        return ESP_ERR_INVALID_SIZE;
+    off_t journal_start=0;
+    error=LocateCandidateJournal(fd,wire_start,view,budget,&journal_start);
+    if (error!=ESP_OK) return error;
+    const bool word=view.domain==RecoveryCandidateDomain::kWord;
+    const auto domain=word?RecoveryJournalDomain::kWord:RecoveryJournalDomain::kNote;
+    const size_t stride=word?kRecoveryWordRecordBytes:kRecoveryNoteRecordBytes;
+    const size_t candidate_size=view.targets[0].candidate_bytes;
+    if (candidate_size%stride || candidate_size/stride<=records ||
+        candidate_size/stride>kRecoveryJournalMaxRecords) return ESP_ERR_INVALID_SIZE;
+    const size_t suffix=candidate_size/stride-records;
+    RecoveryJournal journal;
+    if ((error=journal.Begin(domain,records))!=ESP_OK) return error;
+    if (!Seek(fd,journal_start)) return ESP_FAIL;
+    RecoveryJournalRecord native;
+    for (uint16_t i=0;i<records;++i) {
+        if ((error=Read(fd,native.raw.data(),stride,budget))!=ESP_OK) return error;
+        if ((error=journal.Feed(native.raw.data(),stride))!=ESP_OK) return error;
+    }
+    if ((error=journal.Finish())!=ESP_OK) return error;
+    const auto* first=journal.source_observation(0);
+    if (!first || suffix>journal.summary().pending || !Seek(fd,proof_start+head_bytes))
+        return ESP_ERR_INVALID_RESPONSE;
+    std::bitset<kRecoveryJournalMaxRecords> pending,seen;
+    for (size_t i=0;i<journal.summary().pending;++i)
+        pending.set(journal.record(RecoveryJournalGroup::kPending,i)-first);
+    std::unique_ptr<const RecoveryJournalRecord*[],AckPointersDeleter> approved(
+        static_cast<const RecoveryJournalRecord**>(heap_caps_malloc(
+            suffix*sizeof(RecoveryJournalRecord*),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)));
+    if (!approved) return ESP_ERR_NO_MEM;
+    size_t acks=0;
+    Hash aggregate;
+    constexpr uint8_t batch[]="WQN-R08-DISPOSITIONS-BATCH-1";
+    constexpr uint8_t single[]="WQN-R08-DISPOSITIONS-1";
+    if (sessions>1 && (mbedtls_sha256_starts(&aggregate.context,0)!=0 ||
+        mbedtls_sha256_update(&aggregate.context,batch,sizeof(batch)-1)!=0 ||
+        mbedtls_sha256_update(&aggregate.context,&sessions,1)!=0)) return ESP_FAIL;
+    std::array<uint8_t,32> digest;
+    const auto domain_byte=static_cast<uint8_t>(domain);
+    for (uint8_t slot=0;slot<sessions;++slot) {
+        Hash session;
+        if (mbedtls_sha256_starts(&session.context,0)!=0 ||
+            mbedtls_sha256_update(&session.context,single,sizeof(single)-1)!=0 ||
+            mbedtls_sha256_update(&session.context,&domain_byte,1)!=0) return ESP_FAIL;
+        const auto count=Little16(head+2+2*slot);
+        uint16_t previous=0;
+        for (uint16_t i=0;i<count;++i) {
+            RecoveryInstallEvidenceRow raw;
+            if ((error=Read(fd,raw.data(),raw.size(),budget))!=ESP_OK) return error;
+            RecoveryInstallDisposition decision;
+            if (!DecodeRecoveryInstallDisposition(raw,&decision) ||
+                decision.fact_index>=journal.source_observation_count() ||
+                seen.test(decision.fact_index) || (i && decision.fact_index<=previous))
+                return ESP_ERR_INVALID_RESPONSE;
+            const auto* item=journal.source_observation(decision.fact_index);
+            seen.set(decision.fact_index);
+            previous=decision.fact_index;
+            if (decision.append_ack) {
+                if (acks>=suffix || !pending.test(decision.fact_index)) return ESP_ERR_INVALID_RESPONSE;
+                approved[acks++]=item;
+            }
+            const uint8_t flags[]{decision.state,uint8_t(decision.append_ack)};
+            if (mbedtls_sha256_update(&session.context,flags,sizeof(flags))!=0 ||
+                mbedtls_sha256_update(&session.context,item->raw.data(),stride)!=0 ||
+                (decision.state==2 && mbedtls_sha256_update(&session.context,
+                    reinterpret_cast<const uint8_t*>(decision.observation_id.data()),decision.observation_id.size())!=0))
+                return ESP_FAIL;
+        }
+        if (mbedtls_sha256_finish(&session.context,digest.data())!=0 ||
+            (sessions>1 && mbedtls_sha256_update(&aggregate.context,digest.data(),digest.size())!=0)) return ESP_FAIL;
+    }
+    if (sessions>1 && mbedtls_sha256_finish(&aggregate.context,digest.data())!=0) return ESP_FAIL;
+    if (digest!=view.dispositions_sha256) return ESP_ERR_INVALID_CRC;
+    if (acks!=suffix || !Seek(fd,journal_start+size_t(records)*stride)) return ESP_ERR_INVALID_RESPONSE;
+    auto* const begin=approved.get();
+    auto* const end=begin+acks;
+    const auto id=[domain](const RecoveryJournalRecord* row) { return row->request_id(domain); };
+    std::sort(begin,end,[&](const auto* left,const auto* right) { return std::strcmp(id(left),id(right))<0; });
+    for (size_t i=1;i<acks;++i)
+        if (std::strcmp(id(begin[i-1]),id(begin[i]))==0) return ESP_ERR_INVALID_RESPONSE;
+    const auto lookup=[&](const char* key) {
+        return std::lower_bound(begin,end,key,
+            [&](const auto* row,const char* name) { return std::strcmp(id(row),name)<0; });
+    };
+    for (const auto group:{RecoveryJournalGroup::kAcknowledged,RecoveryJournalGroup::kSuspended}) {
+        const size_t count=group==RecoveryJournalGroup::kAcknowledged?
+            journal.summary().acknowledged:journal.summary().suspended;
+        for (size_t i=0;i<count;++i) {
+            if ((error=Check(budget))!=ESP_OK) return error;
+            const auto* key=id(journal.record(group,i));
+            const auto match=lookup(key);
+            if (match!=end && std::strcmp(id(*match),key)==0) return ESP_ERR_INVALID_RESPONSE;
+        }
+    }
+    pending.reset();
+    for (size_t i=0;i<suffix;++i) {
+        if ((error=Read(fd,native.raw.data(),stride,budget))!=ESP_OK) return error;
+        if ((error=ValidateRecoveryCandidateAck(domain,native))!=ESP_OK) return error;
+        const auto key=id(&native);
+        const auto match=lookup(key);
+        if (match==end || std::strcmp(id(*match),key)!=0 || pending.test(match-begin))
+            return ESP_ERR_INVALID_RESPONSE;
+        pending.set(match-begin);
+    }
+    return Check(budget);
+}
+
 esp_err_t ReadBundle(const char* path,const std::array<uint8_t,32>& plan_sha256,const RecoveryCandidateBudget& budget)
 {
     File file;
@@ -208,9 +384,9 @@ esp_err_t ReadBundle(const char* path,const std::array<uint8_t,32>& plan_sha256,
     RecoveryInstallPlanView view;
     error=DecodeRecoveryInstallPlan(plan,&view);
     if (error!=ESP_OK) return error;
-    uint64_t bytes=sizeof(head)+plan.bytes+view.candidate_wire_bytes;
-    for (uint8_t i=0;i<view.count;++i) bytes+=view.targets[i].original.bytes;
-    if (!ExactSize(file.fd,bytes)) return ESP_ERR_INVALID_SIZE;
+    const off_t wire_start=sizeof(head)+plan.bytes;
+    off_t proof_start=wire_start+view.candidate_wire_bytes;
+    for (uint8_t i=0;i<view.count;++i) proof_start+=view.targets[i].original.bytes;
     error=Section(file.fd,view.candidate_wire_bytes,view.candidate_wire_sha256,budget);
     if (error!=ESP_OK) return error;
     for (uint8_t i=0;i<view.count;++i) {
@@ -218,7 +394,9 @@ esp_err_t ReadBundle(const char* path,const std::array<uint8_t,32>& plan_sha256,
         if (pin.presence==StorageEvidenceFilePresence::kPresent &&
             (error=Section(file.fd,pin.bytes,pin.sha256,budget))!=ESP_OK) return error;
     }
-    return ExactSize(file.fd,bytes) && file.Close()?Check(budget):ESP_FAIL;
+    error=VerifyDispositions(file.fd,wire_start,proof_start,view,budget);
+    if (error!=ESP_OK) return error;
+    return file.Close()?Check(budget):ESP_FAIL;
 }
 } // namespace
 
@@ -238,18 +416,18 @@ esp_err_t DecodeRecoveryInstallPlan(const RecoveryInstallPlan& plan,RecoveryInst
         !input.Byte(domain) || (domain!=1 && domain!=2)) return ESP_ERR_INVALID_RESPONSE;
     RecoveryInstallPlanView view;
     view.domain=static_cast<RecoveryCandidateDomain>(domain);
-    std::array<uint8_t,32> originals,dispositions;
+    std::array<uint8_t,32> originals;
     std::array<char,64> context;
     if (!input.Take(view.source.capture_id) || !input.Take(view.source.mac) ||
         !input.Take(view.source.firmware_elf_sha256) || !input.Take(view.source_manifest_sha256) ||
         !input.Take(view.source_transcript_sha256) || !input.Take(view.candidate_manifest_sha256) ||
         !input.Size(view.candidate_wire_bytes) || !input.Take(view.candidate_wire_sha256) ||
-        !input.Take(originals) || !input.Take(context) || !input.Take(dispositions) ||
+        !input.Take(originals) || !input.Take(context) || !input.Take(view.dispositions_sha256) ||
         !input.Byte(view.count) || view.count<2 || view.count>view.targets.size() ||
         (view.domain==RecoveryCandidateDomain::kNote && view.count!=2) ||
         !Nonzero(view.source.capture_id) || !Nonzero(view.source_manifest_sha256) ||
         !Nonzero(view.source_transcript_sha256) || !Nonzero(view.candidate_manifest_sha256) ||
-        !Nonzero(view.candidate_wire_sha256) || !Nonzero(originals) || !Nonzero(dispositions) ||
+        !Nonzero(view.candidate_wire_sha256) || !Nonzero(originals) || !Nonzero(view.dispositions_sha256) ||
         !std::all_of(context.begin(),context.end(),[](char ch){return (ch>='0'&&ch<='9')||(ch>='a'&&ch<='f');}) ||
         view.candidate_wire_bytes<kRecoveryCandidateMinWireBytes ||
         view.candidate_wire_bytes>kRecoveryCandidateMaxWireBytes) return ESP_ERR_INVALID_RESPONSE;
@@ -278,7 +456,7 @@ esp_err_t DecodeRecoveryInstallPlan(const RecoveryInstallPlan& plan,RecoveryInst
 }
 
 esp_err_t PreserveRecoveryInstallMaterialOnOwner(const RecoveryInstallPlan& plan,
-    const RecoveryCandidateStage& stage,const RecoveryCandidateBudget& budget)
+    const RecoveryCandidateStage& stage,const RecoveryInstallEvidence& proof,const RecoveryCandidateBudget& budget)
 {
     auto error=Admit(budget);
     if (error!=ESP_OK) return error;
@@ -290,6 +468,7 @@ esp_err_t PreserveRecoveryInstallMaterialOnOwner(const RecoveryInstallPlan& plan
     RecoveryInstallPlanView view;
     error=DecodeRecoveryInstallPlan(plan,&view);
     if (error!=ESP_OK) return error;
+    if (!proof.Complete(view.count-1)) return ESP_ERR_INVALID_STATE;
     if (!stage.staged || stage.source.capture_id!=view.source.capture_id || stage.source.mac!=view.source.mac ||
         stage.source.firmware_elf_sha256!=view.source.firmware_elf_sha256 ||
         stage.source_manifest_sha256!=view.source_manifest_sha256 ||
@@ -298,7 +477,9 @@ esp_err_t PreserveRecoveryInstallMaterialOnOwner(const RecoveryInstallPlan& plan
         return ESP_ERR_INVALID_STATE;
     if ((error=Check(budget))!=ESP_OK) return error;
 
-    uint64_t bytes=sizeof(kBundleTag)+2+plan.bytes+view.candidate_wire_bytes;
+    const size_t proof_head_bytes=2+2*(view.count-1);
+    const size_t proof_bytes=proof.size()*kRecoveryInstallEvidenceRowBytes;
+    uint64_t bytes=sizeof(kBundleTag)+2+plan.bytes+view.candidate_wire_bytes+proof_head_bytes+proof_bytes;
     for (uint8_t i=0;i<view.count;++i) bytes+=view.targets[i].original.bytes;
     error=ReadBundle(kBundle,plan.sha256,budget);
     if (error==ESP_OK) {
@@ -334,6 +515,11 @@ esp_err_t PreserveRecoveryInstallMaterialOnOwner(const RecoveryInstallPlan& plan
     if (error!=ESP_OK) return error;
     for (uint8_t i=0;i<view.count;++i)
         if ((error=CopyOriginal(view.targets[i],fd,budget))!=ESP_OK) return error;
+    uint8_t proof_head[2+2*kRecoveryCandidateReviewSessions];
+    Put16(proof_head,proof.source_records());
+    for (uint8_t i=0;i<view.count-1;++i) Put16(proof_head+2+2*i,proof.count(i));
+    if ((error=Write(fd,proof_head,proof_head_bytes,budget))!=ESP_OK ||
+        (error=Write(fd,proof.data(),proof_bytes,budget))!=ESP_OK) return error;
     if ((error=Check(budget))!=ESP_OK) return error;
     if (fsync(fd)!=0 || !scratch.file.Close()) return ESP_FAIL;
     error=ReadBundle(kScratch,plan.sha256,budget);

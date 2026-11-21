@@ -2,6 +2,7 @@
 
 #include "runtime/recovery_candidate_stage.h"
 #include "runtime/recovery_install_plan.h"
+#include "runtime/recovery_install_evidence.h"
 
 namespace wqn::runtime {
 
@@ -11,7 +12,7 @@ namespace wqn::runtime {
 // publication. Never opens a learning file for writing or records consent to
 // modify it. A different retained bundle is held for inspection.
 esp_err_t PreserveRecoveryInstallMaterialOnOwner(const RecoveryInstallPlan&,
-    const RecoveryCandidateStage&, const RecoveryCandidateBudget&);
+    const RecoveryCandidateStage&, const RecoveryInstallEvidence&, const RecoveryCandidateBudget&);
 
 // Uses the plan identity supplied by the caller, without transient stage state.
 // Read-only and admissible while a recorded repair is pending.
