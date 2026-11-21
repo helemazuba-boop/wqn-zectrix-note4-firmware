@@ -218,7 +218,7 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
             std::snprintf(text, sizeof(text), "记录来源：%s", path + sizeof("/storage/") - 1);
             line(text);
         }
-        if (model.plan().review_candidate_journal) line("同时核对暂存候选的 ACK。");
+        if (model.plan().review_candidate_journal) line("同时核对暂存候选的 ACK 和检查点。");
         line("按住确认满 2 秒，再松开。上键取消。");
     } else if (model.page() == Page::kPlanError) {
         line("核验计划接收失败、取消或已过期。", wqn::UiTextStyle::kWrappedBody);
@@ -243,6 +243,15 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
                         esp_err_to_name(result.candidate_journal_error));
                 }
                 line(text);
+                if (result.candidate_journal_error == ESP_OK) {
+                    if (result.candidate_checkpoint_error == ESP_OK) {
+                        line("候选检查点已复算。");
+                    } else {
+                        std::snprintf(text, sizeof(text), "候选检查点待处理：%s",
+                            esp_err_to_name(result.candidate_checkpoint_error));
+                        line(text);
+                    }
+                }
             }
         } else {
             std::snprintf(text, sizeof(text), "%s未完成", VerificationPhase(result.phase)); line(text);

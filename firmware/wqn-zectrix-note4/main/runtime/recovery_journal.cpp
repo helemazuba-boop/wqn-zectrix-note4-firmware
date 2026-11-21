@@ -64,6 +64,39 @@ esp_err_t Validate(RecoveryJournalDomain d,const RecoveryJournalRecord& r) {
     return ESP_OK;
 }
 constexpr RecoveryJournalGroup kGroups[]={RecoveryJournalGroup::kAcknowledged,RecoveryJournalGroup::kPending,RecoveryJournalGroup::kSuspended};
+class ReplayView {
+public:
+    ReplayView(const RecoveryJournal& journal,const RecoveryJournalAckProjection* projection)
+        : journal_(journal), projection_(projection) {}
+
+    bool Valid() const {
+        if (!projection_) return true;
+        const size_t pending=journal_.summary().pending;
+        if (!projection_->appended || projection_->count==0 || pending>projection_->removed_pending.size() ||
+            projection_->count>pending || projection_->removed_pending.count()!=projection_->count)
+            return false;
+        for (size_t slot=pending;slot<projection_->removed_pending.size();++slot)
+            if (projection_->removed_pending[slot]) return false;
+        return true;
+    }
+
+    size_t size(RecoveryJournalGroup group) const {
+        const size_t original=Count(journal_.summary(),Group(group));
+        return projection_ && group==RecoveryJournalGroup::kAcknowledged ? original+projection_->count : original;
+    }
+
+    const RecoveryJournalRecord* at(RecoveryJournalGroup group,size_t index) const {
+        if (projection_) {
+            if (group==RecoveryJournalGroup::kAcknowledged && index>=journal_.summary().acknowledged)
+                return projection_->appended[index-journal_.summary().acknowledged];
+            if (group==RecoveryJournalGroup::kPending && projection_->removed_pending[index]) return nullptr;
+        }
+        return journal_.record(group,index);
+    }
+private:
+    const RecoveryJournal& journal_;
+    const RecoveryJournalAckProjection* projection_;
+};
 bool Sid(const RecoveryJournalRecord& r,RecoveryJournalDomain d,std::string_view sid) {
     return sid==r.session_id(d);
 }
@@ -179,7 +212,8 @@ esp_err_t RecoveryJournal::Finish() {
     complete_=true;return ESP_OK;
 }
 esp_err_t ReplayRecoveryWordJournal(const RecoveryJournal& journal,const BoundedWordSession& source,
-    const RecoveryJournalReplayBudget& budget,BoundedWordSessionOwner* output,RecoveryJournalReplayProof* proof) {
+    const RecoveryJournalReplayBudget& budget,BoundedWordSessionOwner* output,RecoveryJournalReplayProof* proof,
+    const RecoveryJournalAckProjection* projection) {
     if(!output || !proof)return ESP_ERR_INVALID_ARG;
     if(g_replaying.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;
     ReplayRelease release;const auto retained_budget=budget;
@@ -188,13 +222,16 @@ esp_err_t ReplayRecoveryWordJournal(const RecoveryJournal& journal,const Bounded
     auto stop=Check(retained_budget);if(stop!=ESP_OK)return fail(stop);
     if(!journal.complete() || journal.domain()!=RecoveryJournalDomain::kWord ||
        !source.remote.items.complete())return fail(ESP_ERR_INVALID_STATE);
+    const ReplayView view(journal,projection);
+    if(!view.Valid())return fail(ESP_ERR_INVALID_ARG);
     BoundedWordSessionOwner parsed;auto e=Clone(source,&parsed);if(e!=ESP_OK)return fail(e);
     auto& s=*parsed;const auto sid=storage_codec::View(s.remote.session_id);
     for(auto group:kGroups) {
-        const size_t count=Count(journal.summary(),Group(group));
+        const size_t count=view.size(group);
         for(size_t i=0;i<count;++i) {
             if((i&63U)==0){stop=Check(retained_budget);if(stop!=ESP_OK)return fail(stop);}
-            const auto& row=*journal.record(group,i);
+            const auto* entry=view.at(group,i);if(!entry)continue;
+            const auto& row=*entry;
             if(row.mode()!=static_cast<uint8_t>(s.remote.mode) || !Sid(row,journal.domain(),sid) || row.sequence(journal.domain())<s.remote.next_sequence)continue;
             const uint32_t ordinal=row.next_position(journal.domain());
             size_t position=0;while(position<s.remote.items.size() && s.remote.items[position].ordinal!=ordinal)++position;
@@ -206,16 +243,18 @@ esp_err_t ReplayRecoveryWordJournal(const RecoveryJournal& journal,const Bounded
             proof->changed=true;
         }
     }
-    for(auto group:kGroups)for(size_t i=0;i<Count(journal.summary(),Group(group));++i) {
+    for(auto group:kGroups)for(size_t i=0;i<view.size(group);++i) {
         if((i&63U)==0){stop=Check(retained_budget);if(stop!=ESP_OK)return fail(stop);}
-        const auto& row=*journal.record(group,i);
+        const auto* entry=view.at(group,i);if(!entry)continue;
+        const auto& row=*entry;
         if(row.mode()==static_cast<uint8_t>(s.remote.mode) && Sid(row,journal.domain(),sid) && row.sequence(journal.domain())>=s.remote.next_sequence)return fail(ESP_ERR_INVALID_STATE);
     }
     stop=Check(retained_budget);if(stop!=ESP_OK)return fail(stop);
     *output=std::move(parsed);proof->all_groups_covered=proof->native_replay_complete=true;return proof->error=ESP_OK;
 }
 esp_err_t ReplayRecoveryNoteJournal(const RecoveryJournal& journal,const BoundedNoteSession& source,
-    const RecoveryJournalReplayBudget& budget,BoundedNoteSessionOwner* output,RecoveryJournalReplayProof* proof) {
+    const RecoveryJournalReplayBudget& budget,BoundedNoteSessionOwner* output,RecoveryJournalReplayProof* proof,
+    const RecoveryJournalAckProjection* projection) {
     if(!output || !proof)return ESP_ERR_INVALID_ARG;
     if(g_replaying.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;
     ReplayRelease release;const auto retained_budget=budget;
@@ -223,11 +262,14 @@ esp_err_t ReplayRecoveryNoteJournal(const RecoveryJournal& journal,const Bounded
     if(retained_budget.deadline_us<=0)return fail(ESP_ERR_INVALID_ARG);
     auto stop=Check(retained_budget);if(stop!=ESP_OK)return fail(stop);
     if(!journal.complete() || journal.domain()!=RecoveryJournalDomain::kNote || !source.remote.items.complete())return fail(ESP_ERR_INVALID_STATE);
+    const ReplayView view(journal,projection);
+    if(!view.Valid())return fail(ESP_ERR_INVALID_ARG);
     BoundedNoteSessionOwner parsed;auto e=Clone(source,&parsed);if(e!=ESP_OK)return fail(e);
     auto& s=*parsed;const auto sid=storage_codec::View(s.remote.session_id);
-    for(auto group:kGroups)for(size_t i=0;i<Count(journal.summary(),Group(group));++i) {
+    for(auto group:kGroups)for(size_t i=0;i<view.size(group);++i) {
         if((i&63U)==0){stop=Check(retained_budget);if(stop!=ESP_OK)return fail(stop);}
-        const auto& row=*journal.record(group,i);
+        const auto* entry=view.at(group,i);if(!entry)continue;
+        const auto& row=*entry;
         if(!Sid(row,journal.domain(),sid) || row.sequence(journal.domain())<s.remote.next_sequence)continue;
         if(row.sequence(journal.domain())==UINT64_MAX)return fail(ESP_ERR_INVALID_STATE);
         s.remote.next_sequence=row.sequence(journal.domain())+1;
@@ -236,9 +278,10 @@ esp_err_t ReplayRecoveryNoteJournal(const RecoveryJournal& journal,const Bounded
     }
     for(auto& item:s.remote.items) {
         const RecoveryJournalRecord* latest=nullptr;
-        for(auto group:kGroups)for(size_t i=0;i<Count(journal.summary(),Group(group));++i) {
+        for(auto group:kGroups)for(size_t i=0;i<view.size(group);++i) {
             if((i&63U)==0){stop=Check(retained_budget);if(stop!=ESP_OK)return fail(stop);}
-            const auto& row=*journal.record(group,i);
+            const auto* entry=view.at(group,i);if(!entry)continue;
+            const auto& row=*entry;
             if(row.action()==static_cast<uint8_t>(protocol::note_study_v1::ObservationAction::kOpened) && Sid(row,journal.domain(),sid) &&
                std::strcmp(item.item_id,row.item_id(journal.domain()))==0 && (!latest || row.sequence(journal.domain())>latest->sequence(journal.domain())))latest=&row;
         }

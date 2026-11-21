@@ -112,7 +112,8 @@ esp_err_t ReadOriginals(void* context)
     const auto domain=round.Word()?RecoveryJournalDomain::kWord:RecoveryJournalDomain::kNote;
     const RecoveryNativeStateRequest source{domain,
         {request.mode,request.session.backup,request.session.bytes,request.session.sha256},
-        {domain,request.journal.role,request.journal.bytes,request.journal.sha256}};
+        {domain,request.journal.role,request.journal.bytes,request.journal.sha256},
+        round.candidate!=nullptr};
     if(round.Local()){
         const RecoveryDescriptorPin descriptor{request.descriptor.backup,request.descriptor.bytes,request.descriptor.sha256};
         const RecoveryWordTraversalOptions options{request.mode==static_cast<uint8_t>(word::Mode::kShuffle),
@@ -148,8 +149,10 @@ esp_err_t RecheckOriginals(void* context)
         }else{
             round.staged.candidate_journal_error=RecheckRecoveryCandidateStageOnOwner(*round.candidate,
                 round.CandidateBudget());
-            if(round.staged.candidate_journal_error==ESP_OK)
+            if(round.staged.candidate_journal_error==ESP_OK){
                 round.staged.candidate_acknowledgements=round.matched_candidate_acks;
+                round.staged.candidate_checkpoint_error=round.candidate_journal.checkpoint_error;
+            }
         }
     }
     return ESP_OK;

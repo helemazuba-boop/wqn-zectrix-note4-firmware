@@ -130,6 +130,7 @@ bool ReadStorageRecoveryVerificationResult(uint32_t id, StorageRecoveryVerificat
     verification->candidate_reviewed = true;
     verification->candidate_journal_error = ESP_OK;
     verification->candidate_acknowledgements = 1;
+    verification->candidate_checkpoint_error = ESP_OK;
     verification->missing_receipts = 1;
     return true;
 }
@@ -214,7 +215,7 @@ DisplaySubmission RequestEpdUiRefresh(const UiFrame& input, const std::string& s
         CHECK(Contains("尚未与保全证据对齐") && !Contains("原件已保全"));
     }
     if (Contains("联网只读核验")) {
-        CHECK(Contains("Note 最近") && Contains("记录来源：nout.rec") && Contains("暂存候选的 ACK") && frame.lines.size() == 9);
+        CHECK(Contains("Note 最近") && Contains("记录来源：nout.rec") && Contains("暂存候选的 ACK 和检查点") && frame.lines.size() == 9);
         CHECK(frame.lines[4].text + frame.lines[5].text == "11111111-1111-1111-1111-111111111111");
     }
     return {true, revision, waveform, 0};
@@ -272,7 +273,7 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay) {
                 saw_candidate = true;
             }
             if (Contains("只读核验完成")) {
-                CHECK(Contains("已匹配 2") && Contains("缺失 1") && Contains("候选日志已核对 1 条 ACK"));
+                CHECK(Contains("已匹配 2") && Contains("缺失 1") && Contains("候选日志已核对 1 条 ACK") && Contains("候选检查点已复算"));
                 saw_verification = true;
             }
             if (Contains("重置请求可能已保存")) saw_uncertain = true;

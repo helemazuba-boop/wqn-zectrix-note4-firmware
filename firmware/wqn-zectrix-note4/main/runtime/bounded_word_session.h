@@ -25,6 +25,10 @@ struct BoundedWordSession {
     uint32_t deck_scope_generation = 0;
     BoundedWordSessionData remote;
 };
+// Validate the native header and compare every payload byte using the same
+// canonical encoder as ordinary persisted sessions. No allocation or I/O.
+esp_err_t MatchBoundedRetainedWordSessionBytes(const uint8_t* bytes,size_t size,
+    const BoundedWordSession& expected);
 using BoundedWordSessionOwner = BoundedSessionOwner<BoundedWordSession>;
 // Allocate this large scratch object in checked PSRAM; never on the owner stack.
 static_assert(sizeof(BoundedWordSession) < 64U*1024U);

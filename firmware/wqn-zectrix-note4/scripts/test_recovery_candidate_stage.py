@@ -11,6 +11,7 @@ from capture_recovery_evidence import ProcessLines
 from send_recovery_candidate import exchange, verify_export
 from test_recovery_candidate import ROOT, SHA, HostTests
 from test_recovery_plan import bundle
+from test_recovery_session_source import session_codecs
 from test_storage_recovery import RTOS
 
 MUTATIONS = {
@@ -22,6 +23,9 @@ MUTATIONS = {
     "ignore-candidate-journal-prefix": ("recovery_candidate_journal.cpp",
         "if (digest != original.journal_source.selected.sha256)",
         "if (digest != original.journal_source.selected.sha256 && false)"),
+    "skip-checkpoint-projection": ("recovery_candidate_checkpoint.cpp",
+        "error=ReplayRecoveryNoteJournal(source.journal,*source.checkpoint_note_source,budget,&replayed,&replay,&projection);",
+        "(void)projection; error=ReplayRecoveryNoteJournal(source.journal,*source.checkpoint_note_source,budget,&replayed,&replay);"),
 }
 
 
@@ -45,19 +49,18 @@ def build(directory, mutation, sdk):
         target = directory / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content)
-    stage = ROOT / "main/runtime/recovery_candidate_stage.cpp"
-    journal = ROOT / "main/runtime/recovery_candidate_journal.cpp"
+    runtime = ROOT / "main/runtime"
+    sources = {name: runtime / name for name in (
+        "recovery_candidate_stage.cpp", "recovery_candidate_journal.cpp", "recovery_candidate_checkpoint.cpp",
+    )}
     if mutation:
         filename, old, new = MUTATIONS[mutation]
-        original = ROOT / "main/runtime" / filename
+        original = sources[filename]
         content = original.read_text()
         assert content.count(old) == 1
         replacement = directory / filename
         replacement.write_text(content.replace(old, new))
-        if original == stage:
-            stage = replacement
-        else:
-            journal = replacement
+        sources[filename] = replacement
     rom = sdk / "components/esp_rom"
     crc = directory / "esp_rom_crc.o"
     subprocess.run(["gcc", "-I"+str(rom/"include"), "-c", str(rom/"linux/esp_rom_crc.c"),
@@ -71,10 +74,12 @@ def build(directory, mutation, sdk):
         "-I"+str(rom/"include"), "-I"+str(ROOT/"components/device_protocol/include"),
         *(f'-DWQN_{domain}_SCHEMA_SHA256="host"' for domain in
           ("DEVICE_CONTROL", "WORD_STUDY", "NOTE_STUDY", "OUTBOX_RECEIPTS")),
-        str(ROOT/"scripts/testdata/recovery_candidate_stage.cpp"), str(stage),
+        str(ROOT/"scripts/testdata/recovery_candidate_stage.cpp"), *map(str, sources.values()),
         str(ROOT/"main/runtime/recovery_candidate.cpp"), str(ROOT/"main/services/storage_recovery_candidate.cpp"),
         str(ROOT/"main/runtime/recovery_journal.cpp"),
-        str(journal), str(crc),
+        str(ROOT/"main/runtime/recovery_descriptor_binding.cpp"),
+        str(ROOT/"main/runtime/recovery_material_policy.cpp"),
+        *session_codecs(directory), str(crc),
         "-lcrypto", "-o", str(target),
         *[f"-Wl,--wrap={call}" for call in ("open", "write", "read", "fsync", "close", "stat", "fstat", "unlink")],
     ], check=True, timeout=60)

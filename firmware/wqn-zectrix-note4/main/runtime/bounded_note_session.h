@@ -22,6 +22,10 @@ struct BoundedNoteSession {
     uint32_t position = 0;
     BoundedNoteSessionData remote;
 };
+// Validate the native header and compare every payload byte using the same
+// canonical encoder as ordinary persisted sessions. No allocation or I/O.
+esp_err_t MatchBoundedRetainedNoteSessionBytes(const uint8_t* bytes,size_t size,
+    const BoundedNoteSession& expected);
 using BoundedNoteSessionOwner = BoundedSessionOwner<BoundedNoteSession>;
 // Allocate this large scratch object in checked PSRAM; never on the owner stack.
 static_assert(sizeof(BoundedNoteSession) < 80U*1024U);

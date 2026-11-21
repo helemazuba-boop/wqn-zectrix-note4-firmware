@@ -43,6 +43,7 @@ struct StorageRecoveryVerificationResult {
     uint16_t found_receipts = 0, missing_receipts = 0, conflicting_receipts = 0;
     uint16_t duplicate_observations = 0, other_session_observations = 0;
     esp_err_t candidate_journal_error = ESP_ERR_NOT_FOUND;
+    esp_err_t candidate_checkpoint_error = ESP_ERR_NOT_FOUND;
     uint16_t candidate_acknowledgements = 0;
     bool candidate_reviewed = false;
     uint64_t server_next_sequence = 0;

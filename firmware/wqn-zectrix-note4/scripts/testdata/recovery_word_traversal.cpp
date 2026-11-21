@@ -326,6 +326,15 @@ int main(int argc,char** argv){
  for(unsigned mode:{0U,5U}){
   for(auto counts:{std::vector<unsigned>{1},std::vector<unsigned>{6,6},std::vector<unsigned>{701,701}}){label="frozen-native-full-order";TraversalInit(mode,counts);TraversalRun(ESP_OK);}
   label="nonzero-segment-start";TraversalInit(mode,{701,701},500);TraversalRun(ESP_OK);
+  label="retain-native-checkpoint-window";TraversalInit(mode,{701,701},500);nr.retain_checkpoint_source=true;
+  TraversalRun(ESP_OK);
+  if(no){
+   const auto* retained=no->checkpoint_word_source.get();
+   T(retained&&retained->position==source_position&&retained->remote.items[0].ordinal==source_first&&
+     retained->remote.items.size()==no->descriptor_binding.window_items&&
+     retained->remote.items.size()<no->word->remote.items.size(),
+     "candidate source retains the original disk window separately from full traversal");
+  }
   for(const auto* f:{"mutate-request","mutate-budget","mutate-options","traversal-reentry"}){label=f;TraversalInit(mode);stage=f;TraversalRun(ESP_OK);}
   label="wrong-total";TraversalInit(mode,{701,701});++local_descriptor.total_count;PublishCurrent();PriorLocalAccepts();TraversalRun(ESP_ERR_INVALID_STATE);
   label="wrong-order";TraversalInit(mode);std::swap(local_descriptor.session.remote.items[0],local_descriptor.session.remote.items[1]);for(size_t i=0;i<local_descriptor.session.remote.items.size();++i)local_descriptor.session.remote.items[i].ordinal=i;PublishCurrent();PriorLocalAccepts();TraversalRun(ESP_ERR_INVALID_STATE);

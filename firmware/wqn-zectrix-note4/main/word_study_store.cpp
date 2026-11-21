@@ -3336,10 +3336,10 @@ esp_err_t DecodeRetainedWordSessionBytes(const uint8_t* bytes, size_t size,
     return ESP_OK;
 }
 
-esp_err_t DecodeBoundedRetainedWordSessionBytes(const uint8_t* bytes, size_t size,
-    BoundedWordSession* output)
+static esp_err_t ReadBoundedSessionPayload(const uint8_t* bytes, size_t size,
+    const uint8_t** payload, size_t* payload_size)
 {
-    if (bytes == nullptr || output == nullptr) return ESP_ERR_INVALID_ARG;
+    if (bytes == nullptr) return ESP_ERR_INVALID_ARG;
     if (size < sizeof(SessionHeader) || size > sizeof(SessionHeader) + kMaxSessionPayloadBytes)
         return ESP_ERR_INVALID_SIZE;
     SessionHeader header{};
@@ -3348,13 +3348,37 @@ esp_err_t DecodeBoundedRetainedWordSessionBytes(const uint8_t* bytes, size_t siz
     if (header.version > kSessionSchemaVersion || header.reserved != 0) return ESP_ERR_INVALID_STATE;
     if (header.version != kSessionSchemaVersion) return ESP_ERR_INVALID_VERSION;
     if (header.payload_size != size - sizeof(header)) return ESP_ERR_INVALID_SIZE;
-    const uint8_t* payload = bytes + sizeof(header);
-    if (Crc32(payload, header.payload_size) != header.payload_crc) return ESP_ERR_INVALID_CRC;
+    const auto* value = bytes + sizeof(header);
+    if (Crc32(value, header.payload_size) != header.payload_crc) return ESP_ERR_INVALID_CRC;
+    *payload = value;
+    *payload_size = header.payload_size;
+    return ESP_OK;
+}
+
+esp_err_t MatchBoundedRetainedWordSessionBytes(const uint8_t* bytes, size_t size,
+    const BoundedWordSession& expected)
+{
+    const uint8_t* payload = nullptr;
+    size_t payload_size = 0;
+    const auto error = ReadBoundedSessionPayload(bytes, size, &payload, &payload_size);
+    if (error != ESP_OK) return error;
+    storage_codec::Comparator comparison(payload, payload_size);
+    return EncodeSessionInto(expected, &comparison) && comparison.matches() ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
+}
+
+esp_err_t DecodeBoundedRetainedWordSessionBytes(const uint8_t* bytes, size_t size,
+    BoundedWordSession* output)
+{
+    if (output == nullptr) return ESP_ERR_INVALID_ARG;
+    const uint8_t* payload = nullptr;
+    size_t payload_size = 0;
+    const auto error = ReadBoundedSessionPayload(bytes, size, &payload, &payload_size);
+    if (error != ESP_OK) return error;
     // Caller supplies discardable large scratch storage, never an owner stack
     // local. Placement construction performs no allocation.
     new (output) BoundedWordSession{};
-    if (!DecodeSessionPayloadInto(payload, header.payload_size, output)) return ESP_ERR_INVALID_RESPONSE;
-    wqn::storage_codec::Comparator canonical(payload, header.payload_size);
+    if (!DecodeSessionPayloadInto(payload, payload_size, output)) return ESP_ERR_INVALID_RESPONSE;
+    wqn::storage_codec::Comparator canonical(payload, payload_size);
     if (!EncodeSessionInto(*output, &canonical) || !canonical.matches()) return ESP_ERR_INVALID_STATE;
     return ESP_OK;
 }

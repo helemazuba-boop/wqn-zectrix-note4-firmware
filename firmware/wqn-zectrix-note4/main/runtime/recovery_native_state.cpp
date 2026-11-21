@@ -226,6 +226,7 @@ static esp_err_t ReadStateOnOwner(const RecoveryNativeStateRequest& request,
         error=BindRecoveryWordDescriptor(*s.word,*s.descriptor,binding_budget,&expanded,&s.descriptor_binding);
         if(error!=ESP_OK)return fail(error);
         if(!s.descriptor_binding.descriptor_bound||!expanded)return fail(ESP_ERR_INVALID_STATE);
+        if(retained.retain_checkpoint_source)s.checkpoint_word_source=std::move(s.word);
         s.word=std::move(expanded);
     }
     error=ReadRecoveryJournalOnOwner(retained.journal,retained_budget,&s.journal,&s.journal_source);
@@ -265,12 +266,16 @@ static esp_err_t ReadStateOnOwner(const RecoveryNativeStateRequest& request,
         error=ReplayRecoveryWordJournal(s.journal,*s.word,replay_budget,&replayed,&s.replay);
         if(error==ESP_OK){
             if(s.word_context.overlay_present)replayed->paused=s.word_context.paused;
+            if(retained.retain_checkpoint_source && !verify_descriptor)s.checkpoint_word_source=std::move(s.word);
             s.word=std::move(replayed);
         }
     }else{
         BoundedNoteSessionOwner replayed;
         error=ReplayRecoveryNoteJournal(s.journal,*s.note,replay_budget,&replayed,&s.replay);
-        if(error==ESP_OK)s.note=std::move(replayed);
+        if(error==ESP_OK){
+            if(retained.retain_checkpoint_source)s.checkpoint_note_source=std::move(s.note);
+            s.note=std::move(replayed);
+        }
     }
     if(error!=ESP_OK)return fail(error);
     if(!s.replay.native_replay_complete || !s.replay.all_groups_covered)return fail(ESP_ERR_INVALID_STATE);

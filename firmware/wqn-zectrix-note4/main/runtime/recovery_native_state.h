@@ -13,6 +13,7 @@ struct RecoveryNativeStateRequest {
     RecoveryJournalDomain domain=RecoveryJournalDomain::kWord;
     RecoverySessionSourceRequest session;
     RecoveryJournalSourceRequest journal;
+    bool retain_checkpoint_source=false;
 };
 // Fixed context allocated in checked PSRAM, never on the owner task's stack.
 // Models and original journal observations are owned; no borrowed input views.
@@ -27,6 +28,10 @@ struct RecoveryNativeState {
     RecoveryJournal journal;
     BoundedWordSessionOwner word;
     BoundedNoteSessionOwner note;
+    // Exact canonical disk window before any descriptor expansion, replay or
+    // pause overlay. Keep it only for a device-confirmed candidate review.
+    BoundedWordSessionOwner checkpoint_word_source;
+    BoundedNoteSessionOwner checkpoint_note_source;
     RecoveryJournalReplayProof replay;
     RecoveryMaterialPolicyProof material_policy;
     RecoveryContentBindingProof content_binding;

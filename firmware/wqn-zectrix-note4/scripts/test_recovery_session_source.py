@@ -21,22 +21,14 @@ MUTATIONS={
                   'const RecoverySessionSourceRequest& retained = request;'),
  'borrow-budget':('runtime','const RecoverySessionSourceBudget retained_budget = budget;',
                  'const RecoverySessionSourceBudget& retained_budget = budget;'),
- 'allow-future':('bounded','if (header.version > kSessionSchemaVersion || header.reserved != 0) return ESP_ERR_INVALID_STATE;',
+ 'allow-future':('header','if (header.version > kSessionSchemaVersion || header.reserved != 0) return ESP_ERR_INVALID_STATE;',
                 'if (header.reserved != 0) return ESP_ERR_INVALID_STATE;'),
  'ignore-canonical':('bounded','!canonical.matches()','false'),
  'allocate-in-decoder':('bounded','new (output) Bounded','std::string unintended(512, char(120)); volatile char observed = unintended[0]; (void)observed;\n    new (output) Bounded'),
 }
 
 
-def build(directory,mutation,fixture=None,extra_sources=(),extra_wraps=(),source_transform=None):
- sdk=Path(os.environ.get('IDF_PATH','/home/unknow/esp/esp-idf-v5.5'))
- headers={'sdkconfig.h':'#pragma once\n','esp_timer.h':'#pragma once\n#include <cstdint>\nint64_t esp_timer_get_time();\n',
-  'esp_spiffs.h':'#pragma once\nbool esp_spiffs_mounted(const char*);\n',
-  'services/storage_service.h':'#pragma once\nnamespace wqn::services {bool IsStorageServiceTask();}\n',
-  'esp_heap_caps.h':'#pragma once\n#include <cstdlib>\nconstexpr unsigned MALLOC_CAP_SPIRAM=1, MALLOC_CAP_8BIT=2;\nvoid* heap_caps_malloc(size_t,unsigned);\nvoid heap_caps_free(void*);\n',
-  'mbedtls/sha256.h':SHA}
- for name,text in headers.items():
-  p=directory/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(text)
+def session_codecs(directory,mutation=None,source_transform=None):
  codecs=[]
  for stem,domain in [('word_study_store','Word'),('note_store','Note')]:
   word=domain=='Word';source=(ROOT/'main'/(stem+'.cpp')).read_text()
@@ -53,12 +45,15 @@ def build(directory,mutation,fixture=None,extra_sources=(),extra_wraps=(),source
   parts.append(function(source,'esp_err_t LoadSessionFile('))
   exports='\n'.join(function(source,n) for n in [f'esp_err_t DecodeRetained{domain}SessionBytes(',
     f'size_t Retained{domain}SessionMaxBytes(',f'const char* Retained{domain}SessionPath('])
+  header=function(source,'static esp_err_t ReadBoundedSessionPayload(')
   bounded=function(source,f'esp_err_t DecodeBoundedRetained{domain}SessionBytes(')
-  if mutation and MUTATIONS[mutation][0]=='bounded':
-   _,old,new=MUTATIONS[mutation]
-   if bounded.count(old)!=1:raise RuntimeError('bounded mutation boundary drift')
-   bounded=bounded.replace(old,new)
-  exports+='\n'+bounded
+  if mutation and MUTATIONS[mutation][0] in ('header','bounded'):
+   target,old,new=MUTATIONS[mutation]
+   section_to_modify=header if target=='header' else bounded
+   if section_to_modify.count(old)!=1:raise RuntimeError('bounded mutation boundary drift')
+   if target=='header':header=header.replace(old,new)
+   else:bounded=bounded.replace(old,new)
+  exports+='\n'+header+'\n'+bounded+'\n'+function(source,f'esp_err_t MatchBoundedRetained{domain}SessionBytes(')
   if word:exports+='\n'+'\n'.join(function(source,n) for n in ['esp_err_t DecodeBoundedWordDescriptorBytes(','esp_err_t ValidateBoundedWordDescriptor(','size_t RetainedWordDescriptorMaxBytes('])
   codec='''#include <algorithm>
 #include <array>
@@ -93,6 +88,19 @@ esp_err_t Ordinary{domain}ForTest(const char* path,Persisted{domain}Session* s){
    if codec.count(old)!=1:raise RuntimeError('codec mutation boundary drift')
    codec=codec.replace(old,new)
   f=directory/(domain+'.cpp');f.write_text(codec);codecs.append(str(f))
+ return codecs
+
+
+def build(directory,mutation,fixture=None,extra_sources=(),extra_wraps=(),source_transform=None):
+ sdk=Path(os.environ.get('IDF_PATH','/home/unknow/esp/esp-idf-v5.5'))
+ headers={'sdkconfig.h':'#pragma once\n','esp_timer.h':'#pragma once\n#include <cstdint>\nint64_t esp_timer_get_time();\n',
+  'esp_spiffs.h':'#pragma once\nbool esp_spiffs_mounted(const char*);\n',
+  'services/storage_service.h':'#pragma once\nnamespace wqn::services {bool IsStorageServiceTask();}\n',
+  'esp_heap_caps.h':'#pragma once\n#include <cstdlib>\nconstexpr unsigned MALLOC_CAP_SPIRAM=1, MALLOC_CAP_8BIT=2;\nvoid* heap_caps_malloc(size_t,unsigned);\nvoid heap_caps_free(void*);\n',
+  'mbedtls/sha256.h':SHA}
+ for name,text in headers.items():
+  p=directory/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(text)
+ codecs=session_codecs(directory,mutation,source_transform)
  runtime=(ROOT/'main/runtime/recovery_session_source.cpp').read_text()
  if source_transform:runtime=source_transform('recovery_session_source',runtime)
  if mutation and MUTATIONS[mutation][0]=='runtime':

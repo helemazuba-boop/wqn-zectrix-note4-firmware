@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include "esp_err.h"
@@ -90,13 +91,22 @@ struct RecoveryJournalReplayProof {
     esp_err_t error = ESP_FAIL;
     bool native_replay_complete = false, changed = false, all_groups_covered = false;
 };
+// Validated candidate ACKs in wire order. Only a pending observation can move.
+// The caller owns the immutable journal and both bounded views for the call.
+struct RecoveryJournalAckProjection {
+    const RecoveryJournalRecord* const* appended;
+    size_t count;
+    const std::bitset<kWordObservationOutboxCapacity>& removed_pending;
+};
 // Clone into checked PSRAM; output owner is unchanged on failure. Preserves
 // native partition order, Word ordinal/phase/completion and Note latest-opened
 // pins across ALL partitions. Copies the cooperative budget; recursive calls
 // leave the active proof untouched. Check cancellation/deadline every <=64 rows. Word pause overlay belongs AFTER replay. Source
 // session must come from the canonical bounded decoder. No storage/network I/O.
 esp_err_t ReplayRecoveryWordJournal(const RecoveryJournal&, const BoundedWordSession&,
-    const RecoveryJournalReplayBudget&,BoundedWordSessionOwner*, RecoveryJournalReplayProof*);
+    const RecoveryJournalReplayBudget&,BoundedWordSessionOwner*, RecoveryJournalReplayProof*,
+    const RecoveryJournalAckProjection* = nullptr);
 esp_err_t ReplayRecoveryNoteJournal(const RecoveryJournal&, const BoundedNoteSession&,
-    const RecoveryJournalReplayBudget&,BoundedNoteSessionOwner*, RecoveryJournalReplayProof*);
+    const RecoveryJournalReplayBudget&,BoundedNoteSessionOwner*, RecoveryJournalReplayProof*,
+    const RecoveryJournalAckProjection* = nullptr);
 } // namespace wqn::runtime

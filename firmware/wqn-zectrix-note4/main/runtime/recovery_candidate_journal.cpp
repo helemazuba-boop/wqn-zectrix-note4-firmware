@@ -1,4 +1,5 @@
 #include "runtime/recovery_candidate_journal.h"
+#include "runtime/recovery_candidate_checkpoint.h"
 
 #include <algorithm>
 #include <bitset>
@@ -15,8 +16,8 @@ namespace {
 using protocol::outbox::values::RequestId;
 using protocol::outbox::values::Uuid;
 
-struct IndexDeleter {
-    void operator()(uint16_t* entries) const { heap_caps_free(entries); }
+struct PsramDeleter {
+    void operator()(void* memory) const { heap_caps_free(memory); }
 };
 
 struct Reader {
@@ -26,9 +27,11 @@ struct Reader {
     const size_t record_bytes = original.journal.record_bytes();
     const size_t prefix_bytes = original.journal_source.selected.size;
     const size_t pending = original.journal.summary().pending;
-    std::unique_ptr<uint16_t[],IndexDeleter> pending_order;
+    std::unique_ptr<uint16_t[],PsramDeleter> pending_order;
     RecoveryCandidateJournalReview result;
-    std::bitset<kWordObservationOutboxCapacity> terminal_conflicts;
+    std::bitset<kWordObservationOutboxCapacity> terminal_conflicts, moved_pending;
+    std::unique_ptr<uint8_t[],PsramDeleter> checkpoint;
+    size_t checkpoint_size = 0, checkpoint_read = 0;
     RecoveryCandidateRole role = RecoveryCandidateRole::kManifest;
     mbedtls_sha256_context prefix_hash;
     size_t prefix_read = 0, marker_bytes = 0, markers_expected = 0;
@@ -74,6 +77,23 @@ struct Reader {
 
     esp_err_t Begin(const RecoveryCandidateFile& file) {
         role = file.role;
+        if (role == RecoveryCandidateRole::kCheckpoint) {
+            if (!journal_checked || file.checkpoint != 0) {
+                result.checkpoint_error = ESP_ERR_INVALID_STATE;
+            } else if (original.checkpoint_word_source || original.checkpoint_note_source) {
+                const size_t maximum=original.domain==RecoveryJournalDomain::kWord ?
+                    RetainedWordSessionMaxBytes() : RetainedNoteSessionMaxBytes();
+                if (file.bytes>maximum) {
+                    result.checkpoint_error = ESP_ERR_INVALID_SIZE;
+                } else {
+                    checkpoint_size=static_cast<size_t>(file.bytes);
+                    checkpoint.reset(static_cast<uint8_t*>(heap_caps_malloc(checkpoint_size,
+                        MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)));
+                    if (!checkpoint) result.checkpoint_error = ESP_ERR_NO_MEM;
+                }
+            }
+            return Check();
+        }
         if (role != RecoveryCandidateRole::kJournal) return ESP_OK;
         if (file.bytes <= prefix_bytes || file.bytes % record_bytes != 0 ||
             file.bytes/record_bytes > kRecoveryJournalMaxRecords) return ESP_ERR_INVALID_SIZE;
@@ -114,14 +134,22 @@ struct Reader {
         const size_t slot = FindPending(id);
         if (slot == pending) return ESP_ERR_NOT_FOUND;
         if (terminal_conflicts.test(slot)) return ESP_ERR_INVALID_STATE;
+        if (moved_pending.test(slot)) return ESP_ERR_INVALID_RESPONSE;
         const auto* row = Pending(slot);
         if (session != row->session_id(domain) || original.session_mode != row->mode())
             return ESP_ERR_INVALID_STATE;
+        moved_pending.set(slot);
         result.proposed[result.acknowledgements++] = row;
         return Check();
     }
 
     esp_err_t Feed(const uint8_t* bytes,size_t size) {
+        if (role == RecoveryCandidateRole::kCheckpoint && checkpoint) {
+            if (size>checkpoint_size-checkpoint_read) return ESP_ERR_INVALID_SIZE;
+            std::memcpy(checkpoint.get()+checkpoint_read,bytes,size);
+            checkpoint_read+=size;
+            return Check();
+        }
         if (role != RecoveryCandidateRole::kJournal) return ESP_OK;
         const size_t prefix = std::min(size,prefix_bytes-prefix_read);
         if (prefix && mbedtls_sha256_update(&prefix_hash,bytes,prefix) != 0) return ESP_FAIL;
@@ -144,19 +172,22 @@ struct Reader {
     }
 
     esp_err_t End() {
+        if (role == RecoveryCandidateRole::kCheckpoint && checkpoint) {
+            const RecoveryJournalAckProjection projection{result.proposed.get(),
+                result.acknowledgements,moved_pending};
+            const RecoveryJournalReplayBudget replay_budget{budget.deadline_us,budget.cancelled,budget.context};
+            result.checkpoint_error=checkpoint_read==checkpoint_size ?
+                ReviewRecoveryCandidateCheckpoint(original,projection,checkpoint.get(),checkpoint_size,replay_budget) :
+                ESP_ERR_INVALID_SIZE;
+            checkpoint.reset();
+            return Check();
+        }
         if (role != RecoveryCandidateRole::kJournal) return ESP_OK;
         if (prefix_read != prefix_bytes || marker_bytes != 0 || result.acknowledgements != markers_expected)
             return ESP_ERR_INVALID_SIZE;
         std::array<uint8_t,32> digest;
         if (mbedtls_sha256_finish(&prefix_hash,digest.data()) != 0) return ESP_FAIL;
         if (digest != original.journal_source.selected.sha256) return ESP_ERR_INVALID_CRC;
-        auto* const first = result.proposed.get();
-        auto* const last = first+result.acknowledgements;
-        const auto domain = original.domain;
-        std::sort(first,last,[domain](const auto* a,const auto* b) {
-            return std::strcmp(a->request_id(domain),b->request_id(domain)) < 0;
-        });
-        if (std::adjacent_find(first,last) != last) return ESP_ERR_INVALID_RESPONSE;
         journal_checked = true;
         return Check();
     }
@@ -215,6 +246,14 @@ esp_err_t ReviewRecoveryCandidateJournalOnOwner(const RecoveryCandidateStage& st
     const auto error = RecheckRecoveryCandidateStageOnOwner(stage,reader.budget,&sink);
     if (error!=ESP_OK) return error;
     if (!reader.finished) return ESP_ERR_INVALID_STATE;
+    // Replay consumed the ACKs in wire order. Only the subsequent receipt
+    // membership lookup uses sorted references.
+    auto* const first=reader.result.proposed.get();
+    std::sort(first,first+reader.result.acknowledgements,[&](const auto* a,const auto* b) {
+        return std::strcmp(a->request_id(original.domain),b->request_id(original.domain))<0;
+    });
+    const auto stop=reader.Check();
+    if (stop!=ESP_OK) return stop;
     *output = std::move(reader.result);
     return ESP_OK;
 }

@@ -144,6 +144,10 @@ void Run(esp_err_t expected){
   N(np.native_state_complete&&np.contexts_rechecked&&no&&context_calls==2,"complete state requires repeat context observation");
   if(no){N(no->session_source.source_bytes_decoded&&no->journal_source.source_bytes_decoded&&no->replay.native_replay_complete&&no->replay.all_groups_covered&&no->material_policy.session_policy_complete&&no->material_policy.observation_policy_complete,"all native and policy stages complete");N(bool(no->word)==word&&bool(no->note)!=word,"only the selected domain model is owned");}
   N(word?word_calls==2:word_calls==0,"Word context derived from actual source; Note independent");
+  if(no){
+   N(bool(no->checkpoint_word_source)==(word&&nr.retain_checkpoint_source) &&
+     bool(no->checkpoint_note_source)==(!word&&nr.retain_checkpoint_source),"only a requested checkpoint replay retains the original model");
+  }
  }else{
   N(!np.native_state_complete&&!np.contexts_rechecked&&np.fingerprint==std::array<uint8_t,32>{},"failure publishes no complete proof or fingerprint");
   N(no.get()==prior&&StateBytes()==old_bytes,"failure retains previous owner, complete model and journal bytes");
@@ -157,6 +161,20 @@ void Matrix(){
   else N(std::strcmp(no->note->remote.items[0].last_opened_at,"2026-11-14T01:02:03Z")==0,"Note latest-opened pin replayed");
  }
  label="stable-fingerprint";Init();Run(ESP_OK);const auto stable=np.fingerprint;Init();Run(ESP_OK);N(np.fingerprint==stable,"same original bytes/context yield identical fieldwise fingerprint");
+ label="retain-pre-replay-checkpoint";Init();nr.retain_checkpoint_source=true;Run(ESP_OK);
+ N(np.fingerprint==stable,"retaining a checkpoint source does not change its fingerprint");
+ if(word){
+  const auto& disk=files[primary];
+  N(no->checkpoint_word_source && no->checkpoint_word_source->remote.next_sequence==0 &&
+    no->word->remote.next_sequence==1 && no->word->paused &&
+    MatchBoundedRetainedWordSessionBytes(disk.data(),disk.size(),*no->checkpoint_word_source)==ESP_OK,
+    "Word source retains exact disk bytes before journal replay and NVS pause overlay");
+ }else{
+  N(no->checkpoint_note_source && no->checkpoint_note_source->remote.next_sequence==0 &&
+    no->note->remote.next_sequence==1 &&
+    std::strcmp(no->checkpoint_note_source->remote.items[0].last_opened_at,no->note->remote.items[0].last_opened_at)!=0,
+    "Note source retains sequence and last-opened time before journal replay");
+ }
  for(unsigned backup_mask=1;backup_mask<4;++backup_mask){
   label="explicit-backup-"+std::to_string(backup_mask);Init(0,backup_mask&1,backup_mask&2);Run(ESP_OK);
   const auto first=np.fingerprint;Init(0,backup_mask&1,backup_mask&2);

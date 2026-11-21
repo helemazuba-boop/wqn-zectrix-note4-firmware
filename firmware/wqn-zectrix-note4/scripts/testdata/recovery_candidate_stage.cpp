@@ -17,6 +17,10 @@
 #include "services/storage_recovery_export.h"
 
 using namespace wqn::services;
+namespace wqn {
+std::vector<uint8_t> EncodeWordForTest(const PersistedWordSession&);
+std::vector<uint8_t> EncodeNoteForTest(const PersistedNoteSession&);
+}
 
 namespace {
 constexpr char kA[] = "/storage/r08cand-a.wqc";
@@ -281,6 +285,188 @@ void JournalCases(bool note)
         "candidate reread honors cancellation");
     cancelled = false;
 }
+void Recrc(Bytes& row)
+{
+    const uint32_t crc=esp_rom_crc32_le(UINT32_MAX,row.data(),row.size()-4)^UINT32_MAX;
+    std::memcpy(row.data()+row.size()-4,&crc,4);
+}
+
+template<class Model> wqn::BoundedSessionOwner<Model> AllocateModel()
+{
+    return wqn::BoundedSessionOwner<Model>(new(std::malloc(sizeof(Model))) Model{});
+}
+
+constexpr char kDeck[]="44444444-4444-4444-4444-444444444444";
+constexpr char kOpened[]="2026-11-21T01:02:04Z";
+
+wqn::PersistedWordSession WordSeed()
+{
+    wqn::PersistedWordSession original;
+    original.active=true;
+    original.deck_scope_generation=7;
+    auto& remote=original.remote;
+    remote.session_id=kSid;
+    remote.seed="checkpoint-seed";
+    remote.include_mastered=true;
+    wqn::StoredWordDeckId deck{};
+    std::memcpy(deck.value,kDeck,37);
+    remote.deck_ids.push_back(deck);
+    wqn::StoredWordPackSnapshot pin{};
+    std::memcpy(pin.deck_id,kDeck,37);
+    std::memset(pin.sha256,'a',64);
+    pin.pack_revision=5;
+    remote.snapshot.push_back(pin);
+    for (unsigned index=0;index<6;++index) {
+        wqn::StoredWordSessionItem item{};
+        std::snprintf(item.item_id,37,"33333333-3333-3333-3333-%012x",index);
+        std::memcpy(item.deck_id,kDeck,37);
+        item.ordinal=index;
+        remote.items.push_back(item);
+    }
+    return original;
+}
+
+wqn::PersistedNoteSession NoteSeed()
+{
+    wqn::PersistedNoteSession original;
+    original.active=true;
+    auto& remote=original.remote;
+    remote.session_id=kSid;
+    remote.seed="checkpoint-seed";
+    remote.notebook_id=kDeck;
+    wqn::StoredNotePackSnapshot pin{};
+    std::memcpy(pin.notebook_id,kDeck,37);
+    std::memset(pin.sha256,'a',64);
+    pin.pack_revision=5;
+    remote.snapshot.push_back(pin);
+    for (unsigned index=0;index<4;++index) {
+        wqn::StoredNoteSessionItem item{};
+        if (index==0) std::memcpy(item.item_id,kItem,37);
+        else std::snprintf(item.item_id,37,"55555555-5555-5555-5555-%012x",index);
+        std::memcpy(item.notebook_id,kDeck,37);
+        item.ordinal=index;
+        remote.items.push_back(item);
+    }
+    return original;
+}
+
+void CandidateCheckpointCases(bool note,bool local=false,bool partition_drift=false)
+{
+    auto original=std::make_unique<RecoveryNativeState>();
+    original->domain=note?RecoveryJournalDomain::kNote:RecoveryJournalDomain::kWord;
+    auto early=NativeRow(note,2,1), late=NativeRow(note,3,1);
+    if (note) {
+        early[7]=late[7]=0;
+        if (partition_drift) late[26]=255; // Forces the native no-position branch after reordering.
+        std::memcpy(late.data()+30+139,kOpened,sizeof(kOpened));
+    } else {
+        late[9]=1;
+    }
+    Recrc(early);
+    Recrc(late);
+    Bytes prefix=early;
+    prefix.insert(prefix.end(),late.begin(),late.end());
+    Check(original->journal.Begin(original->domain,2)==ESP_OK &&
+        original->journal.Feed(early.data(),early.size())==ESP_OK &&
+        original->journal.Feed(late.data(),late.size())==ESP_OK &&
+        original->journal.Finish()==ESP_OK,"checkpoint source journal admitted");
+    original->material_policy.observation_policy_complete=true;
+    original->journal_source.source_bytes_decoded=true;
+    auto& pin=original->journal_source.selected;
+    pin.bytes_read=true;
+    pin.read_error=pin.decode_error=ESP_OK;
+    pin.size=prefix.size();
+    pin.sha256=Hash(prefix);
+    const RecoveryJournalReplayBudget replay{Budget().deadline_us,Budget().cancelled,Budget().context};
+    Bytes expected, wrong;
+    if (note) {
+        auto session=NoteSeed();
+        const auto raw=wqn::EncodeNoteForTest(session);
+        original->checkpoint_note_source=AllocateModel<wqn::BoundedNoteSession>();
+        Check(wqn::DecodeBoundedRetainedNoteSessionBytes(raw.data(),raw.size(),original->checkpoint_note_source.get())==ESP_OK,
+            "original Note session decoded from native encoding");
+        Check(ReplayRecoveryNoteJournal(original->journal,*original->checkpoint_note_source,replay,&original->note,
+            &original->replay)==ESP_OK,"original Note replay complete");
+        session.position=partition_drift?2:3;
+        session.remote.next_sequence=4;
+        std::memcpy(session.remote.items[0].last_opened_at,kOpened,sizeof(kOpened));
+        expected=wqn::EncodeNoteForTest(session);
+        std::memcpy(session.remote.items[0].last_opened_at,kTime,sizeof(kTime));
+        wrong=wqn::EncodeNoteForTest(session);
+    } else {
+        auto session=WordSeed();
+        wqn::BoundedWordSessionOwner expanded;
+        if (local) {
+            session.start_index=17;
+            original->descriptor=AllocateModel<wqn::BoundedWordDescriptor>();
+            const auto descriptor=wqn::EncodeWordForTest(session);
+            Check(wqn::DecodeBoundedRetainedWordSessionBytes(descriptor.data(),descriptor.size(),original->descriptor.get())==ESP_OK,
+                "independent full segment descriptor decoded");
+            original->descriptor->total_count=50;
+            session.remote.items.erase(session.remote.items.begin()+4,session.remote.items.end());
+            session.remote.items.erase(session.remote.items.begin(),session.remote.items.begin()+2);
+            session.remote.cursor="4";
+            session.remote.has_more=true;
+        }
+        const auto raw=wqn::EncodeWordForTest(session);
+        original->checkpoint_word_source=AllocateModel<wqn::BoundedWordSession>();
+        Check(wqn::DecodeBoundedRetainedWordSessionBytes(raw.data(),raw.size(),original->checkpoint_word_source.get())==ESP_OK,
+            "original Word window decoded from native encoding");
+        if (local) {
+            Check(BindRecoveryWordDescriptor(*original->checkpoint_word_source,*original->descriptor,replay,
+                &expanded,&original->descriptor_binding)==ESP_OK,"full local descriptor binds the original window");
+            original->word_traversal.traversal_complete=true;
+        }
+        Check(ReplayRecoveryWordJournal(original->journal,local?*expanded:*original->checkpoint_word_source,replay,
+            &original->word,&original->replay)==ESP_OK,"original Word replay complete");
+        original->word_context.overlay_present=original->word_context.paused=true;
+        original->word->paused=true;
+        session.paused=true;
+        session.position=local?1:3;
+        session.phase=wqn::WordPresentationPhase::kBack;
+        session.remote.next_sequence=4;
+        expected=wqn::EncodeWordForTest(session);
+        session.paused=false;
+        wrong=wqn::EncodeWordForTest(session);
+    }
+
+    RecoveryNativeStateProof proof;
+    proof.error=ESP_OK;
+    proof.native_state_complete=proof.contexts_rechecked=proof.content_source_complete=true;
+    const auto review = [&](const Bytes& checkpoint,esp_err_t expected_status,bool multi=false) {
+        auto input=Make(note);
+        input.files[2]=prefix;
+        const auto marker=NativeRow(note,3,2);
+        input.files[2].insert(input.files[2].end(),marker.begin(),marker.end());
+        input.files[3]=checkpoint;
+        if (multi) input.files.push_back(checkpoint);
+        Assemble(input);
+        StageCase(input,Fault::kNone,ESP_OK);
+        RecoveryCandidateJournalReview result;
+        const auto before=files;
+        const auto status=ReviewRecoveryCandidateJournalOnOwner(accepted,*original,proof,Budget(),&result);
+        if (status!=ESP_OK || result.checkpoint_error!=expected_status)
+            std::printf("DETAIL checkpoint: note=%d local=%d drift=%d review=%d expected=%d actual=%d\n",
+                int(note),int(local),int(partition_drift),status,expected_status,result.checkpoint_error);
+        Check(status==ESP_OK && result.acknowledgements==1,"checkpoint and journal families have separate results");
+        Check(result.checkpoint_error==expected_status,"actual checkpoint compared to original and projected native replay");
+        Check(files==before && handles.empty(),"checkpoint review is read-only");
+    };
+    review(expected,partition_drift?ESP_ERR_INVALID_RESPONSE:ESP_OK);
+    if (partition_drift) return;
+    review(wrong,ESP_ERR_INVALID_RESPONSE);
+    auto corrupt=expected;
+    corrupt.back()^=1;
+    review(corrupt,ESP_ERR_INVALID_CRC);
+    auto future=expected;
+    future[4]^=0x40;
+    review(future,ESP_ERR_INVALID_STATE);
+    review(expected,ESP_ERR_INVALID_STATE,true);
+    if (local) {
+        ++original->word->position;
+        review(expected,ESP_ERR_INVALID_STATE);
+    }
+}
 } // namespace
 
 extern "C" int __wrap_open(const char* name,int flags, ...)
@@ -496,6 +682,10 @@ int main(int argc,char** argv)
         ESP_ERR_INVALID_RESPONSE && !summary.staged && created == 0,"bad USB offset cannot publish or create a spool");
     JournalCases(false);
     JournalCases(true);
+    CandidateCheckpointCases(false);
+    CandidateCheckpointCases(false,true);
+    CandidateCheckpointCases(true);
+    CandidateCheckpointCases(true,false,true);
     std::printf("Recovery candidate staging: %d checks, %d failures (production USB and storage owner, host VFS ports; NOT HIL)\n",checks,failures);
     return failures != 0;
 }
