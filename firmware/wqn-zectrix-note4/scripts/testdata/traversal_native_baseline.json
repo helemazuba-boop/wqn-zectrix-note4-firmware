@@ -9,6 +9,6 @@
     "main/word_pack.h": "80e9f33a47dc74967ed81964c00d04f5a28fd0dabc960c5272afd1065a2e1223",
     "main/word_study_store.h": "ad4e12988148730eed45af1826ade5f469ecd954197ee38c637d538cb831c435",
     "components/device_protocol/include/device_protocol/word_study.h": "be71cb3087be877dccbda2fc41ae209924453062c3c3755a18c07f70a7111fe9",
-    "main/runtime/session_codec_storage.h": "2c5c733ea17ffe42aa6d76a7be15d117064b0c40234e0ebe51af9e8d02a85d73"
+    "main/runtime/session_codec_storage.h": "d12a90a85f134794398f3091ad7f46a62220d76d1977356d9322af1547289121"
   }
 }

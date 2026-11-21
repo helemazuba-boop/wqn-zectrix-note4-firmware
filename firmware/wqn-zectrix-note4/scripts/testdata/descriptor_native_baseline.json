@@ -9,7 +9,7 @@
   "dependencies": {
     "main/word_study_store.h": "ad4e12988148730eed45af1826ade5f469ecd954197ee38c637d538cb831c435",
     "main/word_local_session.h": "0f70f2bb21e6d23b963fca1f1e6b0b160d6537713885d29f7e0b146aa85502aa",
-    "main/runtime/session_codec_storage.h": "2c5c733ea17ffe42aa6d76a7be15d117064b0c40234e0ebe51af9e8d02a85d73",
+    "main/runtime/session_codec_storage.h": "d12a90a85f134794398f3091ad7f46a62220d76d1977356d9322af1547289121",
     "components/device_protocol/include/device_protocol/word_study.h": "be71cb3087be877dccbda2fc41ae209924453062c3c3755a18c07f70a7111fe9",
     "components/device_protocol/include/device_protocol/v3.h": "4e8476195a41c42c52e8f6fa5078511f2d16c23fd04e3a0e2b9188edf2704208"
   },
