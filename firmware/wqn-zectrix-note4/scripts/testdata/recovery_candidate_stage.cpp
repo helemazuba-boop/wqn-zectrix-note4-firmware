@@ -558,6 +558,12 @@ void CandidateCheckpointCases(bool note,bool local=false,bool partition_drift=fa
                 int(note),int(local),int(partition_drift),status,expected_status,result.checkpoint_error);
         Check(status==ESP_OK && result.acknowledgements==(two_acks?2:1),
             "checkpoint and journal families have separate results");
+        Check(result.journal_file.role==RecoveryCandidateRole::kJournal && result.journal_file.checkpoint==0 &&
+            result.journal_file.bytes==input.files[2].size() && result.journal_file.sha256==Hash(input.files[2]),
+            "install plan uses journal pin from actual staged bytes");
+        Check(result.checkpoint_file.role==RecoveryCandidateRole::kCheckpoint && result.checkpoint_file.checkpoint==0 &&
+            result.checkpoint_file.bytes==input.files[3].size() && result.checkpoint_file.sha256==Hash(input.files[3]),
+            "install plan uses checkpoint pin from actual staged bytes");
         Check(result.checkpoint_error==expected_status,"actual checkpoint compared to original and projected native replay");
         const auto metadata_expected=multi?ESP_ERR_NOT_SUPPORTED:metadata_override!=ESP_OK?metadata_override:
             expected_status==ESP_OK?ESP_OK:ESP_ERR_INVALID_RESPONSE;

@@ -48,6 +48,128 @@ bool HexMatches(std::string_view text,const std::array<uint8_t,32>& bytes) {
     return true;
 }
 
+class Digest {
+public:
+    explicit Digest(std::string_view tag) {
+        mbedtls_sha256_init(&context_);
+        error_ = mbedtls_sha256_starts(&context_, 0);
+        Add(tag.data(), tag.size());
+    }
+    ~Digest() { mbedtls_sha256_free(&context_); }
+    Digest(const Digest&) = delete;
+    Digest& operator=(const Digest&) = delete;
+
+    void Add(const void* bytes, size_t size) {
+        if (error_ == 0) error_ = mbedtls_sha256_update(
+            &context_, static_cast<const uint8_t*>(bytes), size);
+    }
+    template<class T, size_t N>
+    void Add(const std::array<T,N>& bytes) {
+        static_assert(sizeof(T)==1);
+        Add(bytes.data(), bytes.size());
+    }
+    void Byte(uint8_t value) { Add(&value, 1); }
+    void Size(uint32_t value) {
+        for (unsigned byte=0; byte<4; ++byte) Byte(static_cast<uint8_t>(value >> (byte*8)));
+    }
+    bool Finish(std::array<uint8_t,32>* value) {
+        return error_ == 0 && mbedtls_sha256_finish(&context_, value->data()) == 0;
+    }
+private:
+    mbedtls_sha256_context context_;
+    int error_;
+};
+
+struct InstallTarget {
+    const char* name = nullptr;  // Fixed by the native storage codec.
+    StorageEvidenceFilePin before;
+    RecoveryCandidateFile after;
+};
+
+struct InstallSessionPins {
+    InstallTarget journal, checkpoint;
+};
+
+bool PinInstallTarget(const char* path, const RecoverySessionSourceObservation& prior,
+    const RecoveryCandidateFile& candidate, RecoveryCandidateRole role, uint8_t slot,
+    InstallTarget* target)
+{
+    constexpr std::string_view prefix = "/storage/";
+    if (!path || std::string_view(path).substr(0,prefix.size()) != prefix ||
+        View(prior.basename) != path+prefix.size() || !prior.checked ||
+        candidate.role != role || candidate.checkpoint != slot ||
+        candidate.bytes == 0 || candidate.bytes > kRecoveryCandidateMaxFileBytes ||
+        !Present(candidate.sha256)) return false;
+    if (prior.absent) {
+        if (prior.read_error != ESP_ERR_NOT_FOUND || prior.bytes_read || prior.size != 0 ||
+            Present(prior.sha256)) return false;
+    } else if (prior.read_error != ESP_OK || !prior.bytes_read ||
+        prior.size > kRecoveryCandidateMaxFileBytes || !Present(prior.sha256)) {
+        return false;
+    }
+    *target = {path+prefix.size(),
+        {prior.sha256, prior.size, prior.absent ? StorageEvidenceFilePresence::kAbsent :
+                                                 StorageEvidenceFilePresence::kPresent}, candidate};
+    return true;
+}
+
+bool SameJournalTarget(const InstallTarget& first, const InstallTarget& next)
+{
+    return std::string_view(first.name) == next.name &&
+        first.before.presence == next.before.presence && first.before.bytes == next.before.bytes &&
+        first.before.sha256 == next.before.sha256 &&
+        first.after.bytes == next.after.bytes && first.after.sha256 == next.after.sha256;
+}
+
+void HashTarget(Digest& hash, const InstallTarget& target)
+{
+    const auto name_bytes = std::strlen(target.name);
+    hash.Byte(static_cast<uint8_t>(name_bytes));
+    hash.Add(target.name, name_bytes);
+    hash.Byte(static_cast<uint8_t>(target.after.role));
+    hash.Byte(static_cast<uint8_t>(target.after.checkpoint));
+    // Rollback restores the exact primary bytes or its proven absence.
+    hash.Byte(target.before.presence == StorageEvidenceFilePresence::kPresent);
+    hash.Size(target.before.bytes);
+    hash.Add(target.before.sha256);
+    hash.Size(static_cast<uint32_t>(target.after.bytes));
+    hash.Add(target.after.sha256);
+}
+
+esp_err_t MakeInstallPlan(const StorageRecoveryExportResult& exported,
+    const RecoveryCandidateStage& stage, const InstallSessionPins* pins,
+    uint8_t sessions, StorageRecoveryVerificationResult* result)
+{
+    if (sessions==0 || !Present(stage.candidate.manifest_sha256) || !Present(stage.wire_sha256) ||
+        !Present(exported.transcript_sha256) || stage.wire_bytes < kRecoveryCandidateMinWireBytes ||
+        stage.wire_bytes > kRecoveryCandidateMaxWireBytes) return ESP_ERR_INVALID_STATE;
+    for (uint8_t i=1; i<sessions; ++i) {
+        if (!SameJournalTarget(pins[0].journal, pins[i].journal)) return ESP_ERR_INVALID_STATE;
+    }
+    Digest hash("WQN-R08-INSTALL-PLAN-1");
+    hash.Byte(static_cast<uint8_t>(stage.candidate.domain));
+    hash.Add(exported.capture_id);
+    hash.Add(exported.mac);
+    hash.Add(exported.firmware_elf_sha256);
+    hash.Add(exported.manifest_sha256);
+    hash.Add(exported.transcript_sha256);
+    hash.Add(stage.candidate.manifest_sha256);
+    hash.Size(stage.wire_bytes);
+    hash.Add(stage.wire_sha256);
+    hash.Add(result->originals_fingerprint);
+    hash.Add(result->context_sha256.data(), 64);
+    hash.Add(result->dispositions_sha256);
+    hash.Byte(sessions+1);
+    // Publish the shared ACK journal before its derived checkpoints.
+    HashTarget(hash, pins[0].journal);
+    for (uint8_t i=0; i<sessions; ++i) HashTarget(hash, pins[i].checkpoint);
+    std::array<uint8_t,32> digest;
+    if (!hash.Finish(&digest)) return ESP_FAIL;
+    result->install_plan_sha256 = digest;
+    result->install_targets = sessions+1;
+    return ESP_OK;
+}
+
 // Postgres renders accepted timestamps with a UTC offset and may normalize
 // fractional digits. Compare the instant without reading or changing TZ.
 int64_t Seconds(std::string_view t,size_t* fraction_end) {
@@ -91,6 +213,7 @@ struct Round {
     RecoveryCandidateReviewSlot slot{};
     RecoveryCandidateJournalReview candidate_journal{};
     uint16_t matched_candidate_acks=0;
+    Digest dispositions{"WQN-R08-DISPOSITIONS-1"};
 
     RecoveryCandidateBudget CandidateBudget() const { return {budget.deadline_us,budget.cancelled,budget.context}; }
 
@@ -104,6 +227,22 @@ struct Round {
         return esp_timer_get_time()>=budget.deadline_us?ESP_ERR_TIMEOUT:ESP_OK;
     }
 };
+
+esp_err_t CollectInstallPins(const Round& round, InstallSessionPins* pins)
+{
+    const auto& native = *round.native;
+    const auto& review = round.candidate_journal;
+    const auto journal_path = RecoveryJournalCopyPath(native.domain, RecoveryJournalCopyRole::kPrimary);
+    const auto session_path = round.Word() ?
+        RetainedWordSessionPath(static_cast<word::Mode>(round.request.mode), false) :
+        RetainedNoteSessionPath(false);
+    if (!PinInstallTarget(journal_path, native.journal_source.primary, review.journal_file,
+                          RecoveryCandidateRole::kJournal, 0, &pins->journal) ||
+        !PinInstallTarget(session_path, native.session_source.primary, review.checkpoint_file,
+                          RecoveryCandidateRole::kCheckpoint, round.slot.index, &pins->checkpoint))
+        return ESP_ERR_INVALID_STATE;
+    return ESP_OK;
+}
 
 esp_err_t ReadOriginals(void* context)
 {
@@ -170,6 +309,13 @@ esp_err_t RecheckOriginals(void* context)
                 round.staged.candidate_wire_sha256=round.candidate->wire_sha256;
                 round.staged.candidate_checkpoint_error=round.candidate_journal.checkpoint_error;
                 round.staged.candidate_metadata_error=round.candidate_journal.metadata_error;
+                if (round.slot.count==1 && round.staged.candidate_checkpoint_error==ESP_OK &&
+                    round.staged.candidate_metadata_error==ESP_OK) {
+                    // The selected-source recheck does not cover every other
+                    // archived copy. Bind the plan to the whole retained export.
+                    round.staged.install_plan_error=RecheckStorageRecoveryExportOnOwner(
+                        round.exported, round.budget.cancelled, round.budget.context, round.budget.deadline_us);
+                }
             }
         }
     }
@@ -258,13 +404,33 @@ esp_err_t SelectReceipt(size_t at,ContextText<64>* output,void* context)
     return ESP_ERR_INVALID_STATE;
 }
 
+void RecordDisposition(Round& round, const RecoveryJournalRecord& row, ReceiptState state,
+    bool append_ack, std::string_view observation_id = {})
+{
+    round.dispositions.Byte(static_cast<uint8_t>(state));
+    round.dispositions.Byte(append_ack);
+    round.dispositions.Add(row.raw.data(), round.native->journal.record_bytes());
+    if (state==ReceiptState::kFound) {
+        std::array<char,36> lower;
+        std::transform(observation_id.begin(), observation_id.end(), lower.begin(),
+            [](char ch) { return ch>='A' && ch<='F' ? static_cast<char>(ch-'A'+'a') : ch; });
+        round.dispositions.Add(lower);
+    }
+}
+
 bool ReceiptMatches(Round& round,const RecoveryJournalRecord& row,const ContextReceipt& receipt)
 {
     const auto domain=round.native->journal.domain();
     if(View(receipt.request_id)!=row.request_id(domain))return false;
     switch(receipt.state){
-    case ReceiptState::kMissing: ++round.staged.missing_receipts;return true;
-    case ReceiptState::kConflict: ++round.staged.conflicting_receipts;return true;
+    case ReceiptState::kMissing:
+        ++round.staged.missing_receipts;
+        RecordDisposition(round,row,receipt.state,false);
+        return true;
+    case ReceiptState::kConflict:
+        ++round.staged.conflicting_receipts;
+        RecordDisposition(round,row,receipt.state,false);
+        return true;
     case ReceiptState::kFound: break;
     default: return false;
     }
@@ -272,6 +438,7 @@ bool ReceiptMatches(Round& round,const RecoveryJournalRecord& row,const ContextR
         note::ObservationActionName(static_cast<note::ObservationAction>(row.action()));
     if(!action||!*action||View(receipt.action)!=action||receipt.sequence!=row.sequence(domain)||
         receipt.sequence>=round.staged.server_next_sequence||
+        !values::Uuid(View(receipt.observation_id))||
         !values::SameUuid(View(receipt.item_id),row.item_id(domain))||
         !SameInstant(View(receipt.occurred_at),row.occurred_at(domain)))return false;
     if(round.request.damaged){
@@ -283,7 +450,9 @@ bool ReceiptMatches(Round& round,const RecoveryJournalRecord& row,const ContextR
         if(pin==end||!values::SameUuid(View(receipt.observation_id),View(pin->receipt_id)))return false;
     }
     ++round.staged.found_receipts;
-    if(round.candidate_journal.Contains(row.request_id(domain),domain))++round.matched_candidate_acks;
+    const bool append_ack=round.candidate_journal.Contains(row.request_id(domain),domain);
+    if(append_ack)++round.matched_candidate_acks;
+    RecordDisposition(round,row,receipt.state,append_ack,View(receipt.observation_id));
     return true;
 }
 
@@ -337,7 +506,7 @@ esp_err_t ComparePage(const RecoveryContextPage& page,void* context)
 esp_err_t VerifySession(const StorageRecoveryVerificationRequest& input,
     const StorageRecoveryExportResult& evidence,bool (*cancelled)(void*),void* context,int64_t deadline,
     StorageRecoveryVerificationResult* result,const RecoveryCandidateStage* candidate,
-    RecoveryCandidateReviewSlot slot,uint16_t* candidate_total)
+    RecoveryCandidateReviewSlot slot,uint16_t* candidate_total,InstallSessionPins* batch_pins)
 {
     auto request=input;
     const auto exported=evidence;
@@ -392,6 +561,7 @@ esp_err_t VerifySession(const StorageRecoveryVerificationRequest& input,
     if((error=round.Check())!=ESP_OK)return fail(error);
 
     auto& query=round.query;
+    round.dispositions.Byte(static_cast<uint8_t>(round.native->domain));
     query.domain=round.Word()?RecoveryHistoryDomain::kWord:RecoveryHistoryDomain::kNote;
     query.user_id=request.user_id;
     query.device_id=request.device_id;
@@ -434,6 +604,7 @@ esp_err_t VerifySession(const StorageRecoveryVerificationRequest& input,
     if(error!=ESP_OK)return fail(error);
     if(!round.rechecked.originals_rechecked||round.rechecked.fingerprint!=round.admitted.fingerprint)
         return fail(ESP_ERR_INVALID_STATE);
+    if(!round.dispositions.Finish(&round.staged.dispositions_sha256))return fail(ESP_FAIL);
     if((error=round.Check())!=ESP_OK)return fail(error);
     round.staged.phase=RecoveryVerificationPhase::kComplete;
     round.staged.http_status=result->http_status;
@@ -444,6 +615,16 @@ esp_err_t VerifySession(const StorageRecoveryVerificationRequest& input,
     round.staged.complete=true;
     round.staged.verified_sessions=1;
     if(candidate_total)*candidate_total=round.candidate_journal.total_acknowledgements;
+    if(batch_pins && round.staged.candidate_journal_error==ESP_OK &&
+        round.staged.candidate_checkpoint_error==ESP_OK && round.staged.candidate_metadata_error==ESP_OK) {
+        round.staged.install_plan_error=CollectInstallPins(round,batch_pins);
+    } else if(round.staged.install_plan_error==ESP_OK) {
+        InstallSessionPins pins;
+        round.staged.install_plan_error=CollectInstallPins(round,&pins);
+        if(round.staged.install_plan_error==ESP_OK)
+            round.staged.install_plan_error=MakeInstallPlan(exported,staged_candidate,&pins,1,&round.staged);
+    }
+    if((error=round.Check())!=ESP_OK)return fail(error);
     *result=round.staged;
     return ESP_OK;
 }
@@ -463,6 +644,7 @@ struct BatchWorkspace {
     BatchRecheck recheck;
     StorageRecoveryVerificationResult combined, session;
     std::array<std::array<char,64>,kRecoveryCandidateReviewSessions> contexts{};
+    std::array<InstallSessionPins,kRecoveryCandidateReviewSessions> install;
 
     BatchWorkspace(const StorageRecoveryVerificationPlan& input,
         const StorageRecoveryExportResult& evidence,const RecoveryCandidateStage& candidate,
@@ -495,7 +677,7 @@ esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationReques
     if(!result)return ESP_ERR_INVALID_ARG;
     if(g_verifying.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;
     Release release;
-    return VerifySession(input,evidence,cancelled,context,deadline,result,candidate,{},nullptr);
+    return VerifySession(input,evidence,cancelled,context,deadline,result,candidate,{},nullptr,nullptr);
 }
 
 esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationPlan& input,
@@ -542,6 +724,9 @@ esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationP
     auto& combined=scratch->combined;
     auto& session=scratch->session;
     auto& contexts=scratch->contexts;
+    Digest dispositions("WQN-R08-DISPOSITIONS-BATCH-1");
+    dispositions.Byte(plan.sessions);
+    combined.install_plan_error=ESP_OK;
     uint16_t total_acks=0;
     size_t source_observations=0, seen=0;
     const auto add=[](uint16_t& destination,uint16_t value) {
@@ -553,7 +738,7 @@ esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationP
         const auto row=plan.Request(i);
         uint16_t journal_total=0;
         const auto error=VerifySession(row,exported,cancelled,context,deadline,&session,&stage,
-            {plan.sessions,i},&journal_total);
+            {plan.sessions,i},&journal_total,&scratch->install[i]);
         result->phase=session.phase;
         result->http_status=session.http_status;
         if(error!=ESP_OK)return fail(error);
@@ -571,6 +756,8 @@ esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationP
         seen+=covered;
         recheck.fingerprints[i]=session.originals_fingerprint;
         std::copy_n(session.context_sha256.begin(),contexts[i].size(),contexts[i].begin());
+        dispositions.Add(session.dispositions_sha256);
+        if(combined.install_plan_error==ESP_OK)combined.install_plan_error=session.install_plan_error;
         if(!add(combined.candidate_acknowledgements,session.candidate_acknowledgements) ||
             !add(combined.pins,session.pins) || !add(combined.retained_candidates,session.retained_candidates) ||
             !add(combined.historical_candidates,session.historical_candidates) ||
@@ -591,7 +778,8 @@ esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationP
     if(mbedtls_sha256(fingerprints,plan.sessions*sizeof(recheck.fingerprints[0]),
         combined.originals_fingerprint.data(),0)!=0 ||
         mbedtls_sha256(reinterpret_cast<const uint8_t*>(contexts.data()),plan.sessions*sizeof(contexts[0]),
-            history_digest.data(),0)!=0)return fail(ESP_FAIL);
+            history_digest.data(),0)!=0 ||
+        !dispositions.Finish(&combined.dispositions_sha256))return fail(ESP_FAIL);
     constexpr char hex[]="0123456789abcdef";
     for(size_t i=0;i<history_digest.size();++i){
         combined.context_sha256[i*2]=hex[history_digest[i]>>4];
@@ -608,6 +796,10 @@ esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationP
     combined.candidate_wire_sha256=stage.wire_sha256;
     combined.other_session_observations=source_observations-seen;
     combined.verified_sessions=plan.sessions;
+    if(combined.install_plan_error==ESP_OK)
+        combined.install_plan_error=MakeInstallPlan(exported,stage,scratch->install.data(),plan.sessions,&combined);
+    if(cancelled&&cancelled(context))return fail(ESP_ERR_INVALID_STATE);
+    if(esp_timer_get_time()>=deadline)return fail(ESP_ERR_TIMEOUT);
     *result=combined;
     return ESP_OK;
 }

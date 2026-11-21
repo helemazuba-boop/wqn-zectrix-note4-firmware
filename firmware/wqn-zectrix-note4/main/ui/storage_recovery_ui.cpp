@@ -288,6 +288,12 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
                     }
                 }
             }
+            if (result.install_plan_error==ESP_OK && result.install_targets!=0) {
+                const auto& digest = result.install_plan_sha256;
+                std::snprintf(text,sizeof(text),"安装计划 %u 项 · %02x%02x%02x%02x",
+                    unsigned(result.install_targets),digest[0],digest[1],digest[2],digest[3]);
+                line(text);
+            }
         } else {
             std::snprintf(text, sizeof(text), "%s未完成", VerificationPhase(result.phase)); line(text);
             std::snprintf(text, sizeof(text), "%s  HTTP %d", esp_err_to_name(result.error), result.http_status); line(text);

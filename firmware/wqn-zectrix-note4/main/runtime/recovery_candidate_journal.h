@@ -19,6 +19,7 @@ struct RecoveryCandidateJournalReview {
     // is compared too. This status is independent of ACK receipt verification.
     esp_err_t checkpoint_error = ESP_ERR_NOT_FOUND;
     esp_err_t metadata_error = ESP_ERR_NOT_FOUND;
+    RecoveryCandidateFile journal_file, checkpoint_file;
     bool Contains(const char* request_id, RecoveryJournalDomain) const;
 };
 

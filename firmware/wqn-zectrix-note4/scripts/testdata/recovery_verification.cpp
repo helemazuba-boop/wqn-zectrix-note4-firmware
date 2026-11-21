@@ -46,6 +46,8 @@ enum class Fault {
     kCandidatePrefix, kCandidateSpoolDrift, kCandidateOtherExport, kCandidateCheckpoint, kCandidateMetadata,
     kBatchUnknownAck, kBatchSecondReceiptMissing, kBatchOriginalDrift, kBatchStageDrift, kBatchCancel, kBatchNoMemory,
     kDamagedFingerprint, kDamagedExportDrift, kDamagedUnheld, kDamagedReceiptIdentity,
+    kInstallArchiveDrift, kInstallWrongTarget, kInstallRollbackDigest, kInstallMissingPrimary,
+    kInstallDifferentReceipt, kInstallBatchJournalMismatch,
 };
 
 unsigned checks=0, failures=0, cases=0;
@@ -178,6 +180,27 @@ esp_err_t Originals(const RecoveryNativeStateRequest& request, const RecoverySes
     RecoveryNativeStateOwner state(new RecoveryNativeState{});
     CHECK(++live_originals==1);
     state->domain = request.domain;
+    const auto record_primary = [&](RecoverySessionSourceObservation& value, const char* path, uint8_t digest) {
+        CHECK(value.RecordPath(path));
+        value.checked = value.bytes_read = true;
+        value.size = 200;
+        value.sha256.fill(digest);
+        value.read_error = value.decode_error = ESP_OK;
+    };
+    record_primary(state->session_source.primary, Word()?RetainedWordSessionPath(word_mode,false):
+        RetainedNoteSessionPath(false), fault==Fault::kInstallRollbackDigest?4:3);
+    record_primary(state->journal_source.primary, RecoveryJournalCopyPath(request.domain,
+        RecoveryJournalCopyRole::kPrimary), 4);
+    if (fault==Fault::kInstallWrongTarget)
+        CHECK(state->session_source.primary.RecordPath("/storage/other.v1"));
+    if (fault==Fault::kInstallMissingPrimary) {
+        auto& primary = state->journal_source.primary;
+        primary.absent = true;
+        primary.bytes_read = false;
+        primary.size = 0;
+        primary.sha256 = {};
+        primary.read_error = ESP_ERR_NOT_FOUND;
+    }
     state->context.pairing_binding_found = true;
     state->context.pairing_binding[0] = 19;
     CHECK((request.damaged!=nullptr)==damaged_active);
@@ -241,6 +264,7 @@ esp_err_t Originals(const RecoveryNativeStateRequest& request, const RecoverySes
 } // namespace
 
 int64_t esp_timer_get_time() { return now; }
+bool HashFault() { return false; }
 void* heap_caps_malloc(size_t bytes, unsigned caps) {
     CHECK(caps == 3);
     if (fault==Fault::kBatchNoMemory) return nullptr;
@@ -306,6 +330,10 @@ esp_err_t ReviewRecoveryCandidateJournalOnOwner(const RecoveryCandidateStage&,co
             review->checkpoint_error=fault==Fault::kCandidateCheckpoint ? ESP_ERR_INVALID_CRC : ESP_OK;
             review->metadata_error=fault==Fault::kCandidateCheckpoint || fault==Fault::kCandidateMetadata ?
                 ESP_ERR_INVALID_RESPONSE : ESP_OK;
+            review->journal_file = {RecoveryCandidateRole::kJournal,0,400,{}};
+            review->journal_file.sha256.fill(fault==Fault::kInstallBatchJournalMismatch && Second()?12:11);
+            review->checkpoint_file = {RecoveryCandidateRole::kCheckpoint,slot.index,210,{}};
+            review->checkpoint_file.sha256.fill(10+slot.index);
             return ESP_OK;
         }
     }
@@ -339,7 +367,8 @@ esp_err_t RecheckStorageRecoveryExportOnOwner(const StorageRecoveryExportResult&
     CHECK(owner && deadline == kDeadline && cancel && !cancel(context));
     CHECK(exported.capture_id[0] == 5 && exported.manifest_sha256[0] == 6);
     steps.push_back("export");
-    return fault == Fault::kExportDrift || (fault==Fault::kDamagedExportDrift&&history_reads)
+    return fault == Fault::kExportDrift ||
+        ((fault==Fault::kDamagedExportDrift||fault==Fault::kInstallArchiveDrift)&&history_reads)
         ? ESP_ERR_INVALID_STATE : ESP_OK;
 }
 esp_err_t FetchStorageRecoveryHistory(const RecoveryHistoryQuery& query, const RecoveryReceiptBudget& budget,
@@ -429,7 +458,8 @@ esp_err_t FetchStorageRecoveryHistory(const RecoveryHistoryQuery& query, const R
                 index == 16 ? ReceiptState::kConflict : ReceiptState::kFound;
             row.sequence = fault == Fault::kReceiptSequence && index == 0 ? 19 : index;
             Set(row.item_id, fault == Fault::kWrongReceiptItem && index == 0 ? kSecondItem : kItem);
-            Set(row.observation_id,fault==Fault::kDamagedReceiptIdentity?kSecondItem:kItem);
+            Set(row.observation_id,fault==Fault::kDamagedReceiptIdentity ||
+                (fault==Fault::kInstallDifferentReceipt && index==0)?kSecondItem:kItem);
             Set(row.action, fault == Fault::kReceiptAction && index == 0 ? "unknown" : Action());
             Set(row.occurred_at, fault == Fault::kReceiptTime && index == 0 ?
                 "2026-11-20T00:15:00.011Z" : kSameInstant);
@@ -450,7 +480,7 @@ esp_err_t FetchStorageRecoveryHistory(const RecoveryHistoryQuery& query, const R
 } // namespace wqn::services
 
 namespace {
-void Test(std::string_view name, Fault injection, RecoveryVerificationKind domain, esp_err_t expected,
+StorageRecoveryVerificationResult Test(std::string_view name, Fault injection, RecoveryVerificationKind domain, esp_err_t expected,
     RecoveryVerificationPhase phase, bool history=false, bool recheck=false,
     word::Mode mode=word::Mode::kSequential, RecoveryJournalCopyRole role=RecoveryJournalCopyRole::kPrimary,
     int proposed_id=-1, esp_err_t candidate_status=ESP_ERR_NOT_FOUND,bool damaged=false) {
@@ -474,6 +504,7 @@ void Test(std::string_view name, Fault injection, RecoveryVerificationKind domai
     exported.logical_manifest_verified = fault != Fault::kUnverifiedExport;
     exported.capture_id[0] = 5;
     exported.manifest_sha256[0] = 6;
+    exported.transcript_sha256[0] = 7;
     exported.mac[0] = 2;
     exported.firmware_elf_sha256[0] = 4;
     StorageRecoveryVerificationRequest request;
@@ -510,6 +541,10 @@ void Test(std::string_view name, Fault injection, RecoveryVerificationKind domai
     staged.staged = true;
     staged.source = {exported.capture_id,exported.mac,exported.firmware_elf_sha256};
     staged.source_manifest_sha256 = exported.manifest_sha256;
+    staged.wire_bytes = 1024;
+    staged.wire_sha256.fill(7);
+    staged.candidate.manifest_sha256.fill(8);
+    staged.candidate.domain = Word()?RecoveryCandidateDomain::kWord:RecoveryCandidateDomain::kNote;
     if (fault == Fault::kCandidateOtherExport) staged.source_manifest_sha256[0] ^= 1;
     const auto status = RunStorageRecoveryVerification(request, exported, poll, &cancelled,
         fault == Fault::kBudget ? kDeadline+1 : kDeadline, &result,proposed_id<0 ? nullptr : &staged);
@@ -517,8 +552,12 @@ void Test(std::string_view name, Fault injection, RecoveryVerificationKind domai
     CHECK((std::find(steps.begin(), steps.end(), "history") != steps.end()) == history);
     CHECK((std::find(steps.begin(), steps.end(), damaged?"recovery-recheck-originals":"recheck") != steps.end()) == recheck);
     if (expected == ESP_OK) {
+        const bool recheck_archive=proposed_id>=0 && candidate_status==ESP_OK &&
+            fault!=Fault::kCandidateCheckpoint && fault!=Fault::kCandidateMetadata;
         if(damaged) CHECK((steps==std::vector<std::string_view>{"recovery-admit-originals","export","native",
             "history","recovery-recheck-originals","export","native"}));
+        else if(recheck_archive) CHECK((steps == std::vector<std::string_view>{"recovery-admit-originals", "export",
+            "native", "history", "recovery-recheck-originals", "recheck", "export"}));
         else CHECK((steps == std::vector<std::string_view>{"recovery-admit-originals", "export", "native",
             "history", "recovery-recheck-originals", "recheck"}));
         CHECK(result.complete && result.http_status == 200 && result.manifest_sha256 == exported.manifest_sha256 &&
@@ -532,6 +571,11 @@ void Test(std::string_view name, Fault injection, RecoveryVerificationKind domai
         const auto metadata_status=fault==Fault::kCandidateCheckpoint || fault==Fault::kCandidateMetadata ?
             ESP_ERR_INVALID_RESPONSE : ESP_OK;
         CHECK(result.candidate_metadata_error == (candidate_status==ESP_OK ? metadata_status : ESP_ERR_NOT_FOUND));
+        const bool plan_ready=recheck_archive && fault!=Fault::kInstallArchiveDrift && fault!=Fault::kInstallWrongTarget;
+        const std::array<uint8_t,32> empty{};
+        CHECK(result.dispositions_sha256!=empty);
+        CHECK(result.install_targets==(plan_ready?2:0) && (result.install_plan_sha256!=empty)==plan_ready);
+        CHECK(result.install_plan_error==(plan_ready?ESP_OK:recheck_archive?ESP_ERR_INVALID_STATE:ESP_ERR_NOT_FOUND));
         CHECK(candidate_rechecks == unsigned(candidate_status==ESP_OK || fault==Fault::kCandidateSpoolDrift));
         CHECK(result.found_receipts == (damaged?kDamagedObservations-1:kObservations-2) &&
             result.missing_receipts == 1 && result.conflicting_receipts == unsigned(!damaged) &&
@@ -544,9 +588,13 @@ void Test(std::string_view name, Fault injection, RecoveryVerificationKind domai
             result.missing_receipts == 0 && result.conflicting_receipts == 0 && result.duplicate_observations == 0 &&
             result.other_session_observations == 0 && !result.candidate_reviewed &&
             result.candidate_acknowledgements == 0 && result.candidate_checkpoint_error == ESP_ERR_NOT_FOUND &&
-            result.candidate_metadata_error == ESP_ERR_NOT_FOUND);
+            result.candidate_metadata_error == ESP_ERR_NOT_FOUND && result.install_targets == 0 &&
+            result.install_plan_error==ESP_ERR_NOT_FOUND);
+        const std::array<uint8_t,32> empty{};
+        CHECK(result.install_plan_sha256==empty && result.dispositions_sha256==empty);
     }
     damaged_active=false;
+    return result;
 }
 void BatchTest(std::string_view name,Fault which,esp_err_t expected,bool swapped_pin=false)
 {
@@ -567,6 +615,7 @@ void BatchTest(std::string_view name,Fault which,esp_err_t expected,bool swapped
     exported.source_complete=exported.commit_acknowledged=exported.identity_available=exported.logical_manifest_verified=true;
     exported.capture_id[0]=5;
     exported.manifest_sha256[0]=6;
+    exported.transcript_sha256[0]=7;
     exported.mac[0]=2;
     exported.firmware_elf_sha256[0]=4;
     StorageRecoveryVerificationRequest request;
@@ -589,6 +638,7 @@ void BatchTest(std::string_view name,Fault which,esp_err_t expected,bool swapped
     stage.source_manifest_sha256=exported.manifest_sha256;
     stage.candidate.manifest_sha256=plan.candidate_manifest_sha256;
     stage.transfer.files=5;
+    stage.wire_bytes=2048;
     stage.wire_sha256.fill(0x52);
     if (swapped_pin) stage.candidate.manifest_sha256[0]^=1;
     const auto poll=[](void*) { return cancelled; };
@@ -603,6 +653,11 @@ void BatchTest(std::string_view name,Fault which,esp_err_t expected,bool swapped
             result.candidate_metadata_error==ESP_OK && candidate_rechecks==3 && result.originals_fingerprint[0]!=0 &&
             result.candidate_manifest_sha256==stage.candidate.manifest_sha256 && result.candidate_wire_sha256==stage.wire_sha256 &&
             std::string_view(result.context_sha256.data()).size()==64 && result.context_sha256[0]!=0);
+        const bool plan_ready=which!=Fault::kInstallBatchJournalMismatch;
+        const std::array<uint8_t,32> empty{};
+        CHECK(result.dispositions_sha256!=empty);
+        CHECK(result.install_targets==(plan_ready?3:0) && (result.install_plan_sha256!=empty)==plan_ready);
+        CHECK(result.install_plan_error==(plan_ready?ESP_OK:ESP_ERR_INVALID_STATE));
     } else {
         CHECK(!result.complete && result.verified_sessions==0 && result.candidate_acknowledgements==0 &&
             result.found_receipts==0 && result.originals_fingerprint[0]==0 &&
@@ -677,6 +732,7 @@ int main() {
     Test("fingerprint mismatch", Fault::kFingerprint, K::kNote, ESP_ERR_INVALID_STATE, P::kRecheck, true, true);
     Test("late cancel after recheck", Fault::kLateCancel, K::kNote, ESP_ERR_INVALID_STATE, P::kRecheck, true, true);
     BatchTest("batch Word two modes",Fault::kNone,ESP_OK);
+    BatchTest("batch plan requires one identical shared journal target",Fault::kInstallBatchJournalMismatch,ESP_OK);
     BatchTest("no PSRAM for batch snapshots",Fault::kBatchNoMemory,ESP_ERR_NO_MEM);
     BatchTest("batch cannot publish an ACK outside the confirmed sessions",Fault::kBatchUnknownAck,ESP_ERR_INVALID_RESPONSE);
     BatchTest("batch second receipt missing discards the first result",Fault::kBatchSecondReceiptMissing,ESP_ERR_INVALID_RESPONSE);
@@ -684,6 +740,33 @@ int main() {
     BatchTest("batch spooled candidate changed in final recheck",Fault::kBatchStageDrift,ESP_ERR_INVALID_CRC);
     BatchTest("batch late cancellation clears the durable evidence result",Fault::kBatchCancel,ESP_ERR_INVALID_STATE);
     BatchTest("confirm one candidate and then substitute another",Fault::kNone,ESP_ERR_INVALID_STATE,true);
+    const auto install=[&](const char* name,Fault injection,RecoveryJournalCopyRole role=RecoveryJournalCopyRole::kPrimary) {
+        return Test(name,injection,K::kNote,ESP_OK,P::kComplete,true,true,word::Mode::kSequential,role,1,ESP_OK);
+    };
+    const auto base=install("exact two-target plan leaves held facts intact",Fault::kNone);
+    // Independent hashlib/struct vectors for the exact Note transcript.
+    const auto hex=[](const auto& bytes) {
+        constexpr char digits[]="0123456789abcdef";
+        std::string result;
+        for (uint8_t value:bytes) {
+            result+=digits[value>>4];
+            result+=digits[value&15];
+        }
+        return result;
+    };
+    CHECK(hex(base.dispositions_sha256)=="2b49b28ded92021a77632685ce56357af299624c9b52b23072e9f7b2ef7c4dd1");
+    CHECK(hex(base.install_plan_sha256)=="ccddb46791112de899899c8395712c72438d982c57e717766fdd1d369cef42e8");
+    const auto replay=install("same plan is deterministic",Fault::kNone);
+    CHECK(base.install_plan_sha256==replay.install_plan_sha256 && base.dispositions_sha256==replay.dispositions_sha256);
+    install("archive changed outside selected original leaves plan unavailable",Fault::kInstallArchiveDrift);
+    install("native path mismatch leaves plan unavailable",Fault::kInstallWrongTarget);
+    const auto original=install("plan pins the rollback bytes",Fault::kInstallRollbackDigest);
+    CHECK(original.install_plan_sha256!=base.install_plan_sha256 && original.dispositions_sha256==base.dispositions_sha256);
+    const auto receipt=install("plan pins the authenticated receipt identity",Fault::kInstallDifferentReceipt);
+    CHECK(receipt.install_plan_sha256!=base.install_plan_sha256 && receipt.dispositions_sha256!=base.dispositions_sha256);
+    const auto absence=install("plan pins prior absence using verified backup",Fault::kInstallMissingPrimary,
+        RecoveryJournalCopyRole::kBackup);
+    CHECK(absence.install_plan_sha256!=base.install_plan_sha256);
     std::printf("Recovery verification: %u cases, %u checks, %u failures (host ports; NOT HIL)\n", cases, checks, failures);
     return failures != 0;
 }

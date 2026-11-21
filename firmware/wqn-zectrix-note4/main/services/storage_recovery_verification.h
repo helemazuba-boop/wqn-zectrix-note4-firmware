@@ -99,6 +99,9 @@ struct StorageRecoveryVerificationResult {
     uint64_t server_next_sequence = 0;
     std::array<uint8_t,32> manifest_sha256{}, originals_fingerprint{};
     std::array<uint8_t,32> candidate_manifest_sha256{}, candidate_wire_sha256{};
+    std::array<uint8_t,32> dispositions_sha256{}, install_plan_sha256{};
+    esp_err_t install_plan_error = ESP_ERR_NOT_FOUND;
+    uint8_t install_targets = 0;
     std::array<char,65> context_sha256{};
     bool complete = false;
 };
@@ -108,6 +111,9 @@ struct StorageRecoveryVerificationResult {
 // compare cloud history and recheck the SAME admitted originals. Errors discard
 // all partial evidence. A complete result is read-only evidence; missing,
 // conflicting and other-session facts and any unseen candidates remain open.
+// The disposition digest covers actual authenticated decisions in source order.
+// An install plan digest binds the ordered primary targets and rollback pins;
+// these outputs convey no write authorization.
 esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationRequest&,
     const StorageRecoveryExportResult&, bool (*cancelled)(void*), void* context,
     int64_t deadline_us, StorageRecoveryVerificationResult*, const runtime::RecoveryCandidateStage* = nullptr);

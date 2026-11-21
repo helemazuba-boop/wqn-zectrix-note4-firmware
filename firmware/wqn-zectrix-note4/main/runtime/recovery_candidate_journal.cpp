@@ -114,12 +114,14 @@ struct Reader {
             if (!journal_checked || file.checkpoint>=slot.count) {
                 result.checkpoint_error=ESP_ERR_INVALID_STATE;
             } else if (file.checkpoint==slot.index && (original.checkpoint_word_source || original.checkpoint_note_source)) {
+                result.checkpoint_file=file;
                 const size_t maximum=original.domain==RecoveryJournalDomain::kWord ?
                     RetainedWordSessionMaxBytes() : RetainedNoteSessionMaxBytes();
                 result.checkpoint_error=Buffer(file.bytes,maximum);
             }
             return Check();
         case RecoveryCandidateRole::kJournal:
+            result.journal_file=file;
             break;
         }
         if (file.bytes <= prefix_bytes || file.bytes % record_bytes != 0 ||

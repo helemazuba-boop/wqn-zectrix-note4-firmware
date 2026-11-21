@@ -8,10 +8,24 @@ import subprocess
 import tempfile
 
 from test_outbox_forensics import function
+from test_recovery_candidate import SHA
 from test_storage_recovery import RTOS
 
 ROOT = Path(__file__).resolve().parents[1]
 MUTATIONS = {
+    "skip-install-archive-recheck": (
+        "round.staged.install_plan_error=RecheckStorageRecoveryExportOnOwner(\n"
+        "                        round.exported, round.budget.cancelled, round.budget.context, round.budget.deadline_us);",
+        "round.staged.install_plan_error=ESP_OK;",
+    ),
+    "ignore-install-rollback-digest": (
+        "hash.Add(target.before.sha256);",
+        "/* discarded rollback bytes fingerprint */",
+    ),
+    "ignore-receipt-observation-id": (
+        "round.dispositions.Add(lower);",
+        "/* discarded authenticated receipt identity */",
+    ),
     "skip-damaged-fingerprint-recheck": (
         "round.rechecked.fingerprint=round.admitted.fingerprint;",
         "round.rechecked.fingerprint=fingerprint;",
@@ -65,7 +79,7 @@ def main():
         temp = Path(folder)
         headers = {
             "sdkconfig.h": "#pragma once\n",
-            "mbedtls/sha256.h": "#pragma once\n#include <openssl/sha.h>\nstruct mbedtls_sha256_context {};\n"
+            "mbedtls/sha256.h": SHA + "\n#include <openssl/sha.h>\n"
                 "inline int mbedtls_sha256(const unsigned char* p,size_t n,unsigned char* out,int) "
                 "{return SHA256(p,n,out) ? 0 : 1;}\n",
             "esp_timer.h": "#pragma once\n#include <cstdint>\nint64_t esp_timer_get_time();\n",
@@ -94,6 +108,22 @@ def main():
                   ("ModeName", "CandidatePolicyVersionName", "ObservationActionName")),
                 "}",
             ])
+        word_store = (ROOT / "main/word_study_store.cpp").read_text()
+        note_store = (ROOT / "main/note_store.cpp").read_text()
+        mapping.extend([
+            '#include "word_study_store.h"',
+            '#include "note_store.h"',
+            "namespace {",
+            function(word_store, "struct SessionPaths {") + ";",
+            function(word_store, "bool GetSessionPaths("),
+            *(line for line in note_store.splitlines() if line.startswith(
+                ("constexpr char kSessionPath[]", "constexpr char kSessionBackupPath[]"))),
+            "}",
+            "namespace wqn {",
+            function(word_store, "const char* RetainedWordSessionPath("),
+            function(note_store, "const char* RetainedNoteSessionPath("),
+            "}",
+        ])
         names.write_text("\n".join(mapping) + "\n")
 
         production = ROOT / "main/services/storage_recovery_verification.cpp"

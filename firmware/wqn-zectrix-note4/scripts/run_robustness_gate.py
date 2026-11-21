@@ -47,7 +47,8 @@ def cases():
                        'runtime', ('test_recovery_verification.py',)))
     for mutation in ('duplicate-receipts', 'skip-source-recheck', 'ignore-receipt-time', 'ignore-retained-candidate',
                      'use-policy-version-as-ordering', 'allow-unconfirmed-candidate-acks', 'skip-candidate-spool-recheck',
-                     'skip-batch-original-recheck', 'skip-batch-ack-coverage', 'skip-damaged-fingerprint-recheck'):
+                     'skip-batch-original-recheck', 'skip-batch-ack-coverage', 'skip-damaged-fingerprint-recheck',
+                     'skip-install-archive-recheck', 'ignore-install-rollback-digest', 'ignore-receipt-observation-id'):
         result.append(Case(f'recovery-verification-{mutation}', 'R-08: unchanged source, unique receipts and exact semantic binding',
                            'controls', ('test_recovery_verification.py', '--mutation', mutation), r'^FAIL verification ',
                            r'Recovery verification: \d+ cases, \d+ checks, [1-9]\d* failures \(host ports; NOT HIL\)'))
