@@ -38,7 +38,8 @@ bool Same(const struct stat& a,const struct stat& b){
 }
 enum class ReadMode { kSelect, kInspect, kBoot, kTemporary };
 esp_err_t Read(const char* path,RecoveryJournalDomain domain,const RecoverySessionSourceBudget& budget,
-    RecoveryJournal* output,RecoverySessionSourceObservation* observed,ReadMode mode=ReadMode::kSelect){
+    RecoveryJournal* output,RecoverySessionSourceObservation* observed,ReadMode mode=ReadMode::kSelect,
+    RecoveryJournalFrameScan* scan=nullptr){
     observed->checked=true;const auto fail=[&](esp_err_t e){return observed->read_error=e;};
     if(!observed->RecordPath(path))return fail(ESP_ERR_INVALID_ARG);
     auto e=Check(budget);if(e!=ESP_OK)return fail(e);
@@ -60,8 +61,13 @@ esp_err_t Read(const char* path,RecoveryJournalDomain domain,const RecoverySessi
         decode=observed->size>replay_limit?ESP_ERR_NO_MEM:parsed.Begin(domain,observed->size/row_bytes);
         if(decode!=ESP_OK&&mode==ReadMode::kSelect)return fail(decode);
     }
-    Hash hash;if(!boot&&mbedtls_sha256_starts(&hash.context,0)!=0)return fail(ESP_FAIL);
-    uint8_t scratch[512],row[kRecoveryNoteRecordBytes];
+    const bool inspect_frames=scan&&observed->size<=replay_limit;
+    Hash hash,observation_hash;
+    if(!boot&&mbedtls_sha256_starts(&hash.context,0)!=0)return fail(ESP_FAIL);
+    if(inspect_frames&&mbedtls_sha256_starts(&observation_hash.context,0)!=0)return fail(ESP_FAIL);
+    RecoveryJournalFrameScan frames;
+    uint8_t scratch[512];
+    RecoveryJournalRecord row;
     size_t offset=0,used=0;
     for(;;){
         e=Check(budget);if(e!=ESP_OK)return fail(e);
@@ -74,9 +80,23 @@ esp_err_t Read(const char* path,RecoveryJournalDomain domain,const RecoverySessi
         size_t at=0;
         while(!unpublished&&at<static_cast<size_t>(got)){
             const size_t take=std::min(row_bytes-used,static_cast<size_t>(got)-at);
-            std::memcpy(row+used,scratch+at,take);at+=take;used+=take;
+            std::memcpy(row.raw.data()+used,scratch+at,take);at+=take;used+=take;
             if(used==row_bytes){
-                if(decode==ESP_OK)decode=boot?CheckRecoveryJournalRecordHeader(domain,row,row_bytes):parsed.Feed(row,row_bytes);
+                if(decode==ESP_OK)decode=boot?CheckRecoveryJournalRecordHeader(domain,row.raw.data(),row_bytes):
+                    parsed.Feed(row.raw.data(),row_bytes);
+                if(inspect_frames){
+                    const auto shape=CheckRecoveryJournalRecordShape(domain,row);
+                    if(shape==ESP_ERR_INVALID_CRC)++frames.damaged;
+                    else if(shape!=ESP_OK)++frames.unsupported;
+                    else if(row.kind()!=1)++frames.markers;
+                    else{
+                        const size_t first=offset+at-row_bytes;
+                        const uint8_t le[]{uint8_t(first),uint8_t(first>>8),uint8_t(first>>16),uint8_t(first>>24)};
+                        if(mbedtls_sha256_update(&observation_hash.context,le,sizeof(le))!=0||
+                           mbedtls_sha256_update(&observation_hash.context,row.raw.data(),row_bytes)!=0)return fail(ESP_FAIL);
+                        ++frames.observations;
+                    }
+                }
                 used=0;
             }
         }
@@ -103,8 +123,14 @@ esp_err_t Read(const char* path,RecoveryJournalDomain domain,const RecoverySessi
         if(mbedtls_sha256_finish(&hash.context,digest)!=0)return fail(ESP_FAIL);
         std::memcpy(observed->sha256.data(),digest,sizeof(digest));
     }
+    if(inspect_frames){
+        if(mbedtls_sha256_finish(&observation_hash.context,frames.observations_sha256.data())!=0)return fail(ESP_FAIL);
+        frames.tail_bytes=used;
+        frames.complete=true;
+    }
     observed->bytes_read=true;observed->read_error=ESP_OK;observed->decode_error=decode;
     e=Check(budget);if(e!=ESP_OK)return fail(e);
+    if(inspect_frames)*scan=frames;
     if(decode==ESP_OK&&output)output->Swap(parsed);
     return decode;
 }
@@ -167,7 +193,7 @@ esp_err_t InspectRecoveryJournalCopiesOnOwner(RecoveryJournalDomain domain,const
         const auto role=static_cast<RecoveryJournalCopyRole>(i);
         const bool temporary=role==RecoveryJournalCopyRole::kTemporary;
         (void)Read(RecoveryJournalCopyPath(domain,role),domain,budget,nullptr,&staged.files[i],
-            temporary?ReadMode::kTemporary:ReadMode::kInspect);
+            temporary?ReadMode::kTemporary:ReadMode::kInspect,temporary?nullptr:&staged.scans[i]);
         const auto status=Check(budget);if(status!=ESP_OK)return status;
         staged.states[i]=Classify(staged.files[i],temporary);
     }
@@ -188,7 +214,8 @@ esp_err_t VerifyStorageEvidenceOutboxOnOwner(const StorageEvidenceOutboxPins& pi
         auto& status=staged[d];
         status.states=originals.states;
         status.archive_matches=true;
-        bool any_present=false, readable=false;
+        bool any_present=false, readable=false, eligible=true, any_damaged=false;
+        uint32_t intact=0;
         for(size_t i=0;i<pins[d].size();++i){
             const auto& file=originals.files[i];
             const auto& pin=pins[d][i];
@@ -202,8 +229,17 @@ esp_err_t VerifyStorageEvidenceOutboxOnOwner(const StorageEvidenceOutboxPins& pi
                     file.read_error==ESP_OK&&pin.bytes==file.size&&pin.sha256==file.sha256;
                 readable|=state==RecoveryJournalCopyState::kReadable;
             }
+            if(IsPublishedRecoveryJournalCopy(static_cast<RecoveryJournalCopyRole>(i))&&
+               state!=RecoveryJournalCopyState::kAbsent){
+                const auto& scan=originals.scans[i];
+                any_damaged|=state==RecoveryJournalCopyState::kDamaged;
+                eligible&=state==RecoveryJournalCopyState::kDamaged&&scan.complete&&scan.unsupported==0;
+                intact+=scan.observations;
+            }
         }
         status.held=status.archive_matches&&any_present&&!readable;
+        status.damaged_frames_scanned=status.held&&eligible&&any_damaged;
+        if(status.damaged_frames_scanned)status.intact_observation_frames=intact;
     }
     const auto error=Check(budget);if(error!=ESP_OK)return error;
     *result=staged;

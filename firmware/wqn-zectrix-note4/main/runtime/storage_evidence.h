@@ -49,6 +49,8 @@ struct StorageEvidenceOutboxStatus {
     std::array<RecoveryJournalCopyState,kRecoveryJournalCopies> states{};
     bool archive_matches = false;
     bool held = false;
+    bool damaged_frames_scanned = false;
+    uint32_t intact_observation_frames = 0;
 };
 using StorageEvidenceOutboxStatuses = std::array<StorageEvidenceOutboxStatus,2>;
 struct StorageEvidenceSummary {

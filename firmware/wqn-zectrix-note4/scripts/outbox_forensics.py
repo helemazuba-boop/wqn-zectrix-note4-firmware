@@ -170,6 +170,41 @@ def decode_record(raw, domain, offset, include_checkpoint=True):
     return entry, (kind, request.split(b'\0', 1)[0], raw), 'ok'
 
 
+def recovery_frame_shape(raw, domain):
+    """Mirror the device inspection shape check without reducing markers."""
+    layout = LAYOUTS[domain]
+    at = layout.request_offset
+    magic, version, kind, action, mode = struct.unpack_from('<IHBBB', raw)
+    if version > 1:
+        return 'unsupported'
+    if (magic != layout.magic or version != 1 or raw[at + 64] != 0 or
+            struct.unpack_from('<I', raw, len(raw) - 4)[0] != journal_crc(raw[:-4])):
+        return 'damaged'
+    def canonical(field):
+        _, zero, tail = field.partition(b'\0')
+        return bool(zero) and not any(tail)
+    if not canonical(raw[at:at + 65]) or kind not in (1, 2, 3):
+        return 'unsupported'
+    word = domain == 'word'
+    if kind in (1, 2) and (action > layout.action_max or mode > layout.mode_max or
+                           (word and raw[9] > 1) or any(raw[10:12] if word else raw[9:10])):
+        return 'unsupported'
+    fields = raw[at + 65:-4]
+    if kind == 1:
+        return ('observation' if all(map(canonical, (fields[:37], fields[37:74], fields[74:])))
+                else 'unsupported')
+    if any(fields):
+        return 'unsupported'
+    if kind == 2:
+        start = 12 if word else 10
+        end = start + (8 if word else 16)
+        if any(value > 9007199254740991 for value in struct.unpack('<Q' if word else '<QQ', raw[start:end])):
+            return 'unsupported'
+    elif any(raw[7:10] if word else raw[7:9]) or any(raw[12 if word else 10:at]):
+        return 'unsupported'
+    return 'marker'
+
+
 def analyze(path, domain, limit=None, profile=CURRENT_PROFILE):
     """Native prefix behavior plus independent later-block inspection, never salvage."""
     if profile not in STORAGE_PROFILES:

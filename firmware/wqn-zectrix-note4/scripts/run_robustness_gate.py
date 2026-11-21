@@ -30,7 +30,8 @@ def cases():
     result.append(Case('startup-ignore-outbox-hold', 'R-08: definite unavailable outbox must block business startup',
                        'controls', ('test_sync_boot_recovery.py', '--mutation', 'ignore-outbox-hold'), r'^FAIL:',
                        r'Sync boot recovery: 3 configurations, [1-9]\d* failures'))
-    for mutation in ('skip-interrupted', 'ignore-captured-sha', 'use-temporary-at-boot'):
+    for mutation in ('skip-interrupted', 'ignore-captured-sha', 'use-temporary-at-boot',
+                     'scan-only-before-first-fault'):
         result.append(Case(f'journal-source-{mutation}', 'R-08: native source precedence and exact archived bytes',
                            'controls', ('test_recovery_journal.py', '--source', '--mutation', mutation),
                            r'^FAIL bounded-journal:', r'Recovery journal source: \d+ cases, \d+ checks, [1-9]\d* failures'))
@@ -411,7 +412,7 @@ def cases():
         result.append(Case(f'forensics-{mutation}', 'R-08 ongoing: CRC, profile capacity, descriptors and independently recomputed reports', 'controls',
                            ('test_outbox_forensics.py', '--mutation', mutation), r'^FAIL:',
                            r'Outbox forensics: \d+ scenarios, [1-9]\d* failures, 0 errors \(NOT HIL\)'))
-    for mutation in ('trust-request-id', 'forget-suspension', 'trust-assessment'):
+    for mutation in ('trust-request-id', 'forget-suspension', 'trust-assessment', 'ignore-damaged-frame-conflicts'):
         result.append(Case(f'reconcile-{mutation}', 'R-08 ongoing: exact payload, suspend intent and derived evidence', 'controls',
                            ('test_outbox_reconcile.py', '--mutation', mutation), r'^FAIL reconcile:',
                            r'Outbox reconciliation: \d+ scenarios, [1-9]\d* failures, 0 errors \(NOT HIL\)'))

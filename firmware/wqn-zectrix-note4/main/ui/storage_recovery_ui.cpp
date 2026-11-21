@@ -178,7 +178,11 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
                 OutboxCopyDescription(status.states[index]),static_cast<unsigned>(status.bytes[index]));
             line(text);
         }
-        if(status.held)line("副本无法用于维修，原件已保全。",wqn::UiTextStyle::kWarning);
+        if(status.damaged_frames_scanned&&status.intact_observation_frames){
+            std::snprintf(text,sizeof(text),"已保全。%lu 个完整观察帧待对账（含重复）。",
+                static_cast<unsigned long>(status.intact_observation_frames));
+            line(text,wqn::UiTextStyle::kWrappedBody);
+        } else if(status.held)line("当前无可用发布副本，原件已保全。",wqn::UiTextStyle::kWarning);
         else if(status.archive_matches)line("当前副本与保全证据一致。");
         else line("当前副本尚未与保全证据对齐。",wqn::UiTextStyle::kWarning);
         line(word?"下键查看 Note，上键返回。":"下键回到导出结果，上键返回。");

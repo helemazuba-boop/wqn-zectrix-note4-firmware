@@ -14,6 +14,7 @@ import json
 import math
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import time
@@ -480,6 +481,101 @@ def verify(source, source_pin, evidence, evidence_pin):
     return original, rows, assessment, manifest
 
 
+def review_unavailable_journal(source, original, rows, assessment, material):
+    """Bind individually intact observations to original offsets and receipts."""
+    domain = original['domain']
+    size = f.LAYOUTS[domain].record.size
+    profile = original.get('storage_profile', f.LEGACY_PROFILE)
+    limit = f.STORAGE_PROFILES[profile]['analysis_records'] * size
+    copies, observations = {}, []
+    for name in original['runtime_candidate_order']:
+        info = original['files'].get(name)
+        if info is None:
+            copies[name] = {'state': 'absent'}
+            continue
+        pin = {'bytes': info['bytes'], 'sha256': info['sha256']}
+        if info['bytes'] > limit or not info['analysis']['analysis_complete']:
+            copies[name] = {**pin, 'state': 'limit'}
+            continue
+        with f.open_regular(source / name) as stream:
+            raw = stream.read(limit + 1)
+        if len(raw) != info['bytes'] or f.sha256(raw) != info['sha256']:
+            fail('SOURCE_CHANGED')
+        digest = hashlib.sha256()
+        counts = Counter()
+        tail = len(raw) % size
+        for offset in range(0, len(raw) - tail, size):
+            frame = raw[offset:offset + size]
+            shape = f.recovery_frame_shape(frame, domain)
+            counts[shape] += 1
+            if shape == 'observation':
+                digest.update(struct.pack('<I', offset))
+                digest.update(frame)
+                row, _, _ = f.decode_record(frame, domain, offset)
+                if row['identity_usable_for_lookup']:
+                    observations.append({**row, 'file': name})
+        error = info['analysis']['native_error_code']
+        if counts['unsupported'] or error not in (0, 260, 264, 265) or (error == 260 and not tail):
+            state = 'unsupported'
+        elif error == 0 and tail == 0:
+            state = 'usable'
+        else:
+            state = 'damaged'
+        copies[name] = {**pin, 'state': state, 'observation_frames': counts['observation'],
+                        'marker_frames': counts['marker'], 'damaged_frames': counts['damaged'],
+                        'unsupported_frames': counts['unsupported'], 'tail_bytes': tail,
+                        'observations_sha256': digest.hexdigest()}
+    review = {'state': 'held_sources', 'copies': copies, 'facts': [], 'repair_authorized': False}
+    states = {copy['state'] for copy in copies.values()}
+    if states == {'absent'}:
+        review['state'] = 'no_published_bytes'
+    if 'damaged' not in states or states - {'absent', 'damaged'}:
+        return review
+
+    variants, sequences = defaultdict(set), defaultdict(set)
+    opaque, parked, rejected = set(), set(), set()
+    for row in rows:
+        request = row.get('request_id')
+        if not request:
+            continue
+        if row.get('kind') == 'suspend':
+            parked.add(request)
+        if row.get('kind') != 'observation':
+            continue
+        if original['files'][row['file']]['category'] == 'rejected-journal':
+            rejected.add(request)
+        if row.get('identity_usable_for_lookup'):
+            variants[request].add(row['sha256'])
+            sequences[row['session_id'].lower(), row['sequence']].add(request)
+        else:
+            opaque.add(request)
+    outcomes = {(item['file'], item['offset']): item for item in assessment['records']}
+    groups = defaultdict(list)
+    for row in observations:
+        groups[row['request_id'], row['sha256']].append(row)
+    review['state'] = 'read_only_review'
+    for (request, _), sources in sorted(groups.items()):
+        row = sources[0]
+        seq = (row['session_id'].lower(), row['sequence'])
+        origin = [{key: source_row[key] for key in ('file', 'offset', 'sha256')} for source_row in sources]
+        receipt = outcomes[row['file'], row['offset']]
+        item = {'request_id': request, 'session_id': row['session_id'], 'sequence': row['sequence'],
+                'sources': origin, 'receipt_state': receipt['state']}
+        if len(variants[request]) != 1 or len(sequences[seq]) != 1 or request in opaque:
+            item['state'] = 'held_identity_conflict'
+        elif request in parked or request in rejected:
+            item['state'] = 'held_suspended_or_rejected'
+        elif receipt['state'] != 'matched':
+            item['state'] = 'held_receipt'
+        else:
+            check = material.validate(row)
+            item['canonical_observation_id'] = receipt['observation_id']
+            item['checkpoint'] = check
+            item['state'] = 'held_checkpoint' if check['state'] == 'held' else 'requires_device_recheck'
+        review['facts'].append(item)
+    return review
+
+
 def review_plan(source, source_pin, evidence, evidence_pin, *, nvs_inputs=None,
                 nvs_inputs_pin=None, sensitive_confirmed=False, output=None):
     original, rows, assessment, manifest = verify(source, source_pin, evidence, evidence_pin)
@@ -579,14 +675,6 @@ def review_plan(source, source_pin, evidence, evidence_pin, *, nvs_inputs=None,
         for reason in check['unverified_context']:
             if reason not in blockers:
                 blockers.append(reason)
-    # Material is read again after the initial receipt verification; retain
-    # the independent source pin across these extra file reads as well.
-    if nvs is not None:
-        try:
-            nvs.reverify()
-        except outbox_nvs_context.ContextError as error:
-            fail(str(error))
-    source_manifest(source, source_pin)
     plan = {'format': PLAN_FORMAT, 'source_manifest_sha256': source_pin,
         'evidence_manifest_sha256': evidence_pin, 'expected_actor': manifest['expected_actor'],
         'native_source': selected, 'proposed_operations': operations, 'decisions': decisions,
@@ -596,10 +684,28 @@ def review_plan(source, source_pin, evidence, evidence_pin, *, nvs_inputs=None,
             ('session', 'cursor', 'local-session-descriptor', 'opaque-word-descriptor')},
         'blocking_preconditions': blockers, 'installation_ready': False, 'repair_authorized': False,
         'source_bytes_retained': True}
+    if selected is None or 'runtime_source_has_partial_tail' in blockers:
+        plan['damaged_journal_review'] = review_unavailable_journal(source, original, rows, assessment, material)
+    # Retain the independent source pins across the complete material review.
+    if nvs is not None:
+        try:
+            nvs.reverify()
+        except outbox_nvs_context.ContextError as error:
+            fail(str(error))
+    source_manifest(source, source_pin)
     if nvs is not None:
         plan['format'] = PLAN_NVS_FORMAT
         plan['nvs_context'] = nvs.summary()
     return plan
+
+
+def matches_saved_plan(saved, expected):
+    if saved == expected:
+        return True
+    # Earlier review-only plans had no damaged-journal diagnostics.
+    if 'damaged_journal_review' in expected and not expected['proposed_operations']:
+        return saved == {key: value for key, value in expected.items() if key != 'damaged_journal_review'}
+    return False
 
 
 def main():
@@ -668,7 +774,7 @@ def main():
                 if args.plan.is_symlink() or set(p.name for p in args.plan.iterdir()) != {'plan.json'}:
                     fail('PLAN_INCOMPLETE')
                 saved, raw = read_json(args.plan/'plan.json')
-                if f.sha256(raw) != args.plan_sha256 or saved != plan:
+                if f.sha256(raw) != args.plan_sha256 or not matches_saved_plan(saved, plan):
                     fail('PLAN_DIFFERS_FROM_EVIDENCE')
                 result = {'status': 'review_plan_verified', 'installation_ready': False, 'repair_authorized': False}
     except (OSError, ValueError, KeyError, TypeError, RecursionError, UnicodeError) as error:

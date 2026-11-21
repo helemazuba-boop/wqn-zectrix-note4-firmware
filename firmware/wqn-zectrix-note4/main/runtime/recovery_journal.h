@@ -31,6 +31,9 @@ struct RecoveryJournalRecord {
     const char* item_id(RecoveryJournalDomain) const;
     const char* occurred_at(RecoveryJournalDomain) const;
 };
+// Native shape check for a fixed complete frame. This does not reduce marker
+// order or establish the observation's identity or cloud receipt.
+esp_err_t CheckRecoveryJournalRecordShape(RecoveryJournalDomain, const RecoveryJournalRecord&);
 // Candidate suffixes use ID-only ACKs. The original journal may contain
 // native ACKs carrying the numeric fields copied by the live store.
 esp_err_t ValidateRecoveryCandidateAck(RecoveryJournalDomain, const RecoveryJournalRecord&);

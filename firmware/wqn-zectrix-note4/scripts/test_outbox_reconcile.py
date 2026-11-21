@@ -277,6 +277,86 @@ class ReconcileTests(unittest.TestCase):
                 self.assertEqual(plan['proposed_operations'],[])
                 self.assertTrue(plan['source_bytes_retained'])
 
+    def test_damaged_published_copies_reconcile_intact_frames_after_fault(self):
+        for domain, prefix, stem in (('word', 'wout', 'wsq'), ('note', 'nout', 'nses')):
+            with self.subTest(domain=domain):
+                size = f.LAYOUTS[domain].record.size
+                clean = (self.native/domain/'healthy.bin').read_bytes()
+                primary = bytearray(clean)
+                primary[2*size - 1] ^= 1  # A broken ACK precedes intact observations.
+                primary += b'torn'
+                backup = bytearray(clean)
+                backup[size - 1] ^= 1
+                self.source(domain, names={prefix+'.v1': bytes(primary), prefix+'.rec': bytes(backup),
+                                           prefix+'.tmp': clean, stem+'.v1': 'checkpoint-session.bin'})
+                before = {path.name: path.read_bytes() for path in self.bundle.iterdir()}
+                evidence, pin, _ = self.collect()
+                plan = M.review_plan(self.bundle, self.pin, evidence, pin)
+                self.assertEqual(plan['proposed_operations'], [])
+                review = plan['damaged_journal_review']
+                self.assertEqual(review['state'], 'read_only_review')
+                copy = review['copies'][prefix+'.v1']
+                ordered = b''.join(struct.pack('<I', index*size) + clean[index*size:(index+1)*size]
+                                   for index in (0, 2, 4))
+                self.assertEqual(copy['observations_sha256'], f.sha256(ordered))
+                self.assertEqual((copy['observation_frames'], copy['marker_frames'], copy['damaged_frames'],
+                                  copy['tail_bytes']), (3, 1, 1, 4))
+                facts = {row['request_id']: row for row in review['facts']}
+                self.assertEqual(facts['request-two-00002']['state'], 'held_suspended_or_rejected')
+                result = facts['request-three-003']
+                self.assertEqual(result['state'], 'requires_device_recheck')
+                self.assertEqual(result['receipt_state'], 'matched')
+                self.assertEqual([source['file'] for source in result['sources']], [prefix+'.v1', prefix+'.rec'])
+                self.assertTrue(all(source['offset'] == 4*size for source in result['sources']))
+                self.assertFalse(review['repair_authorized'])
+                legacy = {key: value for key, value in plan.items() if key != 'damaged_journal_review'}
+                self.assertTrue(M.matches_saved_plan(legacy, plan))
+                self.assertFalse(M.matches_saved_plan({**legacy, 'repair_authorized': True}, plan))
+                self.assertEqual(before, {path.name: path.read_bytes() for path in self.bundle.iterdir()})
+
+    def test_damaged_review_distinguishes_conflicts_and_missing_proof(self):
+        size = f.LAYOUTS['word'].record.size
+        healthy = (self.native/'word/healthy.bin').read_bytes()
+        damaged = bytearray(healthy)
+        damaged[2*size-1] ^= 1
+        for case, expected in (('variant', 'held_identity_conflict'), ('sequence', 'held_identity_conflict'),
+                               ('missing', 'held_receipt'), ('rejected', 'held_suspended_or_rejected'),
+                               ('checkpoint', 'held_checkpoint'), ('future', None)):
+            with self.subTest(case=case):
+                backup = bytearray(damaged)
+                row = 4*size
+                if case == 'variant':
+                    backup[row+9] ^= 1
+                elif case == 'sequence':
+                    backup[row+24:row+41] = b'other-request-003'
+                elif case == 'future':
+                    backup[row+4] = 2
+                struct.pack_into('<I', backup, row+size-4, f.journal_crc(backup[row:row+size-4]))
+                names = {'wout.v1': bytes(damaged), 'wout.bak': bytes(backup)}
+                if case != 'checkpoint':
+                    names['wsq.v1'] = 'checkpoint-session.bin'
+                if case == 'rejected':
+                    names['wrej.v1'] = healthy[row:row+size]
+                self.source(names=names)
+                def transport(endpoint, token, body, allow, timeout):
+                    reply = self.reply(json.loads(body))
+                    if case == 'missing':
+                        for receipt in reply['data']['receipts']:
+                            if receipt['request_id'] == 'request-three-003':
+                                receipt.update(state='not_found', observation=None)
+                    return {'http_status': 200, 'raw': base64.b64encode(M.encoded(reply)).decode(), 'error': None}
+                evidence, pin, _ = self.collect(transport)
+                plan = M.review_plan(self.bundle, self.pin, evidence, pin)
+                self.assertEqual(plan['proposed_operations'], [])
+                review = plan['damaged_journal_review']
+                if case == 'future':
+                    self.assertEqual(review['state'], 'held_sources')
+                    self.assertEqual(review['facts'], [])
+                    self.assertEqual(review['copies']['wout.bak']['unsupported_frames'], 1)
+                else:
+                    states = {fact['state'] for fact in review['facts'] if fact['request_id'] == 'request-three-003'}
+                    self.assertEqual(states, {expected})
+
     def test_source_and_evidence_pins_are_mandatory(self):
         self.source();evidence,pin,_=self.collect()
         with self.assertRaises(M.EvidenceError):M.verify(self.bundle,'a'*64,evidence,pin)
@@ -437,13 +517,17 @@ class SemanticResult(unittest.TextTestResult):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--mutation',choices=('trust-request-id','forget-suspension','trust-assessment'))
+    parser.add_argument('--mutation',choices=('trust-request-id','forget-suspension','trust-assessment',
+                                              'ignore-damaged-frame-conflicts'))
     args=parser.parse_args();body=(ROOT/'scripts/outbox_reconcile.py').read_text()
     if args.mutation:
         old,new={
             'trust-request-id':('if differences:', 'if False:'),
             'forget-suspension':("local[key].add('suspended' if row['kind'] == 'suspend' else 'acknowledged')", "local[key].add('pending' if row['kind'] == 'suspend' else 'acknowledged')"),
             'trust-assessment':("if saved != assessment or manifest['query_complete'] is not assessment['query_complete']:\n        fail('ASSESSMENT_DIFFERS_FROM_RAW_EVIDENCE')\n    return original, rows, assessment, manifest", "return original, rows, saved, manifest"),
+            'ignore-damaged-frame-conflicts':(
+                'if len(variants[request]) != 1 or len(sequences[seq]) != 1 or request in opaque:',
+                'if False:'),
         }[args.mutation]
         if body.count(old)!=1:raise ValueError('reconcile mutation boundary drift')
         body=body.replace(old,new)

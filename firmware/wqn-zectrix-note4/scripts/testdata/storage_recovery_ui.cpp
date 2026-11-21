@@ -82,6 +82,8 @@ bool SubmitStorageRecoveryExport(StorageRecoveryExportKind kind, bool confirmed,
     if (scenario==10) {
         result.exported.outbox_inspection_error=ESP_OK;
         result.exported.outbox[0].held=result.exported.outbox[0].archive_matches=true;
+        result.exported.outbox[0].damaged_frames_scanned=true;
+        result.exported.outbox[0].intact_observation_frames=7;
         result.exported.outbox[0].states={RecoveryJournalCopyState::kDamaged,RecoveryJournalCopyState::kDamaged,
             RecoveryJournalCopyState::kAbsent,RecoveryJournalCopyState::kUnpublished};
         result.exported.outbox[0].bytes={200,400,0,200};
@@ -209,7 +211,8 @@ DisplaySubmission RequestEpdUiRefresh(const UiFrame& input, const std::string& s
     }
     if (Contains("Word 学习记录副本")) {
         saw_word_outbox=true;
-        CHECK(Contains("发布恢复副本") && Contains("400 B") && Contains("未发布") && Contains("原件已保全"));
+        CHECK(Contains("发布恢复副本") && Contains("400 B") && Contains("未发布") &&
+              Contains("7 个完整观察帧待对账（含重复）"));
     }
     if (Contains("Note 学习记录副本")) {
         saw_note_outbox=true;

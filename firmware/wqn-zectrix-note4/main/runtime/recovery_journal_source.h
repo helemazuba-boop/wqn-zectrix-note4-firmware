@@ -15,16 +15,29 @@ struct RecoveryJournalSourceProof {
     RecoveryJournalCopyRole role=RecoveryJournalCopyRole::kPrimary;
     RecoverySessionSourceObservation primary,interrupted,selected;
 };
+struct RecoveryJournalFrameScan {
+    std::array<uint8_t,32> observations_sha256{};
+    uint32_t observations=0;
+    uint32_t markers=0;
+    uint32_t damaged=0;
+    uint32_t unsupported=0;
+    uint16_t tail_bytes=0;
+    bool complete=false;
+};
 struct RecoveryJournalCopies {
     std::array<RecoverySessionSourceObservation,kRecoveryJournalCopies> files;
     std::array<RecoveryJournalCopyState,kRecoveryJournalCopies> states{};
+    std::array<RecoveryJournalFrameScan,kRecoveryJournalCopies> scans;
 };
 // After ordinary mount but before business tasks. Only a complete, proved
 // CRC failure with no readable or inconclusive fallback can request recovery.
 // Timeout and newer formats keep the ordinary boot and its existing guards.
 uint8_t ProbeRecoveryJournalBootHoldOnOwner(const RecoverySessionSourceBudget&);
 // Full SHA/codec per source, serialized and bounded. The .tmp slot is hashed
-// for preservation and remains unpublished. Outputs commit only on completion.
+// for preservation and remains unpublished. Published roles also report the
+// SHA-256 of (LE32 byte offset, raw observation) pairs in physical order.
+// This summary counts repeated frames and carries no replay authority.
+// Outputs commit only on completion.
 esp_err_t InspectRecoveryJournalCopiesOnOwner(RecoveryJournalDomain,
     const RecoverySessionSourceBudget&, RecoveryJournalCopies*);
 // Recovery boot/current schema/mounted storage/no leases/sole storage owner.

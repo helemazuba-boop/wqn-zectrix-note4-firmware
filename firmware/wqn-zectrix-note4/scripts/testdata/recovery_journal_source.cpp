@@ -208,11 +208,41 @@ void CopyCases(){
  files[interrupted]=future;classify("digest drift after successful capture",capture,ESP_OK);
  J(!status[lane].held&&!status[lane].archive_matches&&status[lane].states[1]==State::kUnsupported,"future source and digest drift are distinct");
  classify("future bytes preserved in correct archive",pins(),ESP_OK);
- J(status[lane].held&&status[lane].archive_matches,"future source is held with preserved bytes");
+ J(status[lane].held&&status[lane].archive_matches&&!status[lane].damaged_frames_scanned,
+   "future source is held with preserved bytes");
  files[interrupted]=good;classify("readable interrupted source",pins(),ESP_OK);
  J(!status[lane].held&&status[lane].archive_matches&&status[lane].states[1]==State::kReadable,"proved readable source is not a no-source hold");
  target="B";fault="close-error";classify("unconfirmed close",pins(),ESP_OK);
  J(!status[lane].archive_matches&&!status[lane].held&&status[lane].states[2]==State::kIoUncertain,"uncertain I/O cannot claim an archive match");
+ const auto later=Row(2,1,0,2,2);
+ const auto marker=Row(2,3,0,0,0);
+ Init(corrupt);
+ Append(files[primary],later);
+ Append(files[primary],marker);
+ files[primary].push_back(0xff);
+ files[temporary]=good;
+ RecoveryJournalCopies copies;
+ const auto before=files;
+ ++cases;label="aligned observations after fault and incomplete tail";
+ J(InspectRecoveryJournalCopiesOnOwner(domain,budget,&copies)==ESP_OK&&files==before&&handles.empty(),
+   "aligned inspection reads preserved bytes without writing");
+ Bytes transcript{static_cast<uint8_t>(corrupt.size()),0,0,0};
+ Append(transcript,later);
+ const auto& scan=copies.scans[0];
+ J(scan.complete&&scan.observations==1&&scan.markers==1&&scan.damaged==1&&scan.unsupported==0&&
+   scan.tail_bytes==1&&scan.observations_sha256==Digest(transcript),"frame summary includes post-fault physical offset and native bytes");
+ J(!copies.scans[3].complete,"unpublished temporary source contributes no observations");
+ classify("all published copies damaged with post-fault evidence",pins(),ESP_OK);
+ J(status[lane].damaged_frames_scanned&&status[lane].intact_observation_frames==1,
+   "exact pinned copies expose only complete observation frame counts");
+ Append(files[backup],future);
+ classify("future frame after damaged frame",pins(),ESP_OK);
+ J(status[lane].held&&!status[lane].damaged_frames_scanned&&status[lane].intact_observation_frames==0,
+   "unknown trailing format keeps the whole reconstruction review held");
+ Init(corrupt);
+ files.erase(primary);files.erase(backup);files[temporary]=good;
+ classify("unpublished evidence only",pins(),ESP_OK);
+ J(status[lane].held&&!status[lane].damaged_frames_scanned,"unpublished bytes alone cannot open damaged frame review");
  fault.clear();cancelled=true;classify("verification cancelled",capture,ESP_ERR_INVALID_STATE);
  J(!status[lane].archive_matches&&!status[lane].held&&status[lane].states[0]==State::kUnchecked,"cancelled result has no committed prefix");
 }

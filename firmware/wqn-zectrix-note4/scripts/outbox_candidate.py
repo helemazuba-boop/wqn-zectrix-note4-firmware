@@ -203,7 +203,7 @@ def generate(api, source, source_pin, evidence, evidence_pin, plan_dir, plan_pin
         options = dict(nvs_inputs=nvs_inputs, nvs_inputs_pin=nvs_inputs_pin, sensitive_confirmed=sensitive_confirmed)
     plan = api.review_plan(source, source_pin, evidence, evidence_pin, **options,
         **({'output': output} if options else {}))
-    if f.sha256(raw) != plan_pin or saved != plan:
+    if f.sha256(raw) != plan_pin or not api.matches_saved_plan(saved, plan):
         api.fail('PLAN_DIFFERS_FROM_EVIDENCE')
     if any(output.resolve().is_relative_to(p.resolve()) for p in (source, evidence, plan_dir)):
         api.fail('OUTPUT_INSIDE_EVIDENCE')

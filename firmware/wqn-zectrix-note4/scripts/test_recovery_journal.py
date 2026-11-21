@@ -31,6 +31,8 @@ MUTATIONS={
                        'pin.bytes==file.size;',1),
  'use-temporary-at-boot':('source','i<static_cast<size_t>(RecoveryJournalCopyRole::kTemporary);++i)',
                          'i<kRecoveryJournalCopies;++i)',1),
+ 'scan-only-before-first-fault':('source','if(inspect_frames){\n                    const auto shape=',
+                                'if(inspect_frames&&decode==ESP_OK){\n                    const auto shape=',1),
 }
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('--mutation',choices=MUTATIONS);p.add_argument('--source',action='store_true');args=p.parse_args()

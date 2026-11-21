@@ -125,6 +125,9 @@ esp_err_t ValidateRecoveryCandidateAck(RecoveryJournalDomain d,const RecoveryJou
     return row.kind()==2 && std::all_of(first,row.raw.data()+RequestOffset(d),[](uint8_t value){return value==0;})
         ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
 }
+esp_err_t CheckRecoveryJournalRecordShape(RecoveryJournalDomain domain,const RecoveryJournalRecord& row) {
+    return Validate(domain,row);
+}
 uint64_t RecoveryJournalRecord::sequence(RecoveryJournalDomain d) const { return Number(raw.data()+(Word(d)?12:10),8); }
 uint64_t RecoveryJournalRecord::next_sequence(RecoveryJournalDomain d) const { return Word(d)?sequence(d)+1:Number(raw.data()+18,8); }
 uint32_t RecoveryJournalRecord::next_position(RecoveryJournalDomain d) const { return Number(raw.data()+(Word(d)?20:26),4); }
