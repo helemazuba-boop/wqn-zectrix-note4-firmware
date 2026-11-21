@@ -6,6 +6,7 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include "device_protocol/v3.h"
 #include "esp_heap_caps.h"
 #include "esp_rom_crc.h"
 #include "esp_timer.h"
@@ -44,11 +45,19 @@ esp_err_t Validate(RecoveryJournalDomain d,const RecoveryJournalRecord& r) {
         if(!CanonicalField(r.session_id(d),37) || !CanonicalField(r.item_id(d),37) ||
            !CanonicalField(r.occurred_at(d),33) || r.reason(d)!=0) return ESP_ERR_INVALID_STATE;
     } else {
-        // Marker payload beyond request/reason is unused by native builders.
-        // Preserve unknown bytes by holding them, not silently erasing them.
+        const size_t request= RequestOffset(d);
+        const bool ack=r.kind()==2;
+        // Live stores copy these numeric fields from the paired observation.
+        // Native scanning still uses only the request ID to reduce a marker.
+        if(ack && (r.reason(d)!=0 || r.action()>(Word(d)?5:3) ||
+                   r.mode()>(Word(d)?6:1) || (Word(d)&&r.next_phase()>1) ||
+                   r.sequence(d)>protocol::v3::kMaxSafeJsonInteger ||
+                   (!Word(d)&&r.next_sequence(d)>protocol::v3::kMaxSafeJsonInteger)))
+            return ESP_ERR_INVALID_STATE;
         for(size_t i=7;i<size-4;++i) {
-            if(i>=RequestOffset(d) && i<RequestOffset(d)+65) continue;
-            if(r.kind()==3 && (i==(Word(d)?10:9) || (Word(d)&&i==11))) continue;
+            if(i>=request && i<request+65) continue;
+            if(ack && i<request) continue;
+            if(!ack && (i==(Word(d)?10:9) || (Word(d)&&i==11))) continue;
             if(p[i]!=0) return ESP_ERR_INVALID_STATE;
         }
     }
@@ -75,6 +84,13 @@ esp_err_t CheckRecoveryJournalRecordHeader(RecoveryJournalDomain d,const uint8_t
        Number(p+4,2)!=1 || Number(p+size-4,4)!=crc || p[RequestOffset(d)+64]!=0)
         return ESP_ERR_INVALID_CRC;
     return ESP_OK;
+}
+esp_err_t ValidateRecoveryCandidateAck(RecoveryJournalDomain d,const RecoveryJournalRecord& row) {
+    const auto error=Validate(d,row);
+    if(error!=ESP_OK)return error;
+    const auto* first=row.raw.data()+7;
+    return row.kind()==2 && std::all_of(first,row.raw.data()+RequestOffset(d),[](uint8_t value){return value==0;})
+        ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
 }
 uint64_t RecoveryJournalRecord::sequence(RecoveryJournalDomain d) const { return Number(raw.data()+(Word(d)?12:10),8); }
 uint64_t RecoveryJournalRecord::next_sequence(RecoveryJournalDomain d) const { return Word(d)?sequence(d)+1:Number(raw.data()+18,8); }

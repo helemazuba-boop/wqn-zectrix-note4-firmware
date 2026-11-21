@@ -83,7 +83,7 @@ bool SameFile(const struct stat& value, uint32_t expected_bytes)
 }
 
 esp_err_t CheckSpool(const char* path, uint32_t bytes, const std::array<uint8_t,32>& expected,
-    const RecoveryCandidateBudget& budget)
+    const RecoveryCandidateBudget& budget, RecoveryCandidateReceiver* decoder = nullptr)
 {
     auto error = Check(budget);
     if (error != ESP_OK) return error;
@@ -105,6 +105,7 @@ esp_err_t CheckSpool(const char* path, uint32_t bytes, const std::array<uint8_t,
         if (offset == bytes && got == 0) break;
         if (got <= 0 || static_cast<size_t>(got) > want || offset == bytes) return ESP_FAIL;
         if (mbedtls_sha256_update(&hash.context, buffer, got) != 0) return ESP_FAIL;
+        if (decoder && (error = decoder->Feed(buffer, static_cast<size_t>(got))) != ESP_OK) return error;
         offset += static_cast<size_t>(got);
     }
     struct stat closed{}, named{};
@@ -266,7 +267,7 @@ esp_err_t StageRecoveryCandidateOnOwner(const StorageEvidenceIdentity& source_in
 }
 
 esp_err_t RecheckRecoveryCandidateStageOnOwner(const RecoveryCandidateStage& requested,
-    const RecoveryCandidateBudget& requested_budget)
+    const RecoveryCandidateBudget& requested_budget, const RecoveryCandidateSink* scratch_reader)
 {
     if (busy.test_and_set(std::memory_order_acquire)) return ESP_ERR_INVALID_STATE;
     Release release;
@@ -288,7 +289,13 @@ esp_err_t RecheckRecoveryCandidateStageOnOwner(const RecoveryCandidateStage& req
         requested.transfer.error != ESP_OK || !requested.transfer.transport_complete ||
         requested.transfer.bytes != active_stage.transfer.bytes ||
         requested.transfer.files != active_stage.transfer.files) return ESP_ERR_INVALID_STATE;
-    return CheckSpool(kPaths[active_slot], active_stage.wire_bytes, active_stage.wire_sha256, budget);
+    const char* path = kPaths[active_slot];
+    if (!scratch_reader) return CheckSpool(path, active_stage.wire_bytes, active_stage.wire_sha256, budget);
+    RecoveryCandidateReceiver decoder;
+    error = decoder.Begin(active_stage.candidate,*scratch_reader,budget);
+    if (error != ESP_OK) return error;
+    error = CheckSpool(path,active_stage.wire_bytes,active_stage.wire_sha256,budget,&decoder);
+    return error == ESP_OK ? decoder.Finish() : error;
 }
 
 } // namespace wqn::runtime

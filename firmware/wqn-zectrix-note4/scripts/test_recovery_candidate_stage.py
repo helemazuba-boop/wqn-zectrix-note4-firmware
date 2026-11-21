@@ -14,14 +14,22 @@ from test_recovery_plan import bundle
 from test_storage_recovery import RTOS
 
 MUTATIONS = {
-    "ignore-readback-digest": ("if (digest != expected)", "if (digest != expected && false)"),
-    "ignore-capacity": ("if (used > total || bytes > total-used)", "if ((used > total || bytes > total-used) && false)"),
+    "ignore-readback-digest": ("recovery_candidate_stage.cpp", "if (digest != expected)", "if (digest != expected && false)"),
+    "ignore-capacity": ("recovery_candidate_stage.cpp", "if (used > total || bytes > total-used)",
+                        "if ((used > total || bytes > total-used) && false)"),
+    "ignore-candidate-journal-prefix": ("recovery_candidate_journal.cpp",
+        "if (digest != original.journal_source.selected.sha256)",
+        "if (digest != original.journal_source.selected.sha256 && false)"),
 }
 
 
 def build(directory, mutation, sdk):
     stubs = {
         "sdkconfig.h": "#pragma once\n",
+        "esp_heap_caps.h": "#pragma once\n#include <cstdlib>\n"
+                           "constexpr unsigned MALLOC_CAP_SPIRAM=1, MALLOC_CAP_8BIT=2;\n"
+                           "inline void* heap_caps_malloc(size_t n,unsigned){return std::malloc(n);}\n"
+                           "inline void heap_caps_free(void* p){std::free(p);}\n",
         "freertos/FreeRTOS.h": RTOS,
         "freertos/task.h": '#pragma once\n#include "freertos/FreeRTOS.h"\n',
         "esp_spiffs.h": '#pragma once\n#include <cstddef>\n#include "esp_err.h"\n'
@@ -36,20 +44,35 @@ def build(directory, mutation, sdk):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content)
     stage = ROOT / "main/runtime/recovery_candidate_stage.cpp"
+    journal = ROOT / "main/runtime/recovery_candidate_journal.cpp"
     if mutation:
-        old, new = MUTATIONS[mutation]
-        content = stage.read_text()
+        filename, old, new = MUTATIONS[mutation]
+        original = ROOT / "main/runtime" / filename
+        content = original.read_text()
         assert content.count(old) == 1
-        stage = directory / stage.name
-        stage.write_text(content.replace(old, new))
+        replacement = directory / filename
+        replacement.write_text(content.replace(old, new))
+        if original == stage:
+            stage = replacement
+        else:
+            journal = replacement
+    rom = sdk / "components/esp_rom"
+    crc = directory / "esp_rom_crc.o"
+    subprocess.run(["gcc", "-I"+str(rom/"include"), "-c", str(rom/"linux/esp_rom_crc.c"),
+                    "-o", str(crc)], check=True, timeout=30)
     target = directory / "candidate-stage"
     subprocess.run([
         "g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-fno-pie", "-no-pie",
         "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer",
         "-I"+str(directory), "-I"+str(ROOT/"main"),
         "-I"+str(ROOT/"components/recovery_usb/include"), "-I"+str(sdk/"components/esp_common/include"),
+        "-I"+str(rom/"include"), "-I"+str(ROOT/"components/device_protocol/include"),
+        *(f'-DWQN_{domain}_SCHEMA_SHA256="host"' for domain in
+          ("DEVICE_CONTROL", "WORD_STUDY", "NOTE_STUDY", "OUTBOX_RECEIPTS")),
         str(ROOT/"scripts/testdata/recovery_candidate_stage.cpp"), str(stage),
         str(ROOT/"main/runtime/recovery_candidate.cpp"), str(ROOT/"main/services/storage_recovery_candidate.cpp"),
+        str(ROOT/"main/runtime/recovery_journal.cpp"),
+        str(journal), str(crc),
         "-lcrypto", "-o", str(target),
         *[f"-Wl,--wrap={call}" for call in ("open", "write", "read", "fsync", "close", "stat", "fstat", "unlink")],
     ], check=True, timeout=60)

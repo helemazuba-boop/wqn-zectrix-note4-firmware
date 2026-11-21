@@ -97,8 +97,9 @@ esp_err_t ReceiveStorageRecoveryPlanOnOwner(const StorageRecoveryExportResult& e
 }
 esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationRequest& request,
     const StorageRecoveryExportResult& exported, bool(*cancelled)(void*), void* context,
-    int64_t deadline, StorageRecoveryVerificationResult* result) {
+    int64_t deadline, StorageRecoveryVerificationResult* result,const wqn::runtime::RecoveryCandidateStage* candidate) {
     CHECK(!storage_owner && deadline == 91000000LL);
+    CHECK(candidate && candidate->staged && candidate->source.capture_id == request.capture_id);
     verification_entered.fetch_add(1);
     std::unique_lock<std::mutex> lock(owner_mutex);
     owner_cv.wait(lock, [] { return !block_verification; });
@@ -116,11 +117,15 @@ esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationReques
     return ESP_OK;
 }
 esp_err_t ReceiveStorageRecoveryCandidateOnOwner(const StorageRecoveryExportResult& exported,
-    bool (*cancelled)(void*),void* context,int64_t deadline,wqn::runtime::RecoveryCandidateStage*,
+    bool (*cancelled)(void*),void* context,int64_t deadline,wqn::runtime::RecoveryCandidateStage* stage,
     StorageRecoveryCandidateSummary* summary) {
     CHECK(storage_owner && deadline == esp_timer_get_time()+1800000000LL && !cancelled(context));
     if (!exported.logical_manifest_verified) return ESP_ERR_INVALID_STATE;
     CHECK(exported.capture_id[0] == 11 && exported.manifest_sha256[0] == 42);
+    stage->staged = true;
+    stage->source.capture_id = exported.capture_id;
+    stage->source_manifest_sha256 = exported.manifest_sha256;
+    stage->candidate.domain = wqn::runtime::RecoveryCandidateDomain::kNote;
     *summary = {1438,4,true,true};
     return ESP_OK;
 }
@@ -281,7 +286,7 @@ int main() {
         CHECK(!ReadStorageRecoveryPlan(plan_id+1, &summary));
         CHECK(ReadStorageRecoveryPlan(plan_id, &summary) &&
             summary.kind == RecoveryVerificationKind::kNote && summary.mode == 1 && summary.session_id[0] == '1' &&
-            summary.journal_role == wqn::runtime::RecoveryJournalCopyRole::kInterrupted);
+            summary.journal_role == wqn::runtime::RecoveryJournalCopyRole::kInterrupted && summary.review_candidate_journal);
         CHECK(!SubmitStorageRecoveryVerification(plan_id, true, &id)); // Intake result not yet consumed.
         CHECK(AcknowledgeStorageRecoveryResult(plan_id));
         CHECK(!ReadStorageRecoveryPlan(plan_id, &summary));

@@ -31,6 +31,7 @@ idf_component_register(
         "runtime/evidence_transfer.cpp"
         "runtime/recovery_candidate.cpp"
         "runtime/recovery_candidate_stage.cpp"
+        "runtime/recovery_candidate_journal.cpp"
         "runtime/recovery_word_context.cpp"
         "runtime/recovery_session_source.cpp"
         "runtime/bounded_word_eligibility.cpp"

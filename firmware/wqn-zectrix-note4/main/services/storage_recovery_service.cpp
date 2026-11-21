@@ -51,6 +51,13 @@ bool g_starting = false;
 bool ExportCancelled(void*) { return g_export_cancelled.load(std::memory_order_acquire); }
 bool ReadCancelled(void*) { return g_active_read.load(std::memory_order_acquire) == 0; }
 void ExportProgress(uint32_t bytes, void*) { g_export_progress.store(bytes, std::memory_order_release); }
+bool HasCandidateFor(const StorageRecoveryVerificationRequest& plan) {
+    const auto domain = plan.kind == RecoveryVerificationKind::kNote ?
+        runtime::RecoveryCandidateDomain::kNote : runtime::RecoveryCandidateDomain::kWord;
+    return g_staged_candidate.staged && g_staged_candidate.candidate.domain == domain &&
+        g_staged_candidate.source.capture_id == plan.capture_id &&
+        g_staged_candidate.source_manifest_sha256 == plan.manifest_sha256;
+}
 
 esp_err_t RunOnStorageOwner(void*)
 {
@@ -108,7 +115,8 @@ void Coordinator(void*)
         if (g_request.operation == StorageRecoveryOperation::kVerifyHistory) {
             g_verification = {};
             g_result.error = RunStorageRecoveryVerification(g_request.verification, g_last_logical_export,
-                ReadCancelled, nullptr, g_request.deadline_us, &g_verification);
+                ReadCancelled, nullptr, g_request.deadline_us, &g_verification,
+                HasCandidateFor(g_request.verification) ? &g_staged_candidate : nullptr);
             if (g_active_read.exchange(0, std::memory_order_acq_rel) == 0 && g_verification.complete) {
                 g_verification = {};
                 g_result.error = ESP_ERR_INVALID_STATE;
@@ -256,7 +264,8 @@ bool ReadStorageRecoveryPlan(uint32_t id, StorageRecoveryPlanSummary* output)
     if (!output || id == 0 || g_state.load(std::memory_order_acquire) != State::kDone ||
         g_result.operation != StorageRecoveryOperation::kReceiveVerificationPlan ||
         g_result.operation_id != id || g_plan_id != id) return false;
-    *output = {g_received_plan.kind, g_received_plan.mode, g_received_plan.expected_session_id, g_received_plan.journal.role};
+    *output = {g_received_plan.kind, g_received_plan.mode, g_received_plan.expected_session_id,
+        g_received_plan.journal.role, HasCandidateFor(g_received_plan)};
     return true;
 }
 bool SubmitStorageRecoveryVerification(uint32_t plan_id, bool confirmed, uint32_t* id)

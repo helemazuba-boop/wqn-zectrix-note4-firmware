@@ -45,7 +45,7 @@ def cases():
     result.append(Case('recovery_verification', 'R-08: one read-only admitted original, cloud history and final source recheck round',
                        'runtime', ('test_recovery_verification.py',)))
     for mutation in ('duplicate-receipts', 'skip-source-recheck', 'ignore-receipt-time', 'ignore-retained-candidate',
-                     'use-policy-version-as-ordering'):
+                     'use-policy-version-as-ordering', 'allow-unconfirmed-candidate-acks', 'skip-candidate-spool-recheck'):
         result.append(Case(f'recovery-verification-{mutation}', 'R-08: unchanged source, unique receipts and exact semantic binding',
                            'controls', ('test_recovery_verification.py', '--mutation', mutation), r'^FAIL verification ',
                            r'Recovery verification: \d+ cases, \d+ checks, [1-9]\d* failures \(host ports; NOT HIL\)'))
@@ -155,7 +155,7 @@ def cases():
     result.append(Case('recovery_journal', 'R-08: checked bounded journal partitions and native replay parity with full profile capacity',
                        'runtime', ('test_recovery_journal.py',)))
     for mutation in ('ignore-crc','keep-ack-pending','lose-suspend-reason','ignore-word-coverage',
-                     'ignore-note-pins','normalize-hidden-bytes','ignore-replay-deadline','borrow-replay-budget'):
+                     'ignore-note-pins','normalize-hidden-bytes','ignore-replay-deadline','borrow-replay-budget','reject-native-ack-metadata'):
         result.append(Case(f'recovery-journal-{mutation}', 'R-08: native journal/replay must preserve raw facts, cursor, pins and cooperative budget',
                            'controls', ('test_recovery_journal.py','--mutation',mutation),r'^FAIL bounded-journal:',
                            r'Recovery bounded journal: \d+ cases, \d+ checks, [1-9]\d* failures; frozen native oracle/SDK; NOT HIL'))
@@ -195,8 +195,8 @@ def cases():
                            r'Recovery Word context total: \d+ cases, \d+ checks, [1-9]\d* failures; production/SDK; NOT HIL'))
     result.append(Case('recovery_candidate_stage', 'R-08: read-back staging with storage capacity and export-bound USB',
                        'runtime', ('test_recovery_candidate_stage.py',)))
-    for mutation in ('ignore-readback-digest', 'ignore-capacity'):
-        result.append(Case(f'candidate-stage-{mutation}', 'R-08: capacity and complete spool readback required',
+    for mutation in ('ignore-readback-digest', 'ignore-capacity', 'ignore-candidate-journal-prefix'):
+        result.append(Case(f'candidate-stage-{mutation}', 'R-08: bounded capacity, exact source prefix and complete spool readback required',
                            'controls', ('test_recovery_candidate_stage.py', '--mutation', mutation),
                            r'^FAIL candidate-stage', r'Recovery candidate staging: \d+ checks, [1-9]\d* failures'))
     result.append(Case('recovery_candidate_receiver', 'R-08: fragmented candidate bytes, role ordering, device session pins, complete SHA transcript and discardable staging',

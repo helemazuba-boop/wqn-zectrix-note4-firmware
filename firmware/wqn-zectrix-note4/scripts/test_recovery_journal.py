@@ -4,6 +4,8 @@ from pathlib import Path
 import argparse,hashlib,json,os,re,subprocess,tempfile
 from test_recovery_session_source import ROOT,build
 MUTATIONS={
+ 'reject-native-ack-metadata':('journal','if(ack && i<request) continue;',
+                               'if(ack && i<request && p[i]==0) continue;',1),
  'allocate-in-scanner':('journal','const auto* p=r.raw.data(); const size_t size=Size(d);', 'std::string unintended(512,char(120));volatile char observed=unintended[0];(void)observed;\n    const auto* p=r.raw.data(); const size_t size=Size(d);',1),
  'ignore-crc':('journal','Number(p+size-4,4)!=crc','(crc==UINT32_MAX && false)',1),
  'keep-ack-pending':('journal','--summary_.pending;','/* wrong: pending retained after ACK/suspend */',1),

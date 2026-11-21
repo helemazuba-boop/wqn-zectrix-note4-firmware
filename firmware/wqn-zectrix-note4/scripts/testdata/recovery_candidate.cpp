@@ -31,23 +31,29 @@ struct Input {
     std::vector<size_t> headers;
     std::vector<Bytes> files;
 };
-Input Make(bool note=false, size_t checkpoint_size=41, unsigned checkpoints=1) {
-    Input in;
-    in.identity.nonce.fill(0x11); in.identity.mac.fill(0x22); in.identity.firmware_elf_sha256.fill(0x33);
-    in.identity.domain = note ? RecoveryCandidateDomain::kNote : RecoveryCandidateDomain::kWord;
-    in.files = {Bytes(13,'m'),Bytes(17,'p'),Bytes(512,'j')};
-    for (unsigned i=0; i<checkpoints; ++i) in.files.emplace_back(checkpoint_size, uint8_t(i));
+void Assemble(Input& in) {
     in.identity.manifest_sha256=Hash(in.files.front());
     auto& out = in.bytes;
+    out.clear();
+    in.headers.clear();
     Append(out,"WQC1"); Append(out,in.identity.nonce); Append(out,in.identity.mac); Append(out,in.identity.firmware_elf_sha256);
-    Append(out,note?2:1,1); Append(out,in.files.size(),2);
+    Append(out,static_cast<uint8_t>(in.identity.domain),1); Append(out,in.files.size(),2);
     uint64_t total=0; for (const auto& file:in.files) total+=file.size(); Append(out,total,8); Append(out,in.identity.manifest_sha256);
     for (size_t i=0; i<in.files.size(); ++i) {
         in.headers.push_back(out.size()); Append(out,"WQCF"); Append(out,i,2); Append(out,i<3?i+1:4,1);
         Append(out,i<3?0:i-3,2); Append(out,in.files[i].size(),8); Append(out,Hash(in.files[i]));
         out.insert(out.end(),in.files[i].begin(),in.files[i].end());
     }
-    auto sha=Hash(out); Append(out,"WQCE"); Append(out,sha); return in;
+    auto sha=Hash(out); Append(out,"WQCE"); Append(out,sha);
+}
+Input Make(bool note=false, size_t checkpoint_size=41, unsigned checkpoints=1) {
+    Input in;
+    in.identity.nonce.fill(0x11); in.identity.mac.fill(0x22); in.identity.firmware_elf_sha256.fill(0x33);
+    in.identity.domain = note ? RecoveryCandidateDomain::kNote : RecoveryCandidateDomain::kWord;
+    in.files = {Bytes(13,'m'),Bytes(17,'p'),Bytes(512,'j')};
+    for (unsigned i=0; i<checkpoints; ++i) in.files.emplace_back(checkpoint_size, uint8_t(i));
+    Assemble(in);
+    return in;
 }
 struct Sink {
     RecoveryCandidateReceiver* receiver = nullptr;

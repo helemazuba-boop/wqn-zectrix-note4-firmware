@@ -9,7 +9,7 @@ import tempfile
 ERRORS = '''#pragma once
 using esp_err_t=int;
 constexpr int ESP_OK=0, ESP_FAIL=-1, ESP_ERR_NO_MEM=257, ESP_ERR_INVALID_ARG=258,
- ESP_ERR_INVALID_STATE=259, ESP_ERR_NOT_SUPPORTED=262, ESP_ERR_TIMEOUT=263;
+ ESP_ERR_INVALID_STATE=259, ESP_ERR_NOT_FOUND=261, ESP_ERR_NOT_SUPPORTED=262, ESP_ERR_TIMEOUT=263;
 inline const char* esp_err_to_name(int) { return "host-error"; }
 '''
 RTOS = '''#pragma once

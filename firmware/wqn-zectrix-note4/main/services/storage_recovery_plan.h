@@ -9,6 +9,7 @@ struct StorageRecoveryPlanSummary {
     uint8_t mode = 0;
     std::array<char,37> session_id{};
     runtime::RecoveryJournalCopyRole journal_role = runtime::RecoveryJournalCopyRole::kPrimary;
+    bool review_candidate_journal = false;
 };
 
 // Use the same StorageService task that reserved USB for logical export.

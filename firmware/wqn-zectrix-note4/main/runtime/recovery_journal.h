@@ -30,6 +30,9 @@ struct RecoveryJournalRecord {
     const char* item_id(RecoveryJournalDomain) const;
     const char* occurred_at(RecoveryJournalDomain) const;
 };
+// Candidate suffixes use ID-only ACKs. The original journal may contain
+// native ACKs carrying the numeric fields copied by the live store.
+esp_err_t ValidateRecoveryCandidateAck(RecoveryJournalDomain, const RecoveryJournalRecord&);
 struct RecoveryJournalSummary {
     size_t records = 0, acknowledgements = 0, suspensions = 0;
     size_t orphan_acknowledgements = 0, orphan_suspensions = 0;

@@ -30,7 +30,11 @@ esp_err_t StageRecoveryCandidateOnOwner(const StorageEvidenceIdentity&,
     const std::array<uint8_t,32>& source_manifest_sha256, const RecoveryCandidateIdentity&,
     const RecoveryCandidateInput&, const RecoveryCandidateBudget&, RecoveryCandidateStage*);
 
+// Optionally decode each staged file in sequence. The sink must keep its
+// work discardable until this function returns ESP_OK. It cannot mutate
+// storage or perform network/repair effects. Seal runs after checked close,
+// whole-spool SHA and the native WQC1 trailer.
 esp_err_t RecheckRecoveryCandidateStageOnOwner(const RecoveryCandidateStage&,
-    const RecoveryCandidateBudget&);
+    const RecoveryCandidateBudget&, const RecoveryCandidateSink* scratch_reader = nullptr);
 
 } // namespace wqn::runtime

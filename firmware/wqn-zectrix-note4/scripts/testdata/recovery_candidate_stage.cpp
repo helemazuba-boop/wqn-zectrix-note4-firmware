@@ -8,7 +8,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "esp_heap_caps.h"
+#include "esp_rom_crc.h"
+
 #include "runtime/recovery_candidate_stage.h"
+#include "runtime/recovery_candidate_journal.h"
 #include "services/storage_recovery_candidate.h"
 #include "services/storage_recovery_export.h"
 
@@ -168,6 +172,110 @@ void StageCase(const Input& data, Fault next, esp_err_t expected, int wire_delta
         Check(RecheckRecoveryCandidateStageOnOwner(accepted,Budget()) == ESP_OK,
             "previously accepted spool independently rechecks");
     }
+}
+constexpr char kSid[] = "11111111-1111-1111-1111-111111111111";
+constexpr char kOtherSid[] = "22222222-2222-2222-2222-222222222222";
+constexpr char kItem[] = "33333333-3333-3333-3333-333333333333";
+constexpr char kTime[] = "2026-11-21T01:02:03Z";
+
+std::string Id(unsigned slot) { return "staged-journal-"+std::to_string(slot); }
+
+Bytes NativeRow(bool note,unsigned id,unsigned kind,bool other=false,bool native_ack=false)
+{
+    const size_t offset = note ? 30 : 24;
+    Bytes row(note?kRecoveryNoteRecordBytes:kRecoveryWordRecordBytes);
+    std::memcpy(row.data(),note?"QNOB":"WQOB",4);
+    row[4] = 1;
+    row[6] = kind;
+    if (kind==1 || native_ack) {
+        row[7] = 1;
+        row[note?10:12] = id;
+        row[note?26:20] = id;
+        if (note) row[18] = id+1;
+    }
+    const auto request = Id(id);
+    std::copy(request.begin(),request.end(),row.begin()+offset);
+    if (kind==1) {
+        std::memcpy(row.data()+offset+65,other?kOtherSid:kSid,36);
+        std::memcpy(row.data()+offset+102,kItem,36);
+        std::memcpy(row.data()+offset+139,kTime,sizeof(kTime));
+    }
+    const uint32_t crc = esp_rom_crc32_le(UINT32_MAX,row.data(),row.size()-4)^UINT32_MAX;
+    std::memcpy(row.data()+row.size()-4,&crc,4);
+    return row;
+}
+
+void JournalCases(bool note)
+{
+    const auto domain = note ? RecoveryJournalDomain::kNote : RecoveryJournalDomain::kWord;
+    auto original = std::make_unique<RecoveryNativeState>();
+    original->domain = domain;
+    if (note) {
+        original->note.reset(new(std::malloc(sizeof(wqn::BoundedNoteSession))) wqn::BoundedNoteSession{});
+        Check(original->note->remote.session_id.assign(kSid,36),"original Note SID");
+    } else {
+        original->word.reset(new(std::malloc(sizeof(wqn::BoundedWordSession))) wqn::BoundedWordSession{});
+        Check(original->word->remote.session_id.assign(kSid,36),"original Word SID");
+    }
+    const Bytes rows[] = {NativeRow(note,5,1), NativeRow(note,3,1), NativeRow(note,4,1,true),
+                          NativeRow(note,1,1), NativeRow(note,1,2,false,true),
+                          NativeRow(note,2,1), NativeRow(note,2,3)};
+    const auto count = sizeof(rows)/sizeof(rows[0]);
+    Bytes prefix;
+    Check(original->journal.Begin(domain,count)==ESP_OK,"original native journal begins");
+    for (const auto& row : rows) {
+        Check(original->journal.Feed(row.data(),row.size())==ESP_OK,"original observation/ACK/suspend from native bytes decodes");
+        prefix.insert(prefix.end(),row.begin(),row.end());
+    }
+    Check(original->journal.Finish()==ESP_OK && original->journal.summary().pending==3,
+        "original native pending, ACK and parked partitions present");
+    original->material_policy.observation_policy_complete = true;
+    original->journal_source.source_bytes_decoded = true;
+    auto& selected = original->journal_source.selected;
+    selected.bytes_read = true;
+    selected.read_error = selected.decode_error = ESP_OK;
+    selected.size = prefix.size();
+    selected.sha256 = Hash(prefix);
+    RecoveryNativeStateProof proof;
+    proof.error = ESP_OK;
+    proof.native_state_complete = proof.contexts_rechecked = proof.content_source_complete = true;
+    RecoveryCandidateJournalReview reviewed;
+    const auto submit = [&](std::initializer_list<Bytes> tail,esp_err_t expected,bool drift=false) {
+        auto input = Make(note);
+        input.files[2] = prefix;
+        if (drift) input.files[2][0] ^= 1;
+        for (const auto& row : tail) input.files[2].insert(input.files[2].end(),row.begin(),row.end());
+        Assemble(input);
+        StageCase(input,Fault::kNone,ESP_OK);
+        const auto before = files;
+        const auto prior = reviewed.acknowledgements;
+        const auto result = ReviewRecoveryCandidateJournalOnOwner(accepted,*original,proof,Budget(),&reviewed);
+        if (result != expected) std::printf("DETAIL candidate journal: note=%d expected=%d actual=%d\n",
+            int(note),expected,result);
+        Check(result == expected,"actual staged append review outcome");
+        Check(files == before && handles.empty(),"staged review performs no writes and closes sources");
+        if (expected == ESP_OK) {
+            Check(reviewed.acknowledgements==2 && reviewed.Contains(Id(3).c_str(),domain) &&
+                reviewed.Contains(Id(5).c_str(),domain) && !reviewed.Contains(Id(4).c_str(),domain),
+                "candidate proposal IDs enumerate only exact pending selected-session records");
+        } else Check(reviewed.acknowledgements==prior && reviewed.Contains(Id(3).c_str(),domain),
+            "failed staged review does not replace prior scratch result");
+    };
+    submit({NativeRow(note,5,2),NativeRow(note,3,2)},ESP_OK);
+    submit({NativeRow(note,5,2),NativeRow(note,3,2)},ESP_ERR_INVALID_CRC,true);
+    submit({NativeRow(note,5,2),NativeRow(note,5,2)},ESP_ERR_INVALID_RESPONSE);
+    submit({NativeRow(note,5,1)},ESP_ERR_INVALID_RESPONSE);
+    submit({NativeRow(note,5,3)},ESP_ERR_INVALID_RESPONSE);
+    submit({NativeRow(note,5,2,false,true)},ESP_ERR_INVALID_RESPONSE);
+    submit({NativeRow(note,4,2)},ESP_ERR_INVALID_STATE);
+    submit({NativeRow(note,1,2)},ESP_ERR_NOT_FOUND);
+    submit({NativeRow(note,2,2)},ESP_ERR_NOT_FOUND);
+    submit({NativeRow(note,99,2)},ESP_ERR_NOT_FOUND);
+    submit({},ESP_ERR_INVALID_SIZE);
+    cancelled = true;
+    Check(ReviewRecoveryCandidateJournalOnOwner(accepted,*original,proof,Budget(),&reviewed)==ESP_ERR_INVALID_STATE,
+        "candidate reread honors cancellation");
+    cancelled = false;
 }
 } // namespace
 
@@ -382,6 +490,8 @@ int main(int argc,char** argv)
     StorageRecoveryCandidateSummary summary;
     Check(ReceiveStorageRecoveryCandidateOnOwner(Export(),Cancelled,nullptr,kDeadline,&accepted,&summary) ==
         ESP_ERR_INVALID_RESPONSE && !summary.staged && created == 0,"bad USB offset cannot publish or create a spool");
+    JournalCases(false);
+    JournalCases(true);
     std::printf("Recovery candidate staging: %d checks, %d failures (production USB and storage owner, host VFS ports; NOT HIL)\n",checks,failures);
     return failures != 0;
 }

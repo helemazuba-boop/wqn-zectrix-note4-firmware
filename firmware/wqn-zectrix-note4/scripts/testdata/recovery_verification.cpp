@@ -6,9 +6,11 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <tuple>
 
 #include "esp_rom_crc.h"
 #include "runtime/recovery_native_state.h"
+#include "runtime/recovery_candidate_journal.h"
 #include "services/storage_recovery_history.h"
 #include "services/storage_recovery_verification.h"
 #include "services/storage_service.h"
@@ -41,6 +43,7 @@ enum class Fault {
     kRegistry, kCandidate, kOmittedLastPage, kWrongReceiptId, kWrongReceiptItem,
     kReceiptTime, kReceiptSequence, kReceiptAction, kIncomplete, kCancelled, kTimeout,
     kRecheckDrift, kRecheckUnproven, kFingerprint, kLateCancel,
+    kCandidatePrefix, kCandidateSpoolDrift, kCandidateOtherExport,
 };
 
 unsigned checks=0, failures=0, cases=0;
@@ -56,6 +59,8 @@ bool owner, cancelled;
 int64_t now;
 std::vector<std::string_view> steps;
 const RecoveryNativeState* admitted_state;
+int candidate_id = -1;
+unsigned candidate_rechecks = 0;
 
 bool Local() { return kind == RecoveryVerificationKind::kLocalWord; }
 bool Word() { return kind != RecoveryVerificationKind::kNote; }
@@ -252,6 +257,33 @@ esp_err_t RecheckRecoverySourcesOnOwner(const RecoveryNativeState& state, const 
 }
 } // namespace wqn::runtime
 
+namespace wqn::runtime {
+void RecoveryCandidateAckDeleter::operator()(const RecoveryJournalRecord** records) const { delete[] records; }
+bool RecoveryCandidateJournalReview::Contains(const char* id,RecoveryJournalDomain domain) const {
+    return proposed && acknowledgements==1 && std::strcmp(proposed[0]->request_id(domain),id)==0;
+}
+esp_err_t ReviewRecoveryCandidateJournalOnOwner(const RecoveryCandidateStage&,const RecoveryNativeState& source,
+    const RecoveryNativeStateProof&,const RecoveryCandidateBudget&,RecoveryCandidateJournalReview* review) {
+    CHECK(owner && candidate_id>=0);
+    if (fault==Fault::kCandidatePrefix) return ESP_ERR_INVALID_CRC;
+    for (size_t i=0; i<source.journal.summary().pending; ++i) {
+        const auto* pending=source.journal.record(RecoveryJournalGroup::kPending,i);
+        if (pending->request_id(source.domain)==RequestId(candidate_id)) {
+            review->proposed.reset(new const RecoveryJournalRecord*[1]{pending});
+            review->acknowledgements=1;
+            return ESP_OK;
+        }
+    }
+    return ESP_ERR_NOT_FOUND;
+}
+esp_err_t RecheckRecoveryCandidateStageOnOwner(const RecoveryCandidateStage&,const RecoveryCandidateBudget&,
+    const RecoveryCandidateSink* sink) {
+    CHECK(owner && !sink && candidate_id>=0);
+    ++candidate_rechecks;
+    return fault==Fault::kCandidateSpoolDrift ? ESP_ERR_INVALID_CRC : ESP_OK;
+}
+} // namespace wqn::runtime
+
 namespace wqn::services {
 bool IsStorageServiceTask() { return owner; }
 esp_err_t ExecuteStorageTransactionNamed(StorageTransaction fn, void* context, const char* name) {
@@ -376,13 +408,16 @@ esp_err_t FetchStorageRecoveryHistory(const RecoveryHistoryQuery& query, const R
 namespace {
 void Test(std::string_view name, Fault injection, RecoveryVerificationKind domain, esp_err_t expected,
     RecoveryVerificationPhase phase, bool history=false, bool recheck=false,
-    word::Mode mode=word::Mode::kSequential, RecoveryJournalCopyRole role=RecoveryJournalCopyRole::kPrimary) {
+    word::Mode mode=word::Mode::kSequential, RecoveryJournalCopyRole role=RecoveryJournalCopyRole::kPrimary,
+    int proposed_id=-1, esp_err_t candidate_status=ESP_ERR_NOT_FOUND) {
     ++cases;
     label = name;
     fault = injection;
     kind = domain;
     word_mode = mode;
     journal_role = role;
+    candidate_id = proposed_id;
+    candidate_rechecks = 0;
     now = 1000000;
     owner = fault == Fault::kOnOwner;
     cancelled = false;
@@ -414,8 +449,13 @@ void Test(std::string_view name, Fault injection, RecoveryVerificationKind domai
     StorageRecoveryVerificationResult result;
     result.complete = true;
     result.found_receipts = 500;
+    RecoveryCandidateStage staged;
+    staged.staged = true;
+    staged.source = {exported.capture_id,exported.mac,exported.firmware_elf_sha256};
+    staged.source_manifest_sha256 = exported.manifest_sha256;
+    if (fault == Fault::kCandidateOtherExport) staged.source_manifest_sha256[0] ^= 1;
     const auto status = RunStorageRecoveryVerification(request, exported, poll, &cancelled,
-        fault == Fault::kBudget ? kDeadline+1 : kDeadline, &result);
+        fault == Fault::kBudget ? kDeadline+1 : kDeadline, &result,proposed_id<0 ? nullptr : &staged);
     CHECK(status == expected && result.error == expected && result.phase == phase);
     CHECK((std::find(steps.begin(), steps.end(), "history") != steps.end()) == history);
     CHECK((std::find(steps.begin(), steps.end(), "recheck") != steps.end()) == recheck);
@@ -426,6 +466,9 @@ void Test(std::string_view name, Fault injection, RecoveryVerificationKind domai
             result.originals_fingerprint[0] == 9 && result.context_sha256[0] == 'c');
         CHECK(result.pins == 1 && result.retained_candidates == 2 && result.historical_candidates == CandidateTotal() &&
             result.server_next_sequence == 19);
+        CHECK(result.candidate_reviewed == (proposed_id>=0) && result.candidate_journal_error == candidate_status);
+        CHECK(result.candidate_acknowledgements == (candidate_status==ESP_OK ? 1 : 0));
+        CHECK(candidate_rechecks == unsigned(candidate_status==ESP_OK || fault==Fault::kCandidateSpoolDrift));
         CHECK(result.found_receipts == kObservations-2 && result.missing_receipts == 1 && result.conflicting_receipts == 1 &&
             result.duplicate_observations == 1 && result.other_session_observations == 1);
     } else {
@@ -433,7 +476,8 @@ void Test(std::string_view name, Fault injection, RecoveryVerificationKind domai
             result.context_sha256[0] == 0 && result.pins == 0 && result.retained_candidates == 0 &&
             result.historical_candidates == 0 && result.server_next_sequence == 0 && result.found_receipts == 0 &&
             result.missing_receipts == 0 && result.conflicting_receipts == 0 && result.duplicate_observations == 0 &&
-            result.other_session_observations == 0);
+            result.other_session_observations == 0 && !result.candidate_reviewed &&
+            result.candidate_acknowledgements == 0);
     }
 }
 } // namespace
@@ -452,6 +496,16 @@ int main() {
         word::Mode::kSequential, RecoveryJournalCopyRole::kInterrupted);
     Test("temporary role rejected", Fault::kNone, K::kNote, ESP_ERR_INVALID_ARG, P::kExport, false, false,
         word::Mode::kSequential, RecoveryJournalCopyRole::kTemporary);
+    for (const auto& [name,fault,id,error] : {
+        std::tuple{"candidate has authenticated receipt",Fault::kNone,1,ESP_OK},
+        std::tuple{"candidate receipt missing",Fault::kNone,2,ESP_ERR_INVALID_RESPONSE},
+        std::tuple{"candidate receipt conflicting",Fault::kNone,16,ESP_ERR_INVALID_RESPONSE},
+        std::tuple{"candidate source prefix invalid",Fault::kCandidatePrefix,1,ESP_ERR_INVALID_CRC},
+        std::tuple{"candidate drifts during HTTPS",Fault::kCandidateSpoolDrift,1,ESP_ERR_INVALID_CRC},
+    }) Test(name,fault,K::kNote,ESP_OK,P::kComplete,true,true,word::Mode::kSequential,
+            RecoveryJournalCopyRole::kPrimary,id,error);
+    Test("candidate from different capture manifest",Fault::kCandidateOtherExport,K::kNote,
+        ESP_ERR_INVALID_STATE,P::kExport,false,false,word::Mode::kSequential,RecoveryJournalCopyRole::kPrimary,1);
     Test("boot required", Fault::kWrongBoot, K::kNote, ESP_ERR_INVALID_STATE, P::kExport);
     Test("network cannot run on storage owner", Fault::kOnOwner, K::kNote, ESP_ERR_INVALID_STATE, P::kExport);
     Test("capture mismatch", Fault::kWrongCapture, K::kNote, ESP_ERR_INVALID_STATE, P::kExport);

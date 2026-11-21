@@ -7,6 +7,7 @@
 #include "device_protocol/receipt_values.h"
 #include "esp_timer.h"
 #include "runtime/recovery_native_state.h"
+#include "runtime/recovery_candidate_journal.h"
 #include "services/storage_recovery_history.h"
 #include "services/storage_service.h"
 
@@ -83,6 +84,11 @@ struct Round {
     size_t candidates_seen=0,retained_seen=0,viewport_candidates=0;
     uint64_t last_ordinal=0;
     bool session_seen=false;
+    const RecoveryCandidateStage* candidate=nullptr;
+    RecoveryCandidateJournalReview candidate_journal{};
+    uint16_t matched_candidate_acks=0;
+
+    RecoveryCandidateBudget CandidateBudget() const { return {budget.deadline_us,budget.cancelled,budget.context}; }
 
     bool Local() const { return request.kind==RecoveryVerificationKind::kLocalWord; }
     bool Word() const { return request.kind!=RecoveryVerificationKind::kNote; }
@@ -123,13 +129,30 @@ esp_err_t ReadOriginals(void* context)
         !round.native->material_policy.observation_policy_complete||
         (round.Local()&&(!round.native->descriptor||!round.admitted.local_descriptor_complete||
             !round.admitted.word_traversal_complete)))return ESP_ERR_INVALID_STATE;
+    if(round.candidate){
+        round.staged.candidate_reviewed=true;
+        round.staged.candidate_journal_error=ReviewRecoveryCandidateJournalOnOwner(*round.candidate,
+            *round.native,round.admitted,round.CandidateBudget(),&round.candidate_journal);
+    }
     return round.Check();
 }
 
 esp_err_t RecheckOriginals(void* context)
 {
     auto& round=*static_cast<Round*>(context);
-    return RecheckRecoverySourcesOnOwner(*round.native,round.admitted,round.budget,&round.rechecked);
+    const auto error=RecheckRecoverySourcesOnOwner(*round.native,round.admitted,round.budget,&round.rechecked);
+    if(error!=ESP_OK)return error;
+    if(round.candidate&&round.staged.candidate_journal_error==ESP_OK){
+        if(round.matched_candidate_acks!=round.candidate_journal.acknowledgements){
+            round.staged.candidate_journal_error=ESP_ERR_INVALID_RESPONSE;
+        }else{
+            round.staged.candidate_journal_error=RecheckRecoveryCandidateStageOnOwner(*round.candidate,
+                round.CandidateBudget());
+            if(round.staged.candidate_journal_error==ESP_OK)
+                round.staged.candidate_acknowledgements=round.matched_candidate_acks;
+        }
+    }
+    return ESP_OK;
 }
 
 std::string_view WordOrderingName(word::Ordering ordering)
@@ -231,6 +254,7 @@ bool ReceiptMatches(Round& round,const RecoveryJournalRecord& row,const ContextR
         !values::SameUuid(View(receipt.item_id),row.item_id(domain))||
         !SameInstant(View(receipt.occurred_at),row.occurred_at(domain)))return false;
     ++round.staged.found_receipts;
+    if(round.candidate_journal.Contains(row.request_id(domain),domain))++round.matched_candidate_acks;
     return true;
 }
 
@@ -285,7 +309,7 @@ esp_err_t ComparePage(const RecoveryContextPage& page,void* context)
 
 esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationRequest& input,
     const StorageRecoveryExportResult& evidence,bool (*cancelled)(void*),void* context,int64_t deadline,
-    StorageRecoveryVerificationResult* result)
+    StorageRecoveryVerificationResult* result,const RecoveryCandidateStage* candidate)
 {
     if(!result)return ESP_ERR_INVALID_ARG;
     if(g_verifying.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;
@@ -314,6 +338,14 @@ esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationReques
     if(deadline-now>kRoundBudgetUs)return fail(ESP_ERR_INVALID_ARG);
 
     Round round{request,exported,{deadline,cancelled,context},{},{},{},{},{}};
+    const RecoveryCandidateStage staged_candidate=candidate?*candidate:RecoveryCandidateStage{};
+    if(candidate){
+        if(!staged_candidate.staged||staged_candidate.source.capture_id!=exported.capture_id||
+            staged_candidate.source.mac!=exported.mac||
+            staged_candidate.source.firmware_elf_sha256!=exported.firmware_elf_sha256||
+            staged_candidate.source_manifest_sha256!=exported.manifest_sha256)return fail(ESP_ERR_INVALID_STATE);
+        round.candidate=&staged_candidate;
+    }
     auto error=round.Check();
     if(error!=ESP_OK)return fail(error);
     error=ExecuteStorageTransactionNamed(ReadOriginals,&round,"recovery-admit-originals");

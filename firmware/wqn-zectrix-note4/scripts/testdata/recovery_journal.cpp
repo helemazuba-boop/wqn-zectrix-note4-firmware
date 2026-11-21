@@ -13,14 +13,14 @@ using Domain=RecoveryJournalDomain;
 using Group=RecoveryJournalGroup;
 size_t RowSize(){return word?kRecoveryWordRecordBytes:kRecoveryNoteRecordBytes;}
 void PutFile(const std::string& path,const Bytes& raw){std::ofstream f(path,std::ios::binary);f.write(reinterpret_cast<const char*>(raw.data()),raw.size());if(!f)std::abort();}
-Bytes Row(unsigned number,unsigned kind,unsigned mode,unsigned sequence,unsigned next,unsigned action=0,unsigned reason=3,bool other=false){
+Bytes Row(unsigned number,unsigned kind,unsigned mode,unsigned sequence,unsigned next,unsigned action=0,unsigned reason=3,bool other=false,bool ack_metadata=false){
  const std::string id="journal-request-"+std::to_string(100000+number);
  if(word){DurableWordObservation o;o.request_id=id;
-  if(kind==1){o.session_id=other?"22222222-2222-2222-2222-222222222222":sid;o.item_id="44444444-4444-4444-4444-444444444444";o.occurred_at="2026-11-14T01:02:03Z";o.mode=static_cast<protocol::word_study_v1::Mode>(mode);o.sequence=sequence;o.next_position=next;o.next_phase=static_cast<WordPresentationPhase>(number%2);o.action=static_cast<protocol::word_study_v1::ObservationAction>(action%6);}
+  if(kind==1||ack_metadata){o.session_id=other?"22222222-2222-2222-2222-222222222222":sid;o.item_id="44444444-4444-4444-4444-444444444444";o.occurred_at="2026-11-14T01:02:03Z";o.mode=static_cast<protocol::word_study_v1::Mode>(mode);o.sequence=sequence;o.next_position=next;o.next_phase=static_cast<WordPresentationPhase>(number%2);o.action=static_cast<protocol::word_study_v1::ObservationAction>(action%6);}
   return NativeWordRecord(o,kind,reason);
  }
  DurableNoteObservation o;o.request_id=id;
- if(kind==1){o.session_id=other?"22222222-2222-2222-2222-222222222222":sid;o.item_id="44444444-4444-4444-4444-444444444444";o.occurred_at="2026-11-14T01:02:"+(number%2?std::string("03Z"):std::string("04Z"));o.mode=static_cast<protocol::note_study_v1::Mode>(mode);o.sequence=sequence;o.next_sequence=sequence+1;o.next_position=next;o.action=static_cast<protocol::note_study_v1::ObservationAction>(action%4);}
+ if(kind==1||ack_metadata){o.session_id=other?"22222222-2222-2222-2222-222222222222":sid;o.item_id="44444444-4444-4444-4444-444444444444";o.occurred_at="2026-11-14T01:02:"+(number%2?std::string("03Z"):std::string("04Z"));o.mode=static_cast<protocol::note_study_v1::Mode>(mode);o.sequence=sequence;o.next_sequence=sequence+1;o.next_position=next;o.action=static_cast<protocol::note_study_v1::ObservationAction>(action%4);}
  return NativeNoteRecord(o,kind,reason);
 }
 void Append(Bytes& bytes,const Bytes& row){bytes.insert(bytes.end(),row.begin(),row.end());}
@@ -76,6 +76,8 @@ void Matrix(unsigned mode,const std::string& path){
   }
   Append(rows,Row(100,2,mode,0,0));Append(rows,Row(101,3,mode,0,0));Parity(rows,mode,path);
  }
+ label="live-builder-numeric-ACKs";
+ auto live=Row(3,1,mode,7,2,1);Append(live,Row(3,2,mode,7,2,1,0,false,true));Parity(live,mode,path);
  label="conflicting-pending-payload";Bytes rows=Row(0,1,mode,1,1);Append(rows,Row(0,1,mode,2,2));Parity(rows,mode,path);
  label="future-or-crc";auto row=Row(0,1,mode,1,1);
  for(size_t at:{size_t(0),size_t(7),size_t(8),row.size()-1}){auto bad=row;bad[at]=255;if(at>=6&&at<row.size()-4)Recrc(bad);Parity(bad,mode,path);}
@@ -88,7 +90,9 @@ void Held(const Bytes& row,esp_err_t error,const char* name){
 void FailureCases(const std::string& path){
  auto row=Row(1,1,0,1,1);
  for(size_t at:word?std::vector<size_t>{10,11,24+30,89}:std::vector<size_t>{9,30+30,95}){auto bad=row;bad[at]=(at==(word?89:95)?0:1);Recrc(bad);Held(bad,ESP_ERR_INVALID_STATE,"reserved-or-hidden-padding");}
- auto marker=Row(1,2,0,0,0);marker[7]=1;Recrc(marker);Held(marker,ESP_ERR_INVALID_STATE,"marker-unmodeled-bytes");
+ auto marker=Row(1,2,0,0,0);marker[word?10:9]=1;Recrc(marker);Held(marker,ESP_ERR_INVALID_STATE,"marker-unmodeled-bytes");
+ marker=Row(1,2,0,0,0);marker[word?89:95]=1;Recrc(marker);Held(marker,ESP_ERR_INVALID_STATE,"marker-hidden-session");
+ marker=Row(1,2,0,0,0);marker[7]=255;Recrc(marker);Held(marker,ESP_ERR_INVALID_STATE,"marker-unknown-action");
  auto future=row;future[4]=2;Recrc(future);Held(future,ESP_ERR_INVALID_STATE,"future-version");
  future=row;future[6]=4;Recrc(future);Held(future,ESP_ERR_INVALID_STATE,"future-kind");
  label="truncated-record";RecoveryJournal journal;J(journal.Begin(word?Domain::kWord:Domain::kNote,1)==ESP_OK,"declare one complete row");J(journal.Feed(row.data(),row.size()-1)==ESP_ERR_INVALID_SIZE&&!journal.complete(),"partial row held");

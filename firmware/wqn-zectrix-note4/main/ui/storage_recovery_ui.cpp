@@ -218,6 +218,7 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
             std::snprintf(text, sizeof(text), "记录来源：%s", path + sizeof("/storage/") - 1);
             line(text);
         }
+        if (model.plan().review_candidate_journal) line("同时核对暂存候选的 ACK。");
         line("按住确认满 2 秒，再松开。上键取消。");
     } else if (model.page() == Page::kPlanError) {
         line("核验计划接收失败、取消或已过期。", wqn::UiTextStyle::kWrappedBody);
@@ -233,6 +234,16 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
             std::snprintf(text, sizeof(text), "其他会话记录 %u", unsigned(result.other_session_observations));
             line(text);
             line("尚待处理的原始记录已保留。");
+            if (result.candidate_reviewed) {
+                if (result.candidate_journal_error == ESP_OK) {
+                    std::snprintf(text, sizeof(text), "候选日志已核对 %u 条 ACK",
+                        unsigned(result.candidate_acknowledgements));
+                } else {
+                    std::snprintf(text, sizeof(text), "候选日志待处理：%s",
+                        esp_err_to_name(result.candidate_journal_error));
+                }
+                line(text);
+            }
         } else {
             std::snprintf(text, sizeof(text), "%s未完成", VerificationPhase(result.phase)); line(text);
             std::snprintf(text, sizeof(text), "%s  HTTP %d", esp_err_to_name(result.error), result.http_status); line(text);

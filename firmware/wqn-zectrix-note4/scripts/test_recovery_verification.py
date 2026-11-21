@@ -12,6 +12,14 @@ from test_storage_recovery import RTOS
 
 ROOT = Path(__file__).resolve().parents[1]
 MUTATIONS = {
+    "allow-unconfirmed-candidate-acks": (
+        "round.matched_candidate_acks!=round.candidate_journal.acknowledgements",
+        "(round.matched_candidate_acks!=round.candidate_journal.acknowledgements && false)",
+    ),
+    "skip-candidate-spool-recheck": (
+        "RecheckRecoveryCandidateStageOnOwner(*round.candidate,\n                round.CandidateBudget())",
+        "ESP_OK",
+    ),
     "duplicate-receipts": (
         "if(round.native->material_policy.duplicate_observations[source_index])continue;",
         "/* incorrectly query recurring receipt IDs */",
@@ -45,6 +53,7 @@ def main():
         temp = Path(folder)
         headers = {
             "sdkconfig.h": "#pragma once\n",
+            "mbedtls/sha256.h": "#pragma once\nstruct mbedtls_sha256_context {};\n",
             "esp_timer.h": "#pragma once\n#include <cstdint>\nint64_t esp_timer_get_time();\n",
             "esp_heap_caps.h": (
                 "#pragma once\n#include <cstddef>\nconstexpr unsigned MALLOC_CAP_SPIRAM=1, MALLOC_CAP_8BIT=2;\n"

@@ -4,6 +4,8 @@
 #include <cstdint>
 #include "services/storage_recovery_export.h"
 
+namespace wqn::runtime { struct RecoveryCandidateStage; }
+
 namespace wqn::services {
 
 enum class RecoveryVerificationKind : uint8_t { kServerWord, kLocalWord, kNote };
@@ -40,6 +42,9 @@ struct StorageRecoveryVerificationResult {
     uint16_t pins = 0, retained_candidates = 0, historical_candidates = 0;
     uint16_t found_receipts = 0, missing_receipts = 0, conflicting_receipts = 0;
     uint16_t duplicate_observations = 0, other_session_observations = 0;
+    esp_err_t candidate_journal_error = ESP_ERR_NOT_FOUND;
+    uint16_t candidate_acknowledgements = 0;
+    bool candidate_reviewed = false;
     uint64_t server_next_sequence = 0;
     std::array<uint8_t,32> manifest_sha256{}, originals_fingerprint{};
     std::array<char,65> context_sha256{};
@@ -53,6 +58,6 @@ struct StorageRecoveryVerificationResult {
 // conflicting and other-session facts and any unseen candidates remain open.
 esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationRequest&,
     const StorageRecoveryExportResult&, bool (*cancelled)(void*), void* context,
-    int64_t deadline_us, StorageRecoveryVerificationResult*);
+    int64_t deadline_us, StorageRecoveryVerificationResult*, const runtime::RecoveryCandidateStage* = nullptr);
 
 } // namespace wqn::services
