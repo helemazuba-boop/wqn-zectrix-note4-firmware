@@ -26,7 +26,7 @@ void Put(const std::string& path,const std::vector<OutboxRecord>& records,size_t
     if(tail && std::fwrite(&records.front(),1,tail,file)!=tail)std::abort();
     if(std::fclose(file)!=0)std::abort();
 }
-OutboxRecord Observation(const char* request,uint64_t sequence) {
+OutboxRecord Observation(const char* request,uint64_t sequence,OutboxRecordKind kind=OutboxRecordKind::kObservation) {
     @@OBSERVATION_TYPE@@ value;
     value.request_id=request;value.sequence=sequence;
     value.session_id="11111111-1111-1111-1111-111111111111";
@@ -34,14 +34,14 @@ OutboxRecord Observation(const char* request,uint64_t sequence) {
     value.occurred_at="2026-11-05T00:00:00Z";value.next_position=17;
     @@EXTRA@@
     OutboxRecord record{};
-    if(BuildObservationRecord(value,OutboxRecordKind::kObservation,&record)!=0)std::abort();
+    if(BuildObservationRecord(value,kind,&record)!=0)std::abort();
     return record;
 }
 int main(int argc,char** argv) {
     if(argc!=2)return 2;
     const auto one=Observation("request-one-00001",7),two=Observation("request-two-00002",8),
                three=Observation("request-three-003",9);
-    auto ack=one;ack.kind=static_cast<uint8_t>(OutboxRecordKind::kAck);ack.crc=RecordCrc(ack);
+    const auto ack=Observation("request-one-00001",7,OutboxRecordKind::kAck);
     OutboxRecord suspended{};
     if(BuildSuspendRecord(two.request_id,wqn::OutboxSuspendReason::kActorOwnership,&suspended)!=0)return 2;
     const std::vector<OutboxRecord> healthy{one,ack,two,suspended,three};

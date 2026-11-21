@@ -33,6 +33,7 @@ idf_component_register(
         "runtime/recovery_candidate_stage.cpp"
         "runtime/recovery_candidate_journal.cpp"
         "runtime/recovery_candidate_checkpoint.cpp"
+        "runtime/recovery_candidate_metadata.cpp"
         "runtime/recovery_word_context.cpp"
         "runtime/recovery_session_source.cpp"
         "runtime/bounded_word_eligibility.cpp"

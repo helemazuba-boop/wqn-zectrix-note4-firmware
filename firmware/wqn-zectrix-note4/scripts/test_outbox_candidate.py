@@ -75,13 +75,16 @@ class CandidateTests(unittest.TestCase):
         for p in self.output.iterdir(): self.assertEqual(p.stat().st_mode&0o777,0o600)
         self.assertEqual(self.output.stat().st_mode&0o777,0o700)
 
-    def test_note_replays_all_partitions_and_keeps_latest_pin(self):
+    def note_context(self):
         raw=bytearray((self.native/'note/healthy.bin').read_bytes());size=f.LAYOUTS['note'].record.size
         for index,second in [(0,1),(2,2),(4,3)]:
             at=index*size;stamp=f'2026-11-05T00:00:0{second}Z'.encode()
             raw[at+169:at+202]=stamp+b'\0'*(33-len(stamp))
             struct.pack_into('<I',raw,at+size-4,f.journal_crc(raw[at:at+size-4]))
         self.context('note',{'nout.v1':bytes(raw),'nses.v1':'checkpoint-session.bin'})
+
+    def test_note_replays_all_partitions_and_keeps_latest_pin(self):
+        self.note_context()
         self.generate()
         state=checkpoint.decode_session((self.output/'checkpoint-00.v1').read_bytes(),'note')['value']
         self.assertEqual(state['items'][0]['last_opened_at'],'2026-11-05T00:00:03Z')

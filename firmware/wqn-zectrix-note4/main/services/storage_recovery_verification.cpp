@@ -152,6 +152,7 @@ esp_err_t RecheckOriginals(void* context)
             if(round.staged.candidate_journal_error==ESP_OK){
                 round.staged.candidate_acknowledgements=round.matched_candidate_acks;
                 round.staged.candidate_checkpoint_error=round.candidate_journal.checkpoint_error;
+                round.staged.candidate_metadata_error=round.candidate_journal.metadata_error;
             }
         }
     }

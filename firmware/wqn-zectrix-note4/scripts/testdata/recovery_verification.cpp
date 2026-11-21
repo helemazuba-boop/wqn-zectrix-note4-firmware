@@ -43,7 +43,7 @@ enum class Fault {
     kRegistry, kCandidate, kOmittedLastPage, kWrongReceiptId, kWrongReceiptItem,
     kReceiptTime, kReceiptSequence, kReceiptAction, kIncomplete, kCancelled, kTimeout,
     kRecheckDrift, kRecheckUnproven, kFingerprint, kLateCancel,
-    kCandidatePrefix, kCandidateSpoolDrift, kCandidateOtherExport, kCandidateCheckpoint,
+    kCandidatePrefix, kCandidateSpoolDrift, kCandidateOtherExport, kCandidateCheckpoint, kCandidateMetadata,
 };
 
 unsigned checks=0, failures=0, cases=0;
@@ -273,6 +273,8 @@ esp_err_t ReviewRecoveryCandidateJournalOnOwner(const RecoveryCandidateStage&,co
             review->proposed.reset(new const RecoveryJournalRecord*[1]{pending});
             review->acknowledgements=1;
             review->checkpoint_error=fault==Fault::kCandidateCheckpoint ? ESP_ERR_INVALID_CRC : ESP_OK;
+            review->metadata_error=fault==Fault::kCandidateCheckpoint || fault==Fault::kCandidateMetadata ?
+                ESP_ERR_INVALID_RESPONSE : ESP_OK;
             return ESP_OK;
         }
     }
@@ -472,6 +474,9 @@ void Test(std::string_view name, Fault injection, RecoveryVerificationKind domai
         CHECK(result.candidate_acknowledgements == (candidate_status==ESP_OK ? 1 : 0));
         const auto checkpoint_status = fault==Fault::kCandidateCheckpoint ? ESP_ERR_INVALID_CRC : ESP_OK;
         CHECK(result.candidate_checkpoint_error == (candidate_status==ESP_OK ? checkpoint_status : ESP_ERR_NOT_FOUND));
+        const auto metadata_status=fault==Fault::kCandidateCheckpoint || fault==Fault::kCandidateMetadata ?
+            ESP_ERR_INVALID_RESPONSE : ESP_OK;
+        CHECK(result.candidate_metadata_error == (candidate_status==ESP_OK ? metadata_status : ESP_ERR_NOT_FOUND));
         CHECK(candidate_rechecks == unsigned(candidate_status==ESP_OK || fault==Fault::kCandidateSpoolDrift));
         CHECK(result.found_receipts == kObservations-2 && result.missing_receipts == 1 && result.conflicting_receipts == 1 &&
             result.duplicate_observations == 1 && result.other_session_observations == 1);
@@ -481,7 +486,8 @@ void Test(std::string_view name, Fault injection, RecoveryVerificationKind domai
             result.historical_candidates == 0 && result.server_next_sequence == 0 && result.found_receipts == 0 &&
             result.missing_receipts == 0 && result.conflicting_receipts == 0 && result.duplicate_observations == 0 &&
             result.other_session_observations == 0 && !result.candidate_reviewed &&
-            result.candidate_acknowledgements == 0 && result.candidate_checkpoint_error == ESP_ERR_NOT_FOUND);
+            result.candidate_acknowledgements == 0 && result.candidate_checkpoint_error == ESP_ERR_NOT_FOUND &&
+            result.candidate_metadata_error == ESP_ERR_NOT_FOUND);
     }
 }
 } // namespace
@@ -503,6 +509,7 @@ int main() {
     for (const auto& [name,fault,id,error] : {
         std::tuple{"candidate has authenticated receipt",Fault::kNone,1,ESP_OK},
         std::tuple{"authenticated journal has a wrong checkpoint",Fault::kCandidateCheckpoint,1,ESP_OK},
+        std::tuple{"authenticated journal and checkpoint with mismatched metadata",Fault::kCandidateMetadata,1,ESP_OK},
         std::tuple{"candidate receipt missing",Fault::kNone,2,ESP_ERR_INVALID_RESPONSE},
         std::tuple{"candidate receipt conflicting",Fault::kNone,16,ESP_ERR_INVALID_RESPONSE},
         std::tuple{"candidate source prefix invalid",Fault::kCandidatePrefix,1,ESP_ERR_INVALID_CRC},

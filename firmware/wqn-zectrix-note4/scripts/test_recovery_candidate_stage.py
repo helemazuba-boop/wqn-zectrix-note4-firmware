@@ -9,7 +9,8 @@ import tempfile
 
 from capture_recovery_evidence import ProcessLines
 from send_recovery_candidate import exchange, verify_export
-from test_recovery_candidate import ROOT, SHA, HostTests
+from test_outbox_candidate import CandidateTests
+from test_recovery_candidate import ROOT, SHA
 from test_recovery_plan import bundle
 from test_recovery_session_source import session_codecs
 from test_storage_recovery import RTOS
@@ -23,6 +24,10 @@ MUTATIONS = {
     "ignore-candidate-journal-prefix": ("recovery_candidate_journal.cpp",
         "if (digest != original.journal_source.selected.sha256)",
         "if (digest != original.journal_source.selected.sha256 && false)"),
+    "ignore-manifest-file-pins": ("recovery_candidate_metadata.cpp",
+        "files_[index].bytes==actual.bytes && files_[index].sha256==actual.sha256", "true"),
+    "ignore-proof-request-order": ("recovery_candidate_metadata.cpp",
+        "return count==proposals_ && ordered_ids==ordered_ids_;", "(void)ordered_ids; return count==proposals_;"),
     "skip-checkpoint-projection": ("recovery_candidate_checkpoint.cpp",
         "error=ReplayRecoveryNoteJournal(source.journal,*source.checkpoint_note_source,budget,&replayed,&replay,&projection);",
         "(void)projection; error=ReplayRecoveryNoteJournal(source.journal,*source.checkpoint_note_source,budget,&replayed,&replay);"),
@@ -52,6 +57,7 @@ def build(directory, mutation, sdk):
     runtime = ROOT / "main/runtime"
     sources = {name: runtime / name for name in (
         "recovery_candidate_stage.cpp", "recovery_candidate_journal.cpp", "recovery_candidate_checkpoint.cpp",
+        "recovery_candidate_metadata.cpp",
     )}
     if mutation:
         filename, old, new = MUTATIONS[mutation]
@@ -101,24 +107,31 @@ def main():
 
         exported, manifest = bundle(directory)
         expected = verify_export(exported, manifest)
-        host = HostTests()
-        host.setUp()
+        CandidateTests.setUpClass()
         try:
-            for domain in ("word", "note"):
-                host.manifest["domain"] = domain
-                host.save()
-                proc = subprocess.Popen([str(binary), manifest], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=None, bufsize=0, env=env)
-                io = ProcessLines(proc)
+            for domain, journal, session in (("word", "wout.v1", "wsq.v1"), ("note", "nout.v1", "nses.v1")):
+                host = CandidateTests()
                 try:
-                    result = exchange(io, expected, host.candidate, host.pin, domain, 10)
+                    if domain == "note":
+                        host.note_context()
+                    else:
+                        host.context()
+                    host.generate()
+                    args = [str(binary), manifest, str(host.case.bundle / session), str(host.case.bundle / journal)]
+                    proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=None, bufsize=0, env=env)
+                    io = ProcessLines(proc)
+                    try:
+                        result = exchange(io, expected, host.output, host.pin, domain, 10)
+                    finally:
+                        io.close()
+                    assert proc.returncode == 0 and result["wire_bytes"] > 512, (domain, proc.returncode, result)
+                    assert result["status"] == "candidate_staged" and result["installation_ready"] is False, result
                 finally:
-                    io.close()
-                assert proc.returncode == 0 and result["wire_bytes"] > 512
-                assert result["status"] == "candidate_staged" and result["installation_ready"] is False, result
+                    host.doCleanups()
         finally:
-            host.doCleanups()
-    print("Host candidate exchange: verified export, real Word/Note USB receiver, persisted readback digest")
+            CandidateTests.tearDownClass()
+    print("Host candidate exchange: native Word/Note producer, real USB receiver and device metadata/checkpoint review")
     return 0
 
 

@@ -17,13 +17,14 @@ struct RecoveryCandidateJournalReview {
     // With a retained pre-replay session, the single actual staged checkpoint
     // is compared too. This status is independent of ACK receipt verification.
     esp_err_t checkpoint_error = ESP_ERR_NOT_FOUND;
+    esp_err_t metadata_error = ESP_ERR_NOT_FOUND;
     bool Contains(const char* request_id, RecoveryJournalDomain) const;
 };
 
 // Read the actual staged spool. Bind its journal to the exact admitted source
 // and allow only unique, ID-only ACKs of pending facts for the selected
 // session. Independently validate the staged checkpoint when possible.
-// Success still requires authenticated receipts, manifest review and install consent.
+// Success still requires authenticated receipts and separate installation consent.
 esp_err_t ReviewRecoveryCandidateJournalOnOwner(const RecoveryCandidateStage&,
     const RecoveryNativeState&, const RecoveryNativeStateProof&, const RecoveryCandidateBudget&,
     RecoveryCandidateJournalReview*);

@@ -131,6 +131,7 @@ bool ReadStorageRecoveryVerificationResult(uint32_t id, StorageRecoveryVerificat
     verification->candidate_journal_error = ESP_OK;
     verification->candidate_acknowledgements = 1;
     verification->candidate_checkpoint_error = ESP_OK;
+    verification->candidate_metadata_error = ESP_OK;
     verification->missing_receipts = 1;
     return true;
 }
@@ -273,7 +274,8 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay) {
                 saw_candidate = true;
             }
             if (Contains("只读核验完成")) {
-                CHECK(Contains("已匹配 2") && Contains("缺失 1") && Contains("候选日志已核对 1 条 ACK") && Contains("候选检查点已复算"));
+                CHECK(Contains("已匹配 2") && Contains("缺失 1") && Contains("候选日志已核对 1 条 ACK") && Contains("候选检查点已复算") &&
+                    Contains("候选清单和证明已核对"));
                 saw_verification = true;
             }
             if (Contains("重置请求可能已保存")) saw_uncertain = true;

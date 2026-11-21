@@ -1,5 +1,6 @@
 #include "runtime/recovery_candidate_journal.h"
 #include "runtime/recovery_candidate_checkpoint.h"
+#include "runtime/recovery_candidate_metadata.h"
 
 #include <algorithm>
 #include <bitset>
@@ -24,24 +25,33 @@ struct Reader {
     const RecoveryNativeState& original;
     const RecoveryCandidateBudget budget;
     const std::string_view session;
+    const bool single_checkpoint;
     const size_t record_bytes = original.journal.record_bytes();
     const size_t prefix_bytes = original.journal_source.selected.size;
     const size_t pending = original.journal.summary().pending;
     std::unique_ptr<uint16_t[],PsramDeleter> pending_order;
     RecoveryCandidateJournalReview result;
     std::bitset<kWordObservationOutboxCapacity> terminal_conflicts, moved_pending;
-    std::unique_ptr<uint8_t[],PsramDeleter> checkpoint;
-    size_t checkpoint_size = 0, checkpoint_read = 0;
+    RecoveryCandidateMetadata metadata;
+    std::unique_ptr<uint8_t[],PsramDeleter> payload;
+    size_t payload_size = 0, payload_read = 0;
     RecoveryCandidateRole role = RecoveryCandidateRole::kManifest;
-    mbedtls_sha256_context prefix_hash;
+    mbedtls_sha256_context prefix_hash, request_hash;
     size_t prefix_read = 0, marker_bytes = 0, markers_expected = 0;
     RecoveryJournalRecord marker;
     bool journal_checked = false;
     bool finished = false;
 
-    Reader(const RecoveryNativeState& source,const RecoveryCandidateBudget& limit,std::string_view sid)
-        : original(source),budget(limit),session(sid) { mbedtls_sha256_init(&prefix_hash); }
-    ~Reader() { mbedtls_sha256_free(&prefix_hash); }
+    Reader(const RecoveryNativeState& source,const RecoveryCandidateBudget& limit,std::string_view sid,bool single)
+        : original(source),budget(limit),session(sid),single_checkpoint(single)
+    {
+        mbedtls_sha256_init(&prefix_hash);
+        mbedtls_sha256_init(&request_hash);
+    }
+    ~Reader() {
+        mbedtls_sha256_free(&request_hash);
+        mbedtls_sha256_free(&prefix_hash);
+    }
 
     esp_err_t Check() const {
         if (budget.cancelled && budget.cancelled(budget.context)) return ESP_ERR_INVALID_STATE;
@@ -75,26 +85,39 @@ struct Reader {
         return Check();
     }
 
+    esp_err_t Buffer(uint64_t bytes,size_t limit) {
+        if (bytes>limit) return ESP_ERR_INVALID_SIZE;
+        payload_size=static_cast<size_t>(bytes);
+        payload_read=0;
+        payload.reset(static_cast<uint8_t*>(heap_caps_malloc(payload_size,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)));
+        return payload ? ESP_OK : ESP_ERR_NO_MEM;
+    }
+
     esp_err_t Begin(const RecoveryCandidateFile& file) {
         role = file.role;
-        if (role == RecoveryCandidateRole::kCheckpoint) {
-            if (!journal_checked || file.checkpoint != 0) {
-                result.checkpoint_error = ESP_ERR_INVALID_STATE;
+        if (role!=RecoveryCandidateRole::kManifest && result.metadata_error==ESP_OK && !metadata.MatchesFile(file))
+            result.metadata_error=ESP_ERR_INVALID_CRC;
+        switch (role) {
+        case RecoveryCandidateRole::kManifest:
+            result.metadata_error=single_checkpoint ?
+                Buffer(file.bytes,RecoveryCandidateMetadata::kManifestBytes) : ESP_ERR_NOT_SUPPORTED;
+            return Check();
+        case RecoveryCandidateRole::kProof:
+            if (result.metadata_error==ESP_OK)
+                result.metadata_error=Buffer(file.bytes,RecoveryCandidateMetadata::ProofBytes(pending));
+            return Check();
+        case RecoveryCandidateRole::kCheckpoint:
+            if (!journal_checked || file.checkpoint!=0) {
+                result.checkpoint_error=ESP_ERR_INVALID_STATE;
             } else if (original.checkpoint_word_source || original.checkpoint_note_source) {
                 const size_t maximum=original.domain==RecoveryJournalDomain::kWord ?
                     RetainedWordSessionMaxBytes() : RetainedNoteSessionMaxBytes();
-                if (file.bytes>maximum) {
-                    result.checkpoint_error = ESP_ERR_INVALID_SIZE;
-                } else {
-                    checkpoint_size=static_cast<size_t>(file.bytes);
-                    checkpoint.reset(static_cast<uint8_t*>(heap_caps_malloc(checkpoint_size,
-                        MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)));
-                    if (!checkpoint) result.checkpoint_error = ESP_ERR_NO_MEM;
-                }
+                result.checkpoint_error=Buffer(file.bytes,maximum);
             }
             return Check();
+        case RecoveryCandidateRole::kJournal:
+            break;
         }
-        if (role != RecoveryCandidateRole::kJournal) return ESP_OK;
         if (file.bytes <= prefix_bytes || file.bytes % record_bytes != 0 ||
             file.bytes/record_bytes > kRecoveryJournalMaxRecords) return ESP_ERR_INVALID_SIZE;
         markers_expected = (file.bytes-prefix_bytes)/record_bytes;
@@ -122,6 +145,8 @@ struct Reader {
         error = IndexTerminalConflicts(RecoveryJournalGroup::kSuspended,summary.suspended);
         if (error != ESP_OK) return error;
         if (mbedtls_sha256_starts(&prefix_hash,0) != 0) return ESP_FAIL;
+        if (result.metadata_error==ESP_OK && mbedtls_sha256_starts(&request_hash,0)!=0)
+            result.metadata_error=ESP_FAIL;
         return Check();
     }
 
@@ -140,14 +165,19 @@ struct Reader {
             return ESP_ERR_INVALID_STATE;
         moved_pending.set(slot);
         result.proposed[result.acknowledgements++] = row;
+        constexpr uint8_t separator='\n';
+        if (result.metadata_error==ESP_OK &&
+            (mbedtls_sha256_update(&request_hash,reinterpret_cast<const uint8_t*>(id),std::strlen(id))!=0 ||
+             mbedtls_sha256_update(&request_hash,&separator,1)!=0))
+            result.metadata_error=ESP_FAIL;
         return Check();
     }
 
     esp_err_t Feed(const uint8_t* bytes,size_t size) {
-        if (role == RecoveryCandidateRole::kCheckpoint && checkpoint) {
-            if (size>checkpoint_size-checkpoint_read) return ESP_ERR_INVALID_SIZE;
-            std::memcpy(checkpoint.get()+checkpoint_read,bytes,size);
-            checkpoint_read+=size;
+        if (payload) {
+            if (size>payload_size-payload_read) return ESP_ERR_INVALID_SIZE;
+            std::memcpy(payload.get()+payload_read,bytes,size);
+            payload_read+=size;
             return Check();
         }
         if (role != RecoveryCandidateRole::kJournal) return ESP_OK;
@@ -172,22 +202,38 @@ struct Reader {
     }
 
     esp_err_t End() {
-        if (role == RecoveryCandidateRole::kCheckpoint && checkpoint) {
-            const RecoveryJournalAckProjection projection{result.proposed.get(),
-                result.acknowledgements,moved_pending};
-            const RecoveryJournalReplayBudget replay_budget{budget.deadline_us,budget.cancelled,budget.context};
-            result.checkpoint_error=checkpoint_read==checkpoint_size ?
-                ReviewRecoveryCandidateCheckpoint(original,projection,checkpoint.get(),checkpoint_size,replay_budget) :
-                ESP_ERR_INVALID_SIZE;
-            checkpoint.reset();
+        if (role!=RecoveryCandidateRole::kJournal) {
+            if (payload) {
+                if (payload_read!=payload_size) return ESP_ERR_INVALID_SIZE;
+                const std::string_view text(reinterpret_cast<const char*>(payload.get()),payload_size);
+                if (role==RecoveryCandidateRole::kManifest) {
+                    result.metadata_error=metadata.ReadManifest(text,original.domain);
+                } else if (role==RecoveryCandidateRole::kProof) {
+                    result.metadata_error=metadata.ReadProof(text,original,session,budget);
+                } else {
+                    const RecoveryJournalAckProjection projection{result.proposed.get(),
+                        result.acknowledgements,moved_pending};
+                    const RecoveryJournalReplayBudget replay_budget{budget.deadline_us,budget.cancelled,budget.context};
+                    result.checkpoint_error=ReviewRecoveryCandidateCheckpoint(original,projection,
+                        payload.get(),payload_size,replay_budget);
+                }
+                payload.reset();
+            }
+            if (role==RecoveryCandidateRole::kCheckpoint && result.metadata_error==ESP_OK &&
+                (result.checkpoint_error!=ESP_OK || !metadata.MatchesCheckpoint(original)))
+                result.metadata_error=ESP_ERR_INVALID_RESPONSE;
             return Check();
         }
-        if (role != RecoveryCandidateRole::kJournal) return ESP_OK;
         if (prefix_read != prefix_bytes || marker_bytes != 0 || result.acknowledgements != markers_expected)
             return ESP_ERR_INVALID_SIZE;
         std::array<uint8_t,32> digest;
         if (mbedtls_sha256_finish(&prefix_hash,digest.data()) != 0) return ESP_FAIL;
         if (digest != original.journal_source.selected.sha256) return ESP_ERR_INVALID_CRC;
+        if (result.metadata_error==ESP_OK) {
+            if (mbedtls_sha256_finish(&request_hash,digest.data())!=0) result.metadata_error=ESP_FAIL;
+            else if (!metadata.MatchesJournal(digest,result.acknowledgements))
+                result.metadata_error=ESP_ERR_INVALID_RESPONSE;
+        }
         journal_checked = true;
         return Check();
     }
@@ -241,7 +287,7 @@ esp_err_t ReviewRecoveryCandidateJournalOnOwner(const RecoveryCandidateStage& st
     const auto session = word ? storage_codec::View(original.word->remote.session_id) :
         storage_codec::View(original.note->remote.session_id);
     if (!Uuid(session)) return ESP_ERR_INVALID_STATE;
-    Reader reader(original,budget,session);
+    Reader reader(original,budget,session,stage.transfer.files==4);
     const auto sink = reader.Sink();
     const auto error = RecheckRecoveryCandidateStageOnOwner(stage,reader.budget,&sink);
     if (error!=ESP_OK) return error;

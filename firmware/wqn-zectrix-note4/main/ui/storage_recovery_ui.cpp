@@ -251,6 +251,13 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
                             esp_err_to_name(result.candidate_checkpoint_error));
                         line(text);
                     }
+                    if (result.candidate_metadata_error == ESP_OK) {
+                        line("候选清单和证明已核对。");
+                    } else {
+                        std::snprintf(text, sizeof(text), "候选文件待处理：%s",
+                            esp_err_to_name(result.candidate_metadata_error));
+                        line(text);
+                    }
                 }
             }
         } else {

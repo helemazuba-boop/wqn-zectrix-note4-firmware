@@ -350,6 +350,63 @@ wqn::PersistedNoteSession NoteSeed()
     return original;
 }
 
+std::string Quote(std::string_view value)
+{
+    return "\"" + std::string(value) + "\"";
+}
+
+std::string Digest(const Bytes& bytes)
+{
+    const auto hash=Hash(bytes);
+    return Quote(Encode(hash.data(),hash.size()));
+}
+
+void StoreText(Bytes& out,const std::string& text)
+{
+    out.assign(text.begin(),text.end());
+}
+
+std::string Manifest(const Input& input,bool note,bool nvs)
+{
+    const auto pin=Quote(std::string(64,'a'));
+    const auto file=[](const Bytes& bytes) {
+        return "{\"bytes\":"+std::to_string(bytes.size())+",\"sha256\":"+Digest(bytes)+"}";
+    };
+    return "{\"format\":\"wqn-outbox-native-candidate-v" + std::string(nvs?"2":"1") + "\",\"domain\":" +
+        Quote(note?"note":"word") + ",\"source_manifest_sha256\":" + pin + ",\"evidence_manifest_sha256\":" +
+        pin + ",\"plan_sha256\":" + pin + ",\"scope\":\"offline\",\"native_build\":{},"
+        "\"proposed_operations\":1,\"blocking_preconditions\":[],\"installation_ready\":false,"
+        "\"repair_authorized\":false,\"source_bytes_retained\":true,\"files\":{\"proof.json\":" +
+        file(input.files[1]) + ",\"journal.v1\":" + file(input.files[2]) + ",\"checkpoint-00.v1\":" +
+        file(input.files[3]) + "}" + (nvs?",\"nvs_context\":{}":"") + "}\n";
+}
+
+std::string Proof(const RecoveryNativeState& original,const Bytes& journal,uint64_t position,bool nvs)
+{
+    const auto& selected=original.session_source.selected;
+    return "{\"native_build\":{},\"source_journal\":" + Quote(original.journal_source.selected.basename.data()) +
+        ",\"source_journal_sha256\":" + Digest(journal) + ",\"sessions\":[{\"source_session\":" + Quote(selected.basename.data()) +
+        ",\"source_session_sha256\":" + Quote(Encode(selected.sha256.data(),selected.sha256.size())) +
+        ",\"candidate_session\":\"checkpoint-00.v1\",\"request_ids\":[" + Quote(Id(3)) +
+        "],\"native\":{\"session_id\":" + Quote(kSid) + ",\"mode\":0,\"proposals\":1,\"matching_proposals\":1,"
+        "\"source\":{\"pending\":2,\"acknowledged\":0,\"suspended\":0,\"records\":2},"
+        "\"candidate\":{\"pending\":1,\"acknowledged\":1,\"suspended\":0,\"records\":3},"
+        "\"native_reload_verified\":true,\"replay_partition_invariant\":true,\"checkpoint_next_sequence\":4,"
+        "\"position\":" + std::to_string(position) + ",\"prefix_bytes\":" + std::to_string(journal.size()) +
+        (nvs?",\"pause_overlay_applied\":true,\"checkpoint_paused\":true":"") + "}" +
+        (nvs?",\"nvs_session_context\":{\"usable\":true,\"mode\":0,\"session_id\":" + Quote(kSid) +
+            ",\"committed_scope_generation_decimal\":\"7\",\"overlay_present\":true,\"paused\":true,"
+            "\"source_binding\":\"operator_pinned_unattested\",\"nvs_key\":\"wseq\",\"pause_source\":\"nvs\"}":"") + "}]}\n";
+}
+
+std::string Change(std::string text,std::string_view from,std::string_view to)
+{
+    const auto where=text.find(from);
+    if (where==text.npos) std::abort();
+    text.replace(where,from.size(),to);
+    return text;
+}
+
 void CandidateCheckpointCases(bool note,bool local=false,bool partition_drift=false)
 {
     auto original=std::make_unique<RecoveryNativeState>();
@@ -378,12 +435,12 @@ void CandidateCheckpointCases(bool note,bool local=false,bool partition_drift=fa
     pin.size=prefix.size();
     pin.sha256=Hash(prefix);
     const RecoveryJournalReplayBudget replay{Budget().deadline_us,Budget().cancelled,Budget().context};
-    Bytes expected, wrong;
+    Bytes expected, wrong, original_bytes;
     if (note) {
         auto session=NoteSeed();
-        const auto raw=wqn::EncodeNoteForTest(session);
+        original_bytes=wqn::EncodeNoteForTest(session);
         original->checkpoint_note_source=AllocateModel<wqn::BoundedNoteSession>();
-        Check(wqn::DecodeBoundedRetainedNoteSessionBytes(raw.data(),raw.size(),original->checkpoint_note_source.get())==ESP_OK,
+        Check(wqn::DecodeBoundedRetainedNoteSessionBytes(original_bytes.data(),original_bytes.size(),original->checkpoint_note_source.get())==ESP_OK,
             "original Note session decoded from native encoding");
         Check(ReplayRecoveryNoteJournal(original->journal,*original->checkpoint_note_source,replay,&original->note,
             &original->replay)==ESP_OK,"original Note replay complete");
@@ -408,9 +465,9 @@ void CandidateCheckpointCases(bool note,bool local=false,bool partition_drift=fa
             session.remote.cursor="4";
             session.remote.has_more=true;
         }
-        const auto raw=wqn::EncodeWordForTest(session);
+        original_bytes=wqn::EncodeWordForTest(session);
         original->checkpoint_word_source=AllocateModel<wqn::BoundedWordSession>();
-        Check(wqn::DecodeBoundedRetainedWordSessionBytes(raw.data(),raw.size(),original->checkpoint_word_source.get())==ESP_OK,
+        Check(wqn::DecodeBoundedRetainedWordSessionBytes(original_bytes.data(),original_bytes.size(),original->checkpoint_word_source.get())==ESP_OK,
             "original Word window decoded from native encoding");
         if (local) {
             Check(BindRecoveryWordDescriptor(*original->checkpoint_word_source,*original->descriptor,replay,
@@ -433,13 +490,39 @@ void CandidateCheckpointCases(bool note,bool local=false,bool partition_drift=fa
     RecoveryNativeStateProof proof;
     proof.error=ESP_OK;
     proof.native_state_complete=proof.contexts_rechecked=proof.content_source_complete=true;
-    const auto review = [&](const Bytes& checkpoint,esp_err_t expected_status,bool multi=false) {
+    Check(pin.RecordPath(note?"/storage/nout.rec":"/storage/wout.rec"),"exact admitted journal basename");
+    auto& saved=original->session_source.selected;
+    Check(saved.RecordPath(note?"/storage/nsess.v1":"/storage/wsess.v1"),"exact admitted session basename");
+    saved.sha256=Hash(original_bytes);
+    saved.size=original_bytes.size();
+    original->word_context.pause_and_generation_complete=true;
+    const bool nvs=local;
+    const auto valid_proof=Proof(*original,prefix,local?1:partition_drift?2:3,nvs);
+    enum class MetadataFault { kNone, kFiles, kAuthority, kDuplicate, kLarge, kProofLimit };
+    const auto review = [&](const Bytes& checkpoint,esp_err_t expected_status,bool multi=false,
+        std::string proof_json={},MetadataFault fault_input=MetadataFault::kNone,
+        esp_err_t metadata_override=ESP_OK,bool two_acks=false) {
         auto input=Make(note);
         input.files[2]=prefix;
         const auto marker=NativeRow(note,3,2);
         input.files[2].insert(input.files[2].end(),marker.begin(),marker.end());
+        if (two_acks) {
+            const auto earlier=NativeRow(note,2,2);
+            input.files[2].insert(input.files[2].end(),earlier.begin(),earlier.end());
+        }
         input.files[3]=checkpoint;
         if (multi) input.files.push_back(checkpoint);
+        StoreText(input.files[1],proof_json.empty()?valid_proof:proof_json);
+        if (fault_input==MetadataFault::kProofLimit) input.files[1].resize(600*1024,' ');
+        auto manifest=Manifest(input,note,nvs);
+        if (two_acks) manifest=Change(manifest,"\"proposed_operations\":1","\"proposed_operations\":2");
+        if (fault_input==MetadataFault::kAuthority)
+            manifest=Change(manifest,"\"repair_authorized\":false","\"repair_authorized\":true");
+        if (fault_input==MetadataFault::kDuplicate)
+            manifest=Change(manifest,"\"proposed_operations\":1","\"proposed_operations\":0,\"proposed_operations\":1");
+        if (fault_input==MetadataFault::kLarge) manifest.resize(20*1024,' ');
+        StoreText(input.files[0],manifest);
+        if (fault_input==MetadataFault::kFiles) input.files[1].push_back(' ');
         Assemble(input);
         StageCase(input,Fault::kNone,ESP_OK);
         RecoveryCandidateJournalReview result;
@@ -448,8 +531,15 @@ void CandidateCheckpointCases(bool note,bool local=false,bool partition_drift=fa
         if (status!=ESP_OK || result.checkpoint_error!=expected_status)
             std::printf("DETAIL checkpoint: note=%d local=%d drift=%d review=%d expected=%d actual=%d\n",
                 int(note),int(local),int(partition_drift),status,expected_status,result.checkpoint_error);
-        Check(status==ESP_OK && result.acknowledgements==1,"checkpoint and journal families have separate results");
+        Check(status==ESP_OK && result.acknowledgements==(two_acks?2:1),
+            "checkpoint and journal families have separate results");
         Check(result.checkpoint_error==expected_status,"actual checkpoint compared to original and projected native replay");
+        const auto metadata_expected=multi?ESP_ERR_NOT_SUPPORTED:metadata_override!=ESP_OK?metadata_override:
+            expected_status==ESP_OK?ESP_OK:ESP_ERR_INVALID_RESPONSE;
+        if (result.metadata_error!=metadata_expected)
+            std::printf("DETAIL candidate metadata: note=%d local=%d expected=%d actual=%d\n",
+                int(note),int(local),metadata_expected,result.metadata_error);
+        Check(result.metadata_error==metadata_expected,"actual staged manifest, proof and independently admitted originals agree");
         Check(files==before && handles.empty(),"checkpoint review is read-only");
     };
     review(expected,partition_drift?ESP_ERR_INVALID_RESPONSE:ESP_OK);
@@ -462,10 +552,99 @@ void CandidateCheckpointCases(bool note,bool local=false,bool partition_drift=fa
     future[4]^=0x40;
     review(future,ESP_ERR_INVALID_STATE);
     review(expected,ESP_ERR_INVALID_STATE,true);
+    if (note) {
+        review(expected,ESP_OK,false,{},MetadataFault::kFiles,ESP_ERR_INVALID_CRC);
+        review(expected,ESP_OK,false,{},MetadataFault::kAuthority,ESP_ERR_INVALID_RESPONSE);
+        review(expected,ESP_OK,false,{},MetadataFault::kDuplicate,ESP_ERR_INVALID_RESPONSE);
+        review(expected,ESP_OK,false,{},MetadataFault::kLarge,ESP_ERR_INVALID_SIZE);
+        review(expected,ESP_OK,false,{},MetadataFault::kProofLimit,ESP_ERR_INVALID_SIZE);
+        auto two=Change(valid_proof,"\"proposals\":1,\"matching_proposals\":1","\"proposals\":2,\"matching_proposals\":2");
+        two=Change(two,"\"pending\":1,\"acknowledged\":1,\"suspended\":0,\"records\":3",
+            "\"pending\":0,\"acknowledged\":2,\"suspended\":0,\"records\":4");
+        const auto ordered=Change(two,Quote(Id(3)),Quote(Id(3))+","+Quote(Id(2)));
+        const auto reversed=Change(two,Quote(Id(3)),Quote(Id(2))+","+Quote(Id(3)));
+        review(expected,ESP_OK,false,ordered,MetadataFault::kNone,ESP_OK,true);
+        review(expected,ESP_OK,false,reversed,MetadataFault::kNone,ESP_ERR_INVALID_RESPONSE,true);
+        for (const auto& edited : {
+            Change(valid_proof,Id(3),Id(2)),
+            Change(valid_proof,"nout.rec","nout.bak"),
+            Change(valid_proof,"nsess.v1","nsess.bak"),
+            Change(valid_proof,Quote(Encode(saved.sha256.data(),saved.sha256.size())),Quote(std::string(64,'7'))),
+            Change(valid_proof,"\"position\":3","\"position\":18446744073709551615"),
+            Change(valid_proof,"\"matching_proposals\":1","\"matching_proposals\":1e0"),
+            Change(valid_proof,"\"acknowledged\":1","\"acknowledged\":0"),
+        }) review(expected,ESP_OK,false,edited,MetadataFault::kNone,ESP_ERR_INVALID_RESPONSE);
+    }
     if (local) {
+        review(expected,ESP_OK,false,Change(valid_proof,"\"paused\":true","\"paused\":false"),
+            MetadataFault::kNone,ESP_ERR_INVALID_RESPONSE);
         ++original->word->position;
         review(expected,ESP_ERR_INVALID_STATE);
     }
+}
+Bytes ReadFixture(const char* name)
+{
+    std::ifstream stream(name,std::ios::binary);
+    return {std::istreambuf_iterator<char>(stream),std::istreambuf_iterator<char>()};
+}
+
+bool ReviewHostCandidate(const char* session_path,const char* journal_path)
+{
+    const auto fail=[](const char* step,esp_err_t error=ESP_FAIL) {
+        std::fprintf(stderr,"host candidate preparation %s: %d\n",step,error);
+        return false;
+    };
+    const auto raw_session=ReadFixture(session_path),raw_journal=ReadFixture(journal_path);
+    const bool note=accepted.candidate.domain==RecoveryCandidateDomain::kNote;
+    auto original=std::make_unique<RecoveryNativeState>();
+    original->domain=note?RecoveryJournalDomain::kNote:RecoveryJournalDomain::kWord;
+    const auto pin=[](const char* path,const Bytes& body,RecoverySessionSourceObservation& observed) {
+        const char* name=std::strrchr(path,'/');
+        observed.size=body.size();
+        observed.sha256=Hash(body);
+        observed.bytes_read=true;
+        observed.read_error=observed.decode_error=ESP_OK;
+        return name && observed.RecordPath(std::string("/storage")+name);
+    };
+    if (raw_session.empty() || raw_journal.empty() ||
+        !pin(session_path,raw_session,original->session_source.selected) ||
+        !pin(journal_path,raw_journal,original->journal_source.selected)) return fail("source pins");
+    original->material_policy.observation_policy_complete=true;
+    original->journal_source.source_bytes_decoded=true;
+    const auto size=note?kRecoveryNoteRecordBytes:kRecoveryWordRecordBytes;
+    if (raw_journal.size()%size!=0 || original->journal.Begin(original->domain,raw_journal.size()/size)!=ESP_OK)
+        return fail("journal declaration");
+    for (size_t at=0;at<raw_journal.size();at+=size)
+        if (const auto error=original->journal.Feed(raw_journal.data()+at,size);error!=ESP_OK)
+            return fail("journal record",error);
+    if (const auto error=original->journal.Finish();error!=ESP_OK) return fail("journal finish",error);
+    const RecoveryJournalReplayBudget budget{kDeadline,Cancelled,nullptr};
+    if (note) {
+        original->checkpoint_note_source=AllocateModel<wqn::BoundedNoteSession>();
+        if (const auto error=wqn::DecodeBoundedRetainedNoteSessionBytes(raw_session.data(),raw_session.size(),
+                original->checkpoint_note_source.get());error!=ESP_OK) return fail("Note codec",error);
+        original->session_mode=static_cast<uint8_t>(original->checkpoint_note_source->remote.mode);
+        if (const auto error=ReplayRecoveryNoteJournal(original->journal,*original->checkpoint_note_source,budget,
+                &original->note,&original->replay);error!=ESP_OK) return fail("Note replay",error);
+    } else {
+        original->checkpoint_word_source=AllocateModel<wqn::BoundedWordSession>();
+        if (const auto error=wqn::DecodeBoundedRetainedWordSessionBytes(raw_session.data(),raw_session.size(),
+                original->checkpoint_word_source.get());error!=ESP_OK) return fail("Word codec",error);
+        original->session_mode=static_cast<uint8_t>(original->checkpoint_word_source->remote.mode);
+        if (const auto error=ReplayRecoveryWordJournal(original->journal,*original->checkpoint_word_source,budget,
+                &original->word,&original->replay);error!=ESP_OK) return fail("Word replay",error);
+    }
+    RecoveryNativeStateProof proof;
+    proof.error=ESP_OK;
+    proof.native_state_complete=proof.contexts_rechecked=proof.content_source_complete=true;
+    RecoveryCandidateJournalReview result;
+    const auto before=files;
+    const auto error=ReviewRecoveryCandidateJournalOnOwner(accepted,*original,proof,Budget(),&result);
+    if (error!=ESP_OK || result.checkpoint_error!=ESP_OK || result.metadata_error!=ESP_OK)
+        std::fprintf(stderr,"host candidate metadata: %s journal=%d checkpoint=%d metadata=%d\n",
+            note?"note":"word",error,result.checkpoint_error,result.metadata_error);
+    return error==ESP_OK && result.checkpoint_error==ESP_OK && result.metadata_error==ESP_OK &&
+        result.acknowledgements!=0 && files==before && handles.empty();
 }
 } // namespace
 
@@ -616,7 +795,7 @@ int main(int argc,char** argv)
     source.firmware_elf_sha256.fill(0x33);
     source_manifest.fill(0x44);
     files[kOriginal] = originals;
-    if (argc == 2) {
+    if (argc == 2 || argc == 4) {
         interactive = true;
         const std::string manifest(argv[1]);
         if (manifest.size() != 64) return 3;
@@ -625,7 +804,8 @@ int main(int argc,char** argv)
         StorageRecoveryCandidateSummary summary;
         const auto error = ReceiveStorageRecoveryCandidateOnOwner(Export(),Cancelled,nullptr,kDeadline,&accepted,&summary);
         return error == ESP_OK && summary.staged && summary.status_sent && files.at(kOriginal) == originals &&
-            RecheckRecoveryCandidateStageOnOwner(accepted,Budget()) == ESP_OK ? 0 : 1;
+            RecheckRecoveryCandidateStageOnOwner(accepted,Budget()) == ESP_OK &&
+            (argc == 2 || ReviewHostCandidate(argv[2],argv[3])) ? 0 : 1;
     }
     const auto word = Make(false), note = Make(true);
     files[kA] = {1,2};
