@@ -28,6 +28,9 @@ MUTATIONS = {
         "files_[index].bytes==actual.bytes && files_[index].sha256==actual.sha256", "true"),
     "ignore-proof-request-order": ("recovery_candidate_metadata.cpp",
         "return total==proposals_ && selected==matching_ && ordered_ids==ordered_ids_;", "(void)ordered_ids; return total==proposals_ && selected==matching_;"),
+    "ignore-relocated-source-pins": ("recovery_candidate_metadata.cpp",
+        "if (native.relocated && (!descriptor_bound_ || (shuffle && !eligibility_bound_))) return false;",
+        "if (native.relocated && (!descriptor_bound_ || (shuffle && !eligibility_bound_)) && false) return false;"),
     "skip-checkpoint-projection": ("recovery_candidate_checkpoint.cpp",
         "error=ReplayRecoveryNoteJournal(source.journal,*source.checkpoint_note_source,budget,&replayed,&replay,&projection);",
         "(void)projection; error=ReplayRecoveryNoteJournal(source.journal,*source.checkpoint_note_source,budget,&replayed,&replay);"),
@@ -84,6 +87,7 @@ def build(directory, mutation, sdk):
         str(ROOT/"main/runtime/recovery_candidate.cpp"), str(ROOT/"main/services/storage_recovery_candidate.cpp"),
         str(ROOT/"main/runtime/recovery_journal.cpp"),
         str(ROOT/"main/runtime/recovery_descriptor_binding.cpp"),
+        str(ROOT/"main/runtime/bounded_word_eligibility.cpp"),
         str(ROOT/"main/runtime/recovery_material_policy.cpp"),
         *session_codecs(directory), str(crc),
         "-lcrypto", "-o", str(target),
@@ -109,22 +113,27 @@ def main():
         expected = verify_export(exported, manifest)
         CandidateTests.setUpClass()
         try:
-            for domain, journal, sessions in (
-                ("word", "wout.v1", ("wsq.v1",)),
-                ("note", "nout.v1", ("nses.v1",)),
-                ("word", "wout.v1", ("wsq.v1", "wsr.v1")),
+            for domain, inputs, crossing in (
+                ("word", ("wsq.v1", "wout.v1"), None),
+                ("note", ("nses.v1", "nout.v1"), None),
+                ("word", ("wsq.v1", "wsr.v1", "wout.v1"), None),
+                ("word", (), (6, False)),
+                ("word", (), (42, True)),
             ):
                 host = CandidateTests()
                 try:
-                    if domain == "note":
+                    if crossing:
+                        _, session, descriptor, eligibility = host.cross_window_context(*crossing)
+                        inputs = (session, "wout.v1", descriptor, eligibility)
+                    elif domain == "note":
                         host.note_context()
-                    elif len(sessions) > 1:
+                    elif len(inputs) == 3:
                         host.multi_word_context()
                     else:
                         host.context()
                     host.generate()
                     source = host.case.bundle
-                    args = [str(binary), manifest, *(str(source / session) for session in sessions), str(source / journal)]
+                    args = [str(binary), manifest, *(name if name == "-" else str(source / name) for name in inputs)]
                     proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                             stderr=None, bufsize=0, env=env)
                     io = ProcessLines(proc)
@@ -132,13 +141,14 @@ def main():
                         result = exchange(io, expected, host.output, host.pin, domain, 10)
                     finally:
                         io.close()
-                    assert proc.returncode == 0 and result["wire_bytes"] > 512, (sessions, proc.returncode, result)
+                    assert proc.returncode == 0 and result["wire_bytes"] > 512, (inputs, proc.returncode, result)
                     assert result["status"] == "candidate_staged" and result["installation_ready"] is False, result
                 finally:
                     host.doCleanups()
         finally:
             CandidateTests.tearDownClass()
-    print("Host candidate exchange: native Word/Note and two-session Word producers, USB staging and device checkpoint review")
+    print("Host candidate exchange: Word/Note, two-session Word and sequential/shuffle cross-window Word producers, "
+          "USB staging and device checkpoint review")
     return 0
 
 

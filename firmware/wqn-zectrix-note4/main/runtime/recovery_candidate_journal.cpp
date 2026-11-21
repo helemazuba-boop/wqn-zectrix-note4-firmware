@@ -33,6 +33,7 @@ struct Reader {
     RecoveryCandidateJournalReview result;
     std::bitset<kWordObservationOutboxCapacity> terminal_conflicts, moved_pending;
     RecoveryCandidateMetadata metadata;
+    RecoveryCandidateCheckpointProof checkpoint_proof;
     std::unique_ptr<uint8_t[],PsramDeleter> payload;
     size_t payload_size = 0, payload_read = 0;
     RecoveryCandidateRole role = RecoveryCandidateRole::kManifest;
@@ -219,12 +220,12 @@ struct Reader {
                         result.total_acknowledgements,moved_pending};
                     const RecoveryJournalReplayBudget replay_budget{budget.deadline_us,budget.cancelled,budget.context};
                     result.checkpoint_error=ReviewRecoveryCandidateCheckpoint(original,projection,
-                        payload.get(),payload_size,replay_budget);
+                        payload.get(),payload_size,replay_budget,&checkpoint_proof);
                 }
                 payload.reset();
             }
             if (role==RecoveryCandidateRole::kCheckpoint && checkpoint_index==slot.index && result.metadata_error==ESP_OK &&
-                (result.checkpoint_error!=ESP_OK || !metadata.MatchesCheckpoint(original)))
+                (result.checkpoint_error!=ESP_OK || !metadata.MatchesCheckpoint(original,checkpoint_proof)))
                 result.metadata_error=ESP_ERR_INVALID_RESPONSE;
             return Check();
         }

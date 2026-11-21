@@ -127,6 +127,13 @@ bool PinEquals(string_view raw,const std::array<uint8_t,32>& pin)
     return Pin(raw,&claimed) && claimed==pin;
 }
 
+bool BindsSource(string_view name,string_view sha,const RecoverySessionSourceProof& source)
+{
+    const auto& file=source.selected;
+    return source.source_bytes_decoded && file.bytes_read && file.read_error==ESP_OK &&
+        file.decode_error==ESP_OK && Plain(name)==file.basename.data() && PinEquals(sha,file.sha256);
+}
+
 bool IsObject(string_view raw) { return !raw.empty() && raw.front()=='{'; }
 
 bool File(string_view raw,RecoveryCandidateRole role,uint8_t slot,RecoveryCandidateFile* file)
@@ -263,11 +270,24 @@ esp_err_t RecoveryCandidateMetadata::ReadProof(string_view raw,const RecoveryNat
         if (i==slot_.index) entry=row;
     }
     string_view source_session,session_sha,checkpoint,ids,native,nvs;
+    string_view descriptor,descriptor_sha,eligibility,eligibility_sha;
     if (!Object(entry,{{"source_session",&source_session},{"source_session_sha256",&session_sha},
-            {"candidate_session",&checkpoint},{"request_ids",&ids},{"native",&native},{"nvs_session_context",&nvs,true}}) ||
+            {"candidate_session",&checkpoint},{"request_ids",&ids},{"native",&native},{"nvs_session_context",&nvs,true},
+            {"source_descriptor",&descriptor,true},{"source_descriptor_sha256",&descriptor_sha,true},
+            {"source_eligibility",&eligibility,true},{"source_eligibility_sha256",&eligibility_sha,true}}) ||
         Plain(source_session)!=saved.basename.data() || !PinEquals(session_sha,saved.sha256) ||
         Plain(checkpoint)!=kCheckpointNames[slot_.index] || (with_nvs_ ? !Nvs(nvs,original,session) : !nvs.empty()))
         return ESP_ERR_INVALID_RESPONSE;
+    if (!descriptor.empty() || !descriptor_sha.empty()) {
+        if (!original.descriptor_binding.descriptor_bound || !original.word_traversal.traversal_complete ||
+            !BindsSource(descriptor,descriptor_sha,original.descriptor_source)) return ESP_ERR_INVALID_RESPONSE;
+        descriptor_bound_=true;
+    }
+    if (!eligibility.empty() || !eligibility_sha.empty()) {
+        if (!descriptor_bound_ || !original.word_traversal.eligibility_bound ||
+            !BindsSource(eligibility,eligibility_sha,original.eligibility_source)) return ESP_ERR_INVALID_RESPONSE;
+        eligibility_bound_=true;
+    }
     string_view id,mode,total,matching,prefix,position,next,reload,invariant,before,after,pause,checkpoint_pause;
     uint64_t found=0, selected=0;
     const auto& rows=original.journal.summary();
@@ -303,12 +323,12 @@ bool RecoveryCandidateMetadata::MatchesJournal(const std::array<uint8_t,32>& ord
     return total==proposals_ && selected==matching_ && ordered_ids==ordered_ids_;
 }
 
-bool RecoveryCandidateMetadata::MatchesCheckpoint(const RecoveryNativeState& original) const
+bool RecoveryCandidateMetadata::MatchesCheckpoint(const RecoveryNativeState& original,
+    const RecoveryCandidateCheckpointProof& native) const
 {
-    if (original.domain==RecoveryJournalDomain::kNote)
-        return original.note && original.note->remote.next_sequence==next_sequence_ && original.note->position==position_;
-    const auto window_start=original.descriptor_binding.descriptor_bound ? original.descriptor_binding.window_first : 0;
-    return original.word && original.word->remote.next_sequence==next_sequence_ &&
-        original.word->position>=window_start && position_==original.word->position-window_start;
+    const bool shuffle=original.domain==RecoveryJournalDomain::kWord &&
+        original.session_mode==static_cast<uint8_t>(protocol::word_study_v1::Mode::kShuffle);
+    if (native.relocated && (!descriptor_bound_ || (shuffle && !eligibility_bound_))) return false;
+    return native.next_sequence==next_sequence_ && native.position==position_;
 }
 } // namespace wqn::runtime

@@ -155,6 +155,52 @@ def decode_descriptor(raw, expected_session_id):
         return {'native_error': 259}
 
 
+def decode_round(raw, expected_round_id):
+    if len(raw) < 16 or len(raw) > 20 * 1024:
+        return {'native_error': 260}
+    magic, version, reserved, size, crc = struct.unpack_from('<IHHII', raw)
+    if magic != 0x4c455157 or version != 1 or reserved:
+        return {'native_error': 259}
+    if size != len(raw) - 16:
+        return {'native_error': 260}
+    if crc != f.journal_crc(raw[16:]):
+        return {'native_error': 265}
+    r = Reader(raw[16:])
+    try:
+        value = dict(scope_generation=r.scalar('I'), progress_revision=r.scalar('Q'),
+                     round_id=r.text(36), scope=r.text(36), actor=r.text(64),
+                     item_ids_sha256=r.text(64), bitmap=r.text(10000))
+        pins = [dict(id=r.text(36), sha256=r.text(64),
+                     content_revision=r.scalar('Q'), pack_revision=r.scalar('Q'))
+                for _ in range(r.count(32))]
+        if (r.at != size or value['round_id'] != expected_round_id or
+                not f.UUID.fullmatch(value['round_id']) or
+                (value['scope'] and not f.UUID.fullmatch(value['scope'])) or
+                not HEX.fullmatch(value['actor']) or not HEX.fullmatch(value['item_ids_sha256']) or
+                value['progress_revision'] > MAX_SAFE or not re.fullmatch('[01]+', value['bitmap']) or not pins or
+                len({pin['id'].lower() for pin in pins}) != len(pins) or any(
+                    not f.UUID.fullmatch(pin['id']) or not HEX.fullmatch(pin['sha256']) or
+                    pin['content_revision'] > MAX_SAFE or not 0 < pin['pack_revision'] <= MAX_SAFE for pin in pins)):
+            raise DecodeError('invalid immutable round')
+        value['snapshot'] = pins
+        return {'native_error': 0, 'value': value}
+    except DecodeError:
+        return {'native_error': 259}
+
+
+def descriptor_window(session, descriptor):
+    bound = ('session_id', 'mode', 'purpose', 'ordering', 'seed', 'include', 'optional_count',
+             'progress_revision', 'start_index', 'scope_generation', 'deck_ids', 'snapshot')
+    if any(session[key] != descriptor[key] for key in bound) or not 0 < len(session['items']) <= 96:
+        return None
+    first = session['items'][0]['ordinal']
+    end = first + len(session['items'])
+    if (end > len(descriptor['items']) or session['items'] != descriptor['items'][first:end] or
+            session['cursor'] != str(end) or session['has_more'] != int(end < len(descriptor['items']))):
+        return None
+    return first
+
+
 def decode_cursor(raw, session_id):
     if len(raw) != 52:
         return {'native_valid': False}
@@ -245,6 +291,8 @@ class Material:
             return held('session_identity_mismatch')
         if not session_policy(s, domain):
             return held('session_repair_policy_unproven')
+        descriptor = None
+        first = 0
         if word:
             cursor = stem + '.cur'
             if self.nvs_context is not None:
@@ -264,14 +312,24 @@ class Material:
                 if error:
                     return held('descriptor_missing_or_invalid')
                 result['descriptor_source'] = self.reference(descriptor_file)
-                if descriptor['mode'] == 5:
-                    # Raw native decoding supports shuffle, but this legacy
-                    # offline checker has no immutable round/origin admission.
-                    return held('descriptor_round_context_unverified')
-                if any(s[k] != descriptor[k] for k in ('session_id', 'mode', 'purpose', 'ordering', 'seed',
-                        'include', 'optional_count', 'progress_revision', 'start_index', 'scope_generation', 'deck_ids', 'snapshot')) or \
-                        any(item not in descriptor['items'] for item in s['items']):
+                first = descriptor_window(s, descriptor)
+                if first is None:
                     return held('descriptor_session_binding_mismatch')
+                if descriptor['mode'] == 5:
+                    seed = descriptor['seed']
+                    if not f.UUID.fullmatch(seed):
+                        return held('descriptor_round_context_unverified')
+                    round_stem = 'we' + seed.replace('-', '')[:24]
+                    immutable, round_file, tries, error = self.choose(round_stem,
+                        lambda raw: decode_round(raw, seed), known_corruption=(260, 265))
+                    result['eligibility_attempts'] = tries
+                    if (error or immutable['scope_generation'] != s['scope_generation'] or
+                            immutable['progress_revision'] != s['progress_revision'] or
+                            (immutable['scope'] and [immutable['scope']] != s['deck_ids']) or
+                            any(pin not in immutable['snapshot'] for pin in s['snapshot'])):
+                        return held('descriptor_round_context_unverified')
+                    result['eligibility_source'] = self.reference(round_file)
+                    result['unverified_context'].append('word_shuffle_device_traversal_revalidation_required')
         checkpoint = row['local_checkpoint']
         if not word and checkpoint['next_sequence'] != row['sequence'] + 1:
             return held('note_next_sequence_inconsistent')
@@ -290,16 +348,32 @@ class Material:
             if item and item['last_opened_at'] != row['occurred_at']:
                 pin_update = {'item_id': row['item_id'], 'before': item['last_opened_at'],
                               'after': row['occurred_at']}
+        material = descriptor if descriptor is not None else s
+        target = checkpoint['next_position']
+        if descriptor is not None:
+            if not any(item['item_id'] == row['item_id'] for item in descriptor['items']):
+                return held('observation_item_not_in_descriptor')
+            if not 0 <= target <= len(descriptor['items']):
+                return held('checkpoint_ordinal_outside_descriptor')
         if row['sequence'] < s['next_sequence']:
             result.update(state='covered_by_retained_snapshot', candidate=result['before'].copy())
             if pin_update:
                 result['state'] = 'requires_last_opened_pin_checkpoint'
                 result['candidate']['last_opened_pin_update'] = pin_update
             return complete()
-        if not any(item['item_id'] == row['item_id'] for item in s['items']):
+        if not any(item['item_id'] == row['item_id'] for item in material['items']):
             return held('observation_item_not_in_candidate_window')
-        target = checkpoint['next_position']
         if word:
+            if descriptor is not None and not first <= target <= first + len(s['items']):
+                # This is per-fact preview. The native generator computes the
+                # final projected segment and encodes the actual window.
+                candidate = {key: value for key, value in result['before'].items() if key != 'position'}
+                candidate.update(segment_position=target, phase=checkpoint['next_phase'],
+                                 next_sequence=row['sequence'] + 1)
+                result.update(state='requires_descriptor_window_checkpoint', candidate=candidate)
+                if target == len(descriptor['items']):
+                    result['candidate'].update(active=0, paused=0)
+                return complete()
             positions = [i for i, item in enumerate(s['items']) if item['ordinal'] == target]
             if not positions and target == (s['items'][-1]['ordinal'] + 1 if s['items'] else 0):
                 positions = [len(s['items'])]

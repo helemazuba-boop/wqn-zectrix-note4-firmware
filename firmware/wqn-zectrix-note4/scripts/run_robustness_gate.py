@@ -198,7 +198,7 @@ def cases():
                        'runtime', ('test_recovery_candidate_stage.py',)))
     for mutation in ('ignore-readback-digest', 'ignore-capacity', 'ignore-candidate-journal-prefix',
                      'ignore-candidate-terminal-conflicts', 'skip-checkpoint-projection',
-                     'ignore-manifest-file-pins', 'ignore-proof-request-order'):
+                     'ignore-manifest-file-pins', 'ignore-proof-request-order', 'ignore-relocated-source-pins'):
         result.append(Case(f'candidate-stage-{mutation}', 'R-08: bounded capacity, exact source prefix, complete readback and candidate replay required',
                            'controls', ('test_recovery_candidate_stage.py', '--mutation', mutation),
                            r'^FAIL candidate-stage', r'Recovery candidate staging: \d+ checks, [1-9]\d* failures'))

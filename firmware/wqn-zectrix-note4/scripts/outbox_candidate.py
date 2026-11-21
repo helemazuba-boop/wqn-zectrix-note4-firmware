@@ -74,7 +74,10 @@ class Driver:
         body = store.read_text()
         names = ['kSessionMagic', 'kSessionSchemaVersion', 'kOutboxMagic', 'kOutboxSchemaVersion',
                  'kMaxSessionPayloadBytes', 'kMaxSessionCursorBytes']
-        if not word:
+        if word:
+            names += ['kLocalDescriptorMagic', 'kLocalDescriptorVersion', 'kLocalDescriptorHeaderBytes',
+                      'kLocalDescriptorCrcOffset', 'kLocalDescriptorMaxFileBytes']
+        else:
             names += ['kMaxSnapshot', 'kMaxSessionItems']
         constants = []
         for name in names:
@@ -91,15 +94,25 @@ class Driver:
                      'esp_err_t ScanOutboxFile('):
             functions.append(function(body, name))
         if word:
-            functions += [function(body, 'bool SetSessionCursorOrdinal(')]
+            functions += [function(body, 'bool SetSessionCursorOrdinal('), function(body, 'uint64_t ReadLe('),
+                          function(body, 'struct LocalDescriptorFields {') + ';',
+                          'template<class Descriptor>\n' + function(body, 'bool LocalDescriptorSemanticsValid('),
+                          function(body, 'esp_err_t ParseLocalDescriptorHeader('),
+                          function(body, 'esp_err_t DecodeLocalDescriptor(')]
         functions.append(function(body, 'void ReconcileSession('))
         functions.append(function(body, 'bool SessionCoversRecords(') if word else
                          function(body, 'void ReconcileSessionFromOutbox('))
         template = ROOT/'scripts/native_outbox_candidate.cpp'
         unit = native_template()
-        replacements = {'@@HEADER@@': '#include "'+header.name+'"', '@@CONSTANTS@@': '\n'.join(constants),
+        includes = '#include "'+header.name+'"'
+        if word:
+            includes += ('\n#include "word_local_session.h"\n#include "runtime/recovery_word_window.h"'
+                         '\n#include "device_protocol/receipt_values.h"')
+        replacements = {'@@HEADER@@': includes, '@@CONSTANTS@@': '\n'.join(constants),
             '@@RECORDS@@': records, '@@FUNCTIONS@@': '\n'.join(functions), '@@DOMAIN@@': 'Word' if word else 'Note',
-            '@@DECLARATIONS@@': 'namespace wqn { uint32_t GetDeckScopeGeneration(){return 0;} bool IsWordDeckScopeReady(){return true;} }' if word else '',
+            '@@DECLARATIONS@@': ('namespace wqn { uint32_t GetDeckScopeGeneration(){return 0;} '
+                'bool IsWordDeckScopeReady(){return true;} bool IsValidLocalSessionUuid(const std::string& s) '
+                '{return protocol::outbox::values::Uuid(s);} }' if word else ''),
             '@@LOAD_SCOPE@@': ', false' if word else ''}
         for marker, value in replacements.items():
             if marker not in unit:
@@ -122,7 +135,8 @@ inline void heap_caps_free(void* p){std::free(p);}
                 '-o', str(directory/'crc.o')], check=True, capture_output=True, timeout=30)
             subprocess.run(['g++', '-std=c++17', *flags, '-no-pie', '-DWORD='+str(int(word)),
                 '-DWQN_WORD_STUDY_SCHEMA_SHA256="host"', '-DWQN_NOTE_STUDY_SCHEMA_SHA256="host"',
-                '-DWQN_DEVICE_CONTROL_SCHEMA_SHA256="host"', '-I'+str(directory), '-I'+str(ROOT/'main'),
+                '-DWQN_DEVICE_CONTROL_SCHEMA_SHA256="host"', '-DWQN_PROBLEM_STUDY_SCHEMA_SHA256="host"',
+                '-I'+str(directory), '-I'+str(ROOT/'main'),
                 '-I'+str(ROOT/'components/device_protocol/include'), str(directory/'candidate.cpp'),
                 str(directory/'crc.o'), '-o', str(self.binary)], check=True, capture_output=True, timeout=60)
             compiler = subprocess.check_output(['g++', '-dumpfullversion'], text=True, timeout=5).strip()
@@ -133,6 +147,9 @@ inline void heap_caps_free(void* p){std::free(p);}
         paths = [store, header, ROOT/'main/outbox_suspend_reason.h', template, Path(__file__),
                  ROOT/'components/device_protocol/include/device_protocol'/('word_study.h' if word else 'note_study.h'),
                  ROOT/'components/device_protocol/include/device_protocol/v3.h']
+        if word:
+            paths.extend([ROOT/'main/word_local_session.h', ROOT/'main/runtime/recovery_word_window.h',
+                          ROOT/'components/device_protocol/include/device_protocol/receipt_values.h'])
         self.receipt = {'compiler': compiler, 'sanitizers': ['address', 'undefined'],
             'inputs': {str(p.relative_to(ROOT)): f.sha256(p.read_bytes()) for p in paths},
             'sdk_crc_sha256': f.sha256(crc.read_bytes()), 'sdk_errors_sha256': f.sha256(err.read_bytes()),
@@ -140,7 +157,7 @@ inline void heap_caps_free(void* p){std::free(p);}
             'generated_unit_sha256': f.sha256(unit.encode()),
             'scope_generation_check': 'not_attested; native file decode only'}
 
-    def run(self, session, journal, ids, job, pause_override=None):
+    def run(self, session, journal, ids, job, pause_override=None, descriptor=None):
         job.mkdir(mode=0o700)
         for name, raw in [('source-session', session), ('source-journal', journal),
                           ('request-ids', ('\n'.join(ids)+'\n').encode())]:
@@ -152,8 +169,14 @@ inline void heap_caps_free(void* p){std::free(p);}
                 if self.domain != 'word' or type(pause_override) is not bool:
                     raise NativeError('NATIVE_PAUSE_OVERRIDE_INVALID')
                 command.append('1' if pause_override else '0')
-            done = subprocess.run(command,
-                capture_output=True, timeout=30)
+            if descriptor is not None:
+                if self.domain != 'word':
+                    raise NativeError('NATIVE_DESCRIPTOR_DOMAIN')
+                f.write_private(job/'source-descriptor', descriptor)
+                if pause_override is None:
+                    command.append('-')
+                command.append(str(job/'source-descriptor'))
+            done = subprocess.run(command, capture_output=True, timeout=30)
         except (OSError, subprocess.SubprocessError) as error:
             raise NativeError('NATIVE_VALIDATION_DID_NOT_COMPLETE') from error
         if done.stderr or len(done.stdout) > 16384:
@@ -232,8 +255,23 @@ def generate(api, source, source_pin, evidence, evidence_pin, plan_dir, plan_pin
                         if type(observed.get('paused')) is not bool:
                             api.fail('NATIVE_NVS_PAUSE_INVALID')
                         pause_override = observed['paused']
-                candidate, candidate_journal, proof = driver.run(session, journal, ids, temp/f'job-{index}',
-                    **({'pause_override': pause_override} if pause_override is not None else {}))
+                options_for_driver = {'pause_override': pause_override} if pause_override is not None else {}
+                proof_pins = {}
+                for role in ('descriptor', 'eligibility'):
+                    key = role + '_source'
+                    expected = ops[0].get(key)
+                    if any(op.get(key) != expected for op in ops):
+                        api.fail('NATIVE_LOCAL_SOURCE_MISMATCH')
+                    if expected is not None:
+                        raw = pinned(expected['file'], checkpoint.MAX_PAYLOAD['word'])
+                        if len(raw) != expected['bytes'] or f.sha256(raw) != expected['sha256']:
+                            api.fail('NATIVE_LOCAL_SOURCE_CHANGED')
+                        proof_pins['source_' + role] = expected['file']
+                        proof_pins['source_' + role + '_sha256'] = expected['sha256']
+                        if role == 'descriptor':
+                            options_for_driver['descriptor'] = raw
+                candidate, candidate_journal, proof = driver.run(
+                    session, journal, ids, temp/f'job-{index}', **options_for_driver)
                 if not candidate_journal.startswith(journal) or \
                         len(candidate_journal) != len(journal)+len(ids)*f.LAYOUTS[domain].record.size or \
                         proof['matching_proposals'] != len(ops) or \
@@ -251,7 +289,8 @@ def generate(api, source, source_pin, evidence, evidence_pin, plan_dir, plan_pin
                 candidate_name = f'checkpoint-{index:02d}.v1'
                 write(candidate_name, candidate)
                 proofs.append({'source_session': name, 'source_session_sha256': f.sha256(session),
-                    'candidate_session': candidate_name, 'request_ids': [op['request_id'] for op in ops], 'native': proof})
+                    'candidate_session': candidate_name, 'request_ids': [op['request_id'] for op in ops],
+                    'native': proof, **proof_pins})
                 if 'nvs_context' in plan:
                     proofs[-1]['nvs_session_context'] = observed
             write('journal.v1', final_journal)

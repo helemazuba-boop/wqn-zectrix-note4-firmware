@@ -149,6 +149,38 @@ int main(int argc, char** argv) {
     Put(directory + "/checkpoint-descriptor.bin", bytes);
     local.remote.cursor = "2";
     Put(directory + "/checkpoint-local-session.bin", SessionBytes(local));
+
+    // The retained window covers only ordinals two and three. The native
+    // descriptor has enough candidates to exercise paging and termination.
+    descriptor.total_count = 1042;
+    descriptor.session.remote.optional_count = 42;
+    auto& items = descriptor.session.remote.items;
+    while (items.size() < 42) {
+        auto item = items.back();
+        item.ordinal = items.size();
+        std::snprintf(item.item_id, sizeof(item.item_id), "00000000-0000-0000-0000-%012u",
+            static_cast<unsigned>(item.ordinal));
+        items.push_back(item);
+    }
+    using namespace wqn::protocol::word_study_v1;
+    for (const bool shuffle : {false, true}) {
+        if (shuffle) {
+            descriptor.session.remote.mode = Mode::kShuffle;
+            descriptor.session.remote.ordering = Ordering::kPureRandomV1;
+            descriptor.session.remote.include_mastered = false;
+            descriptor.session.remote.seed = "44444444-4444-4444-4444-444444444444";
+        }
+        const std::string path = directory + (shuffle ? "/checkpoint-shuffle" : "/checkpoint-sequential");
+        if (!LocalDescriptorSemanticsValid(descriptor) || EncodeLocalDescriptor(descriptor, &bytes) != ESP_OK)
+            std::abort();
+        Put(path + "-descriptor.bin", bytes);
+        local = descriptor.session;
+        local.remote.items.assign(items.begin() + 2, items.begin() + 4);
+        local.remote.has_more = true;
+        local.remote.cursor = "4";
+        local.remote.next_sequence = 7;
+        Put(path + "-session.bin", SessionBytes(local));
+    }
 #endif
     OutboxRecord record{};
     record.sequence = 9; record.next_position = 17;

@@ -231,7 +231,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(check['candidate']['position'],1)
         self.assertEqual(check['descriptor_source']['file'],TOKEN+'.v1')
         row['local_checkpoint']['next_position']=1001
-        self.assertEqual(material.validate(row).get('reason'),'checkpoint_ordinal_outside_candidate_window')
+        self.assertEqual(material.validate(row).get('reason'),'checkpoint_ordinal_outside_descriptor')
 
     def test_missing_session_or_temporary_only_never_proves_checkpoint(self):
         for files in ({}, {'wsq.tmp':self.session()}):

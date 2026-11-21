@@ -115,6 +115,63 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(sum(s['native']['matching_proposals'] for s in proof['sessions']),2)
         self.assertEqual(self.verify()['status'],'native_candidate_verified')
 
+    def cross_window_context(self, target, shuffle=False, with_round=True):
+        mode = 'shuffle' if shuffle else 'sequential'
+        stem = 'wsh' if shuffle else 'wsq'
+        descriptor = 'wl' + '1' * 24 + '.v1'
+        eligibility = 'we' + '4' * 24 + '.v1'
+        journal = bytearray((self.native/'word/healthy.bin').read_bytes())
+        for index, ordinal in ((0, 2), (1, 2), (2, 3), (4, target - 1)):
+            offset = 200 * index
+            journal[offset+8] = 5 if shuffle else 0
+            struct.pack_into('<I', journal, offset+20, ordinal + 1)
+            if journal[offset+6] == 1:
+                journal[offset+126:offset+162] = f'00000000-0000-0000-0000-{ordinal:012d}'.encode()
+            struct.pack_into('<I', journal, offset+196, f.journal_crc(journal[offset:offset+196]))
+        source = {'wout.v1': bytes(journal), stem+'.v1': f'checkpoint-{mode}-session.bin',
+                  descriptor: f'checkpoint-{mode}-descriptor.bin'}
+        if shuffle and with_round:
+            def wire_text(value):
+                return struct.pack('<H', len(value)) + value.encode('ascii')
+            scope = '33333333-3333-3333-3333-333333333333'
+            strings = ('44444444-4444-4444-4444-444444444444', scope, 'c'*64, 'd'*64, '0'*1042)
+            payload = (struct.pack('<IQ', 7, 0) + b''.join(map(wire_text, strings)) + struct.pack('<H', 1) +
+                       wire_text(scope) + wire_text('a'*64) + struct.pack('<QQ', 1, 2))
+            source[eligibility] = struct.pack('<IHHII', 0x4c455157, 1, 0, len(payload),
+                                             f.journal_crc(payload)) + payload
+        plan = self.context(names=source)
+        return plan, stem+'.v1', descriptor, eligibility if shuffle and with_round else '-'
+
+    def test_local_word_cross_window_uses_full_replay_and_frozen_round(self):
+        for shuffle, target in ((False, 6), (True, 42)):
+            with self.subTest(mode='shuffle' if shuffle else 'sequential'):
+                plan, _, descriptor, eligibility = self.cross_window_context(target, shuffle)
+                preview = plan['proposed_operations'][0]['checkpoint_candidate']
+                self.assertEqual(preview['segment_position'], target)
+                self.assertNotIn('position', preview)
+                self.generate()
+                proof = json.loads((self.output/'proof.json').read_text())['sessions'][0]
+                self.assertEqual(proof['source_descriptor'], descriptor)
+                if shuffle:
+                    self.assertEqual(proof['source_eligibility'], eligibility)
+                    self.assertEqual(proof['source_eligibility_sha256'], f.sha256((self.case.bundle/eligibility).read_bytes()))
+                else:
+                    self.assertNotIn('source_eligibility', proof)
+                state = checkpoint.decode_session((self.output/'checkpoint-00.v1').read_bytes(),'word')['value']
+                expected = range(10, 42) if shuffle else range(6, 38)
+                self.assertEqual([item['ordinal'] for item in state['items']], list(expected))
+                self.assertEqual((state['start_index'], state['next_sequence'], state['position']),
+                                 (1000, 10, 32 if shuffle else 0))
+                self.assertEqual((state['cursor'], state['has_more'], state['active']),
+                                 ('42', 0, 0) if shuffle else ('38', 1, 1))
+                self.assertEqual(self.verify()['status'], 'native_candidate_verified')
+
+    def test_cross_window_shuffle_without_frozen_round_holds(self):
+        plan, _, _, _ = self.cross_window_context(42, shuffle=True, with_round=False)
+        self.assertEqual(plan['proposed_operations'], [])
+        with self.assertRaisesRegex(api.EvidenceError, 'NATIVE_NO_ACK_PROPOSALS'):
+            self.generate()
+
     def test_missing_checkpoint_has_no_native_candidate(self):
         self.context(names={'wout.v1':'healthy.bin'})
         with self.assertRaisesRegex(api.EvidenceError,'NATIVE_NO_ACK_PROPOSALS'):self.generate()

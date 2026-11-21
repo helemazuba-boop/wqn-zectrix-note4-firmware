@@ -561,6 +561,9 @@ def review_plan(source, source_pin, evidence, evidence_pin, *, nvs_inputs=None,
                         'requires': ['maintenance_identity_check', 'fresh_receipt_revalidation',
                                      'native_candidate_validation', 'durable_checkpoint', 'explicit_repair_authorization',
                                      *check['unverified_context']]})
+                    for role in ('descriptor_source', 'eligibility_source'):
+                        if role in check:
+                            operations[-1][role] = check[role]
                     if nvs is not None:
                         operations[-1]['nvs_session_context'] = check['nvs_session_context']
             else:

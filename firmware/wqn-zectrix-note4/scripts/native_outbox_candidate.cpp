@@ -66,16 +66,56 @@ void Counts(const OutboxScan& scan) {
     std::printf("{\"pending\":%zu,\"acknowledged\":%zu,\"suspended\":%zu,\"records\":%zu}",
         scan.pending.size(), scan.acknowledged.size(), scan.suspended.size(), scan.total_records);
 }
-int main(int argc, char** argv) {
-    if (argc != 6 && argc != 7) return Fail("NATIVE_ARGUMENTS");
-    if (argc == 7) {
 #if WORD
-        if (std::strcmp(argv[6], "0") != 0 && std::strcmp(argv[6], "1") != 0)
-            return Fail("NATIVE_PAUSE_ARGUMENT");
-#else
-        return Fail("NATIVE_PAUSE_WORD_ONLY");
-#endif
+bool Expand(const Session& retained,const wqn::LocalWordSessionDescriptor& descriptor,Session* full)
+{
+    const auto& native=descriptor.session;
+    const auto& a=retained.remote;
+    const auto& b=native.remote;
+    if (a.items.empty() || retained.start_index!=native.start_index ||
+        retained.deck_scope_generation!=native.deck_scope_generation ||
+        a.session_id!=b.session_id || a.mode!=b.mode || a.purpose!=b.purpose ||
+        a.ordering!=b.ordering || a.seed!=b.seed || a.include_mastered!=b.include_mastered ||
+        a.optional_count!=b.optional_count || a.progress_revision!=b.progress_revision ||
+        a.deck_ids.size()!=b.deck_ids.size() || a.snapshot.size()!=b.snapshot.size()) return false;
+    for (size_t i=0;i<a.deck_ids.size();++i) {
+        if (std::strcmp(a.deck_ids[i].value,b.deck_ids[i].value)!=0) return false;
     }
+    for (size_t i=0;i<a.snapshot.size();++i) {
+        const auto& left=a.snapshot[i];
+        const auto& right=b.snapshot[i];
+        if (std::strcmp(left.deck_id,right.deck_id)!=0 || std::strcmp(left.sha256,right.sha256)!=0 ||
+            left.content_revision!=right.content_revision || left.pack_revision!=right.pack_revision) return false;
+    }
+    const size_t first=a.items.front().ordinal;
+    wqn::runtime::RecoveryWordWindow window;
+    if (!wqn::runtime::ResolveRecoveryWordWindow(first,a.items.size(),b.items.size(),first,&window) ||
+        a.cursor!=std::to_string(first+a.items.size()) || a.has_more!=(first+a.items.size()<b.items.size()))
+        return false;
+    for (size_t i=0;i<a.items.size();++i) {
+        const auto& left=a.items[i];
+        const auto& right=b.items[first+i];
+        if (left.ordinal!=right.ordinal || std::strcmp(left.item_id,right.item_id)!=0 ||
+            std::strcmp(left.deck_id,right.deck_id)!=0) return false;
+    }
+    *full=retained;
+    full->position=first+retained.position;
+    full->remote.items=b.items;
+    full->remote.has_more=false;
+    full->remote.cursor.clear();
+    return true;
+}
+#endif
+
+int main(int argc, char** argv) {
+    if (argc < 6 || argc > 8) return Fail("NATIVE_ARGUMENTS");
+    const bool pause_override = argc>=7 && std::strcmp(argv[6], "-")!=0;
+#if WORD
+    if (pause_override && std::strcmp(argv[6], "0")!=0 && std::strcmp(argv[6], "1")!=0)
+        return Fail("NATIVE_PAUSE_ARGUMENT");
+#else
+    if (argc!=6) return Fail("NATIVE_PAUSE_WORD_ONLY");
+#endif
     Session original;
     if (LoadSessionFile(argv[1], &original@@LOAD_SCOPE@@) != ESP_OK) return Fail("NATIVE_SESSION_INVALID");
     std::vector<uint8_t> original_session;
@@ -128,18 +168,40 @@ int main(int argc, char** argv) {
         candidate.suspended.size() != source.suspended.size() ||
         candidate.suspended_reasons != source.suspended_reasons) return Fail("NATIVE_DISPOSITION_CHANGED");
     auto expected = original;
-    auto result = original;
+#if WORD
+    const bool has_descriptor=argc==8;
+    if (has_descriptor) {
+        std::vector<uint8_t> raw;
+        wqn::LocalWordSessionDescriptor descriptor;
+        if (!Read(argv[7],&raw) ||
+            DecodeLocalDescriptor(raw,original.remote.session_id,&descriptor)!=ESP_OK ||
+            !Expand(original,descriptor,&expected)) return Fail("NATIVE_DESCRIPTOR_BINDING");
+    }
+#endif
+    auto result = expected;
     Replay(source, &expected);
     Replay(candidate, &result);
     // Match the production load order: NVS/legacy pause wins after replay,
     // including terminal replay. No argument preserves the prior behavior.
-    if (argc == 7) {
+    if (pause_override) {
         expected.paused = result.paused = argv[6][0] == '1';
     }
-    const auto bytes = SessionBytes(result);
+    auto bytes = SessionBytes(result);
     if (bytes.empty() || bytes != SessionBytes(expected)) return Fail("NATIVE_REPLAY_CHANGED_BY_ACK_PARTITION");
 #if WORD
     if (!SessionCoversRecords(candidate.acknowledged, result)) return Fail("NATIVE_CHECKPOINT_INCOMPLETE");
+    if (has_descriptor) {
+        if (!SessionCoversRecords(candidate.pending,result) || !SessionCoversRecords(candidate.suspended,result))
+            return Fail("NATIVE_CHECKPOINT_INCOMPLETE");
+        wqn::runtime::RecoveryWordWindow window;
+        Session persisted;
+        if (!wqn::runtime::ResolveRecoveryWordWindow(original.remote.items.front().ordinal,
+                original.remote.items.size(),result.remote.items.size(),result.position,&window) ||
+            !wqn::runtime::StoreRecoveryWordWindow(result,window,&persisted)) return Fail("NATIVE_WINDOW_PROJECTION");
+        result=std::move(persisted);
+        bytes=SessionBytes(result);
+        if (bytes.empty()) return Fail("NATIVE_WINDOW_ENCODE");
+    }
 #else
     for (const auto& record : candidate.acknowledged) {
         if (result.remote.session_id == record.session_id && record.sequence >= result.remote.next_sequence)
@@ -153,7 +215,7 @@ int main(int argc, char** argv) {
     std::printf("{\"session_id\":\"%s\",\"mode\":%u,\"proposals\":%zu,\"matching_proposals\":%zu,",
         original.remote.session_id.c_str(), static_cast<unsigned>(original.remote.mode), ids.size(), matching);
     std::printf("\"source\":"); Counts(source); std::printf(",\"candidate\":"); Counts(candidate);
-    if (argc == 7) std::printf(",\"pause_overlay_applied\":true,\"checkpoint_paused\":%s", result.paused ? "true" : "false");
+    if (pause_override) std::printf(",\"pause_overlay_applied\":true,\"checkpoint_paused\":%s", result.paused ? "true" : "false");
     std::printf(",\"checkpoint_next_sequence\":%llu,\"position\":%u,\"prefix_bytes\":%zu,"
         "\"replay_partition_invariant\":true,\"native_reload_verified\":true}\n",
         static_cast<unsigned long long>(result.remote.next_sequence), result.position, original_size);

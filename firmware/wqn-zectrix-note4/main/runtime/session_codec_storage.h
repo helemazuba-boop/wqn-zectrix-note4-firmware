@@ -26,6 +26,7 @@ private:
 };
 template<class T, size_t N> class Vector {
 public:
+    void clear() { size_=0; complete_=true; }
     void reserve(size_t n) { if (n > N) complete_ = false; }
     void push_back(const T& value) {
         if (size_ == N) { complete_ = false; return; }

@@ -311,7 +311,7 @@ def main():
                 text=text.replace(old,'(void)argv;')
                 needle='    Replay(source, &expected);'
                 if text.count(needle)!=1:raise RuntimeError('native pause order mutation drift')
-                return text.replace(needle,"    if (argc == 7) { expected.paused = result.paused = argv[6][0] == '1'; }\n"+needle)
+                return text.replace(needle,"    if (pause_override) { expected.paused = result.paused = argv[6][0] == '1'; }\n"+needle)
             candidate.native_template=mutant
         else:
             module=candidate if args.mutation=='drop-verify-context' else adapter

@@ -407,7 +407,7 @@ std::string Change(std::string text,std::string_view from,std::string_view to)
     return text;
 }
 
-void CandidateCheckpointCases(bool note,bool local=false,bool partition_drift=false)
+void CandidateCheckpointCases(bool note,bool local=false,bool partition_drift=false,bool cross_window=false)
 {
     auto original=std::make_unique<RecoveryNativeState>();
     original->domain=note?RecoveryJournalDomain::kNote:RecoveryJournalDomain::kWord;
@@ -418,6 +418,7 @@ void CandidateCheckpointCases(bool note,bool local=false,bool partition_drift=fa
         std::memcpy(late.data()+30+139,kOpened,sizeof(kOpened));
     } else {
         late[9]=1;
+        if (cross_window) late[20]=5;
     }
     Recrc(early);
     Recrc(late);
@@ -435,7 +436,7 @@ void CandidateCheckpointCases(bool note,bool local=false,bool partition_drift=fa
     pin.size=prefix.size();
     pin.sha256=Hash(prefix);
     const RecoveryJournalReplayBudget replay{Budget().deadline_us,Budget().cancelled,Budget().context};
-    Bytes expected, wrong, original_bytes;
+    Bytes expected, wrong, original_bytes, descriptor;
     if (note) {
         auto session=NoteSeed();
         original_bytes=wqn::EncodeNoteForTest(session);
@@ -452,11 +453,12 @@ void CandidateCheckpointCases(bool note,bool local=false,bool partition_drift=fa
         wrong=wqn::EncodeNoteForTest(session);
     } else {
         auto session=WordSeed();
+        const auto final_item=session.remote.items.back();
         wqn::BoundedWordSessionOwner expanded;
         if (local) {
             session.start_index=17;
             original->descriptor=AllocateModel<wqn::BoundedWordDescriptor>();
-            const auto descriptor=wqn::EncodeWordForTest(session);
+            descriptor=wqn::EncodeWordForTest(session);
             Check(wqn::DecodeBoundedRetainedWordSessionBytes(descriptor.data(),descriptor.size(),original->descriptor.get())==ESP_OK,
                 "independent full segment descriptor decoded");
             original->descriptor->total_count=50;
@@ -480,6 +482,12 @@ void CandidateCheckpointCases(bool note,bool local=false,bool partition_drift=fa
         original->word->paused=true;
         session.paused=true;
         session.position=local?1:3;
+        if (cross_window) {
+            session.remote.items.assign(1,final_item);
+            session.remote.cursor="6";
+            session.remote.has_more=false;
+            session.position=0;
+        }
         session.phase=wqn::WordPresentationPhase::kBack;
         session.remote.next_sequence=4;
         expected=wqn::EncodeWordForTest(session);
@@ -497,7 +505,19 @@ void CandidateCheckpointCases(bool note,bool local=false,bool partition_drift=fa
     saved.size=original_bytes.size();
     original->word_context.pause_and_generation_complete=true;
     const bool nvs=local;
-    const auto valid_proof=Proof(*original,prefix,local?1:partition_drift?2:3,nvs);
+    auto valid_proof=Proof(*original,prefix,cross_window?0:local?1:partition_drift?2:3,nvs);
+    const auto without_descriptor=valid_proof;
+    if (cross_window) {
+        auto& selected=original->descriptor_source.selected;
+        Check(selected.RecordPath("/storage/wl111111111111111111111111.v1"),"descriptor path selected by owner");
+        selected.bytes_read=true;
+        selected.read_error=selected.decode_error=ESP_OK;
+        selected.size=descriptor.size();
+        selected.sha256=Hash(descriptor);
+        original->descriptor_source.source_bytes_decoded=true;
+        valid_proof=Change(valid_proof,"\"candidate_session\":", "\"source_descriptor\":"+
+            Quote(selected.basename.data())+",\"source_descriptor_sha256\":"+Digest(descriptor)+",\"candidate_session\":");
+    }
     enum class MetadataFault { kNone, kFiles, kAuthority, kDuplicate, kLarge, kProofLimit };
     const auto review = [&](const Bytes& checkpoint,esp_err_t expected_status,bool multi=false,
         std::string proof_json={},MetadataFault fault_input=MetadataFault::kNone,
@@ -544,6 +564,11 @@ void CandidateCheckpointCases(bool note,bool local=false,bool partition_drift=fa
     };
     review(expected,partition_drift?ESP_ERR_INVALID_RESPONSE:ESP_OK);
     if (partition_drift) return;
+    if (cross_window) {
+        review(expected,ESP_OK,false,without_descriptor,MetadataFault::kNone,ESP_ERR_INVALID_RESPONSE);
+        review(expected,ESP_OK,false,Change(valid_proof,Digest(descriptor),Quote(std::string(64,'7'))),
+            MetadataFault::kNone,ESP_ERR_INVALID_RESPONSE);
+    }
     review(wrong,ESP_ERR_INVALID_RESPONSE);
     auto corrupt=expected;
     corrupt.back()^=1;
@@ -588,7 +613,8 @@ Bytes ReadFixture(const char* name)
     return {std::istreambuf_iterator<char>(stream),std::istreambuf_iterator<char>()};
 }
 
-bool ReviewHostCandidate(const char* session_path,const char* journal_path,RecoveryCandidateReviewSlot slot={})
+bool ReviewHostCandidate(const char* session_path,const char* journal_path,RecoveryCandidateReviewSlot slot={},
+    const char* descriptor_path=nullptr,const char* eligibility_path=nullptr)
 {
     const auto fail=[](const char* step,esp_err_t error=ESP_FAIL) {
         std::fprintf(stderr,"host candidate preparation %s: %d\n",step,error);
@@ -631,7 +657,32 @@ bool ReviewHostCandidate(const char* session_path,const char* journal_path,Recov
         if (const auto error=wqn::DecodeBoundedRetainedWordSessionBytes(raw_session.data(),raw_session.size(),
                 original->checkpoint_word_source.get());error!=ESP_OK) return fail("Word codec",error);
         original->session_mode=static_cast<uint8_t>(original->checkpoint_word_source->remote.mode);
-        if (const auto error=ReplayRecoveryWordJournal(original->journal,*original->checkpoint_word_source,budget,
+        wqn::BoundedWordSessionOwner expanded;
+        if (descriptor_path) {
+            const auto descriptor=ReadFixture(descriptor_path);
+            original->descriptor=AllocateModel<wqn::BoundedWordDescriptor>();
+            if (const auto error=wqn::DecodeBoundedWordDescriptorBytes(descriptor.data(),descriptor.size(),
+                    original->descriptor.get());error!=ESP_OK) return fail("Word descriptor codec",error);
+            if (!pin(descriptor_path,descriptor,original->descriptor_source.selected)) return fail("descriptor pin");
+            original->descriptor_source.source_bytes_decoded=true;
+            if (const auto error=BindRecoveryWordDescriptor(*original->checkpoint_word_source,*original->descriptor,
+                    budget,&expanded,&original->descriptor_binding);error!=ESP_OK) return fail("descriptor bind",error);
+            if (const auto error=ValidateRecoveryLocalWordMaterial(*expanded,original->journal,budget,
+                    &original->material_policy);error!=ESP_OK) return fail("full-segment material policy",error);
+            // Full pack/actor traversal has separate production tests. Here
+            // its admitted inputs feed the real staging and checkpoint review.
+            original->word_traversal.traversal_complete=true;
+            if (eligibility_path && std::strcmp(eligibility_path,"-")!=0) {
+                const auto round=ReadFixture(eligibility_path);
+                original->eligibility=AllocateModel<wqn::BoundedWordEligibility>();
+                if (const auto error=wqn::DecodeBoundedWordEligibilityBytes(round.data(),round.size(),
+                        original->eligibility.get());error!=ESP_OK) return fail("eligibility codec",error);
+                if (!pin(eligibility_path,round,original->eligibility_source.selected)) return fail("eligibility pin");
+                original->eligibility_source.source_bytes_decoded=true;
+                original->word_traversal.eligibility_bound=true;
+            }
+        }
+        if (const auto error=ReplayRecoveryWordJournal(original->journal,expanded?*expanded:*original->checkpoint_word_source,budget,
                 &original->word,&original->replay);error!=ESP_OK) return fail("Word replay",error);
     }
     RecoveryNativeStateProof proof;
@@ -795,7 +846,7 @@ int main(int argc,char** argv)
     source.firmware_elf_sha256.fill(0x33);
     source_manifest.fill(0x44);
     files[kOriginal] = originals;
-    if (argc == 2 || argc == 4 || argc == 5) {
+    if (argc == 2 || (argc >= 4 && argc <= 6)) {
         interactive = true;
         const std::string manifest(argv[1]);
         if (manifest.size() != 64) return 3;
@@ -807,7 +858,8 @@ int main(int argc,char** argv)
             RecheckRecoveryCandidateStageOnOwner(accepted,Budget()) == ESP_OK &&
             (argc == 2 || (argc == 4 && ReviewHostCandidate(argv[2],argv[3])) ||
              (argc == 5 && ReviewHostCandidate(argv[2],argv[4],{2,0}) &&
-                ReviewHostCandidate(argv[3],argv[4],{2,1}))) ? 0 : 1;
+                ReviewHostCandidate(argv[3],argv[4],{2,1})) ||
+             (argc == 6 && ReviewHostCandidate(argv[2],argv[3],{},argv[4],argv[5]))) ? 0 : 1;
     }
     const auto word = Make(false), note = Make(true);
     files[kA] = {1,2};
@@ -866,6 +918,7 @@ int main(int argc,char** argv)
     JournalCases(true);
     CandidateCheckpointCases(false);
     CandidateCheckpointCases(false,true);
+    CandidateCheckpointCases(false,true,false,true);
     CandidateCheckpointCases(true);
     CandidateCheckpointCases(true,false,true);
     std::printf("Recovery candidate staging: %d checks, %d failures (production USB and storage owner, host VFS ports; NOT HIL)\n",checks,failures);
