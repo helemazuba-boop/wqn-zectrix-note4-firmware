@@ -193,6 +193,12 @@ def cases():
         result.append(Case(f'word-context-{mutation}', 'R-08: incomplete, misbound, mutable or writing context reads cannot authorize a pause/generation observation',
                            'controls', ('test_recovery_word_context.py','--mutation',mutation),r'^FAIL word-context:',
                            r'Recovery Word context total: \d+ cases, \d+ checks, [1-9]\d* failures; production/SDK; NOT HIL'))
+    result.append(Case('recovery_candidate_stage', 'R-08: read-back staging with storage capacity and export-bound USB',
+                       'runtime', ('test_recovery_candidate_stage.py',)))
+    for mutation in ('ignore-readback-digest', 'ignore-capacity'):
+        result.append(Case(f'candidate-stage-{mutation}', 'R-08: capacity and complete spool readback required',
+                           'controls', ('test_recovery_candidate_stage.py', '--mutation', mutation),
+                           r'^FAIL candidate-stage', r'Recovery candidate staging: \d+ checks, [1-9]\d* failures'))
     result.append(Case('recovery_candidate_receiver', 'R-08: fragmented candidate bytes, role ordering, device session pins, complete SHA transcript and discardable staging',
                        'runtime', ('test_recovery_candidate.py',)))
     for mutation in ('ignore-nonce','skip-file-hash','skip-transcript','seal-early','allow-extra'):

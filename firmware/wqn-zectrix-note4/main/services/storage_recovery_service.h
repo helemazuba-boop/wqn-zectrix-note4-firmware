@@ -5,13 +5,14 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "runtime/storage_schema.h"
+#include "services/storage_recovery_candidate.h"
 #include "services/storage_recovery_export.h"
 #include "services/storage_recovery_plan.h"
 
 namespace wqn::services {
 
 enum class StorageRecoveryOperation : uint8_t { kInspect, kAuthorizeReset, kExportLogical, kExportRaw,
-    kVerifyHistory, kReceiveVerificationPlan };
+    kVerifyHistory, kReceiveVerificationPlan, kReceiveCandidate };
 
 struct StorageRecoveryResult {
     uint32_t operation_id = 0;
@@ -20,6 +21,7 @@ struct StorageRecoveryResult {
     runtime::StorageRecoverySnapshot snapshot;
     runtime::StorageRecoveryResetResult reset;
     StorageRecoveryExportResult exported;
+    StorageRecoveryCandidateSummary candidate;
 };
 
 // Boot recovery only. Starts the sole storage owner without business storage
@@ -35,6 +37,7 @@ bool ReadStorageRecoveryExportProgress(uint32_t operation_id, uint32_t* persiste
 bool SubmitStorageRecoveryPlanReceive(bool device_confirmed, uint32_t* operation_id);
 bool ReadStorageRecoveryPlan(uint32_t operation_id, StorageRecoveryPlanSummary*);
 bool SubmitStorageRecoveryVerification(uint32_t plan_id, bool device_confirmed, uint32_t* operation_id);
+bool SubmitStorageRecoveryCandidateReceive(bool device_confirmed, uint32_t* operation_id);
 bool CancelStorageRecoveryRead(uint32_t operation_id);
 bool ReadStorageRecoveryVerificationResult(uint32_t operation_id,StorageRecoveryVerificationResult*);
 

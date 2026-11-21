@@ -34,6 +34,7 @@ bool saw_export_identity = false, saw_export_digest = false;
 bool saw_word_outbox = false, saw_note_outbox = false;
 bool review_presented = false, saw_verification = false, failed_review = false;
 uint32_t plan_id = 0;
+bool candidate_presented = false, saw_candidate = false;
 unsigned export_progress_polls = 0;
 esp_err_t input_error = ESP_OK, button_task_error = ESP_OK;
 unsigned restarts = 0;
@@ -69,14 +70,14 @@ esp_err_t StartStorageRecoveryService(TaskHandle_t target) {
     return ESP_OK;
 }
 bool SubmitStorageRecoveryExport(StorageRecoveryExportKind kind, bool confirmed, uint32_t* id) {
-    CHECK((scenario == 6 || scenario == 7 || scenario == 8 || scenario == 10) && !operation_pending && confirmed);
+    CHECK((scenario == 6 || scenario == 7 || scenario == 8 || scenario == 10 || scenario == 11) && !operation_pending && confirmed);
     CHECK(kind == ((scenario == 6 || scenario == 8) ? StorageRecoveryExportKind::kRaw : StorageRecoveryExportKind::kLogical));
     export_started = true; operation_pending = true; operation_ready = false;
     result = {}; *id = ++operation_count; result.operation_id = *id;
     result.operation = kind == StorageRecoveryExportKind::kRaw ? StorageRecoveryOperation::kExportRaw : StorageRecoveryOperation::kExportLogical;
     result.error = scenario == 7 ? ESP_ERR_INVALID_STATE : ESP_OK;
     result.exported.commit_acknowledged = scenario != 7; result.exported.source_complete = scenario != 7;
-    result.exported.logical_manifest_verified = scenario == 10;
+    result.exported.logical_manifest_verified = scenario == 10 || scenario == 11;
     result.exported.error = result.exported.source_error = result.exported.transfer_error = result.error;
     if (scenario==10) {
         result.exported.outbox_inspection_error=ESP_OK;
@@ -128,13 +129,21 @@ bool ReadStorageRecoveryVerificationResult(uint32_t id, StorageRecoveryVerificat
     verification->missing_receipts = 1;
     return true;
 }
+bool SubmitStorageRecoveryCandidateReceive(bool confirmed, uint32_t* id) {
+    CHECK(scenario == 11 && candidate_presented && confirmed && export_started && !operation_pending);
+    operation_pending = true; operation_ready = false;
+    result = {}; *id = ++operation_count; result.operation_id = *id;
+    result.operation = StorageRecoveryOperation::kReceiveCandidate; result.error = ESP_OK;
+    result.candidate = {1438,4,true,false};
+    return true;
+}
 bool CancelStorageRecoveryRead(uint32_t) { CHECK(false); return false; }
 bool ReadStorageRecoveryExportProgress(uint32_t id, uint32_t* bytes) {
     if (!export_started || !operation_pending || id != result.operation_id) return false;
     ++export_progress_polls; *bytes = 1024; return true;
 }
 bool SubmitStorageRecoveryInspect(uint32_t* id) {
-    CHECK((scenario < 8 || scenario == 10) && !operation_pending); ++inspect_count;
+    CHECK((scenario < 8 || scenario == 10 || scenario == 11) && !operation_pending); ++inspect_count;
     operation_pending = true; operation_ready = false;
     result = {}; *id = ++operation_count; result.operation_id = *id;
     result.operation = StorageRecoveryOperation::kInspect; result.error = ESP_OK;
@@ -253,6 +262,11 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay) {
             results.push_back({outstanding, DisplayStatus::kPresented, outstanding, 0, ESP_OK});
             if (warning) warning_presented = true;
             if (plan_review) review_presented = true;
+            if (Contains("接收本次导出的维修候选")) candidate_presented = true;
+            if (Contains("候选已暂存")) {
+                CHECK(Contains("等待独立核验") && Contains("1438 B") && Contains("可能未收到"));
+                saw_candidate = true;
+            }
             if (Contains("只读核验完成")) {
                 CHECK(Contains("已匹配 2") && Contains("缺失 1"));
                 saw_verification = true;
@@ -300,7 +314,7 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay) {
     return 1;
 }
 int main() {
-    for (scenario = 0; scenario < 11; ++scenario) {
+    for (scenario = 0; scenario < 12; ++scenario) {
         now = 100; sequence = 0; operation_count = inspect_count = reset_count = steps = attempts = 0;
         outstanding = received = 0; frame.lines.clear(); buttons.clear(); results.clear(); waits.clear();
         operation_pending = operation_ready = display_pending = false;
@@ -308,6 +322,7 @@ int main() {
         startup_failed = export_started = export_cancelled = false; export_progress_polls = 0;
         saw_export_identity = saw_export_digest = saw_word_outbox = saw_note_outbox = false;
         review_presented = saw_verification = failed_review = false; plan_id = 0;
+        candidate_presented = saw_candidate = false;
         recovery = {};
         if (scenario == 0) commands = {Confirm, Confirm, Down, Confirm, Press, Confirm};
         else if (scenario == 3) commands = {Down, Down, Down, Confirm, Up, Up, Confirm, Press, Confirm};
@@ -318,6 +333,8 @@ int main() {
         else if (scenario == 9) commands = {Down, Confirm, Press, Confirm};
         else if (scenario == 10) commands = {Down, Down, Confirm, Press, Confirm, Hold,
             Down, Down, Down, Down, Up, Press, Confirm, Hold, Hold, Confirm, Up, Up, Confirm, Press, Confirm};
+        else if (scenario == 11) commands = {Down, Down, Confirm, Press, Confirm, Hold,
+            Down, Down, Press, Confirm, Hold, Confirm, Up, Up, Confirm, Press, Confirm};
         else if (scenario == 7) commands = {Down, Down, Confirm, Press, Confirm, Hold, Confirm, Up, Confirm, Press, Confirm};
         else commands = {Down, Down, Down, Confirm, Hold, Press, Confirm};
         const unsigned before = restarts;
@@ -332,6 +349,7 @@ int main() {
         CHECK(scenario != 4 || paused_probe);
         CHECK(scenario < 6 || scenario == 9 || (export_started && export_progress_polls != 0));
         CHECK(scenario != 7 || export_cancelled);
+        CHECK(scenario != 11 || (candidate_presented && saw_candidate));
         CHECK((scenario != 6 && scenario != 8) || (saw_export_identity && saw_export_digest));
         CHECK(scenario != 7 || !saw_export_digest);
         CHECK((scenario != 8 && scenario != 9) || (inspect_count == 0 && reset_count == 0));

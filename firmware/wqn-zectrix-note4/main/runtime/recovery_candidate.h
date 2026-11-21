@@ -10,6 +10,13 @@ namespace wqn::runtime {
 constexpr uint16_t kRecoveryCandidateMaxCheckpoints = 512;
 constexpr uint64_t kRecoveryCandidateMaxFileBytes = 8U * 1024U * 1024U;
 constexpr uint64_t kRecoveryCandidateMaxTotalBytes = 32U * 1024U * 1024U;
+constexpr size_t kRecoveryCandidateHeaderBytes = 101;
+constexpr size_t kRecoveryCandidateFileHeaderBytes = 49;
+constexpr size_t kRecoveryCandidateTrailerBytes = 36;
+constexpr size_t kRecoveryCandidateMinWireBytes = kRecoveryCandidateHeaderBytes +
+    4*(kRecoveryCandidateFileHeaderBytes+1) + kRecoveryCandidateTrailerBytes;
+constexpr size_t kRecoveryCandidateMaxWireBytes = kRecoveryCandidateMaxTotalBytes + kRecoveryCandidateHeaderBytes +
+    (3+kRecoveryCandidateMaxCheckpoints)*kRecoveryCandidateFileHeaderBytes + kRecoveryCandidateTrailerBytes;
 enum class RecoveryCandidateDomain : uint8_t { kWord = 1, kNote = 2 };
 enum class RecoveryCandidateRole : uint8_t { kManifest = 1, kProof = 2, kJournal = 3, kCheckpoint = 4 };
 
@@ -75,6 +82,10 @@ public:
     esp_err_t Feed(const uint8_t*, size_t);
     esp_err_t Finish();
     void Abort(esp_err_t error = ESP_FAIL);
+    size_t expected_wire_bytes() const {
+        return declared_files_ ? kRecoveryCandidateHeaderBytes + declared_files_*kRecoveryCandidateFileHeaderBytes +
+            declared_bytes_ + kRecoveryCandidateTrailerBytes : 0;
+    }
     const RecoveryCandidateResult& result() const { return result_; }
 private:
     enum class Phase : uint8_t { kIdle, kHeader, kFile, kData, kTrailer, kReceived, kComplete, kFailed };
@@ -91,7 +102,7 @@ private:
     RecoveryCandidateResult result_;
     RecoveryCandidateFile file_;
     mbedtls_sha256_context transcript_, file_hash_;
-    std::array<uint8_t, 101> scratch_{};
+    std::array<uint8_t, kRecoveryCandidateHeaderBytes> scratch_{};
     size_t used_ = 0;
     uint16_t declared_files_ = 0;
     uint64_t declared_bytes_ = 0, file_received_ = 0;

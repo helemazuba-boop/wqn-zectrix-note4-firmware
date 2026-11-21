@@ -7,6 +7,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "psram_task_stack.h"
+#include "runtime/recovery_candidate_stage.h"
 #include "services/storage_service.h"
 
 namespace {
@@ -35,6 +36,7 @@ StorageRecoveryVerificationRequest g_received_plan;
 uint32_t g_plan_id = 0;
 int64_t g_plan_expires_us = 0;
 StorageRecoveryVerificationResult g_verification;
+runtime::RecoveryCandidateStage g_staged_candidate;
 std::atomic<State> g_state{State::kIdle};
 std::atomic<uint32_t> g_next_id{1};
 std::atomic<uint32_t> g_active_export{0}, g_export_progress{0};
@@ -77,6 +79,9 @@ esp_err_t RunOnStorageOwner(void*)
     } else if (g_request.operation == StorageRecoveryOperation::kReceiveVerificationPlan) {
         g_result.error = ReceiveStorageRecoveryPlanOnOwner(g_last_logical_export, ReadCancelled,
             nullptr, g_request.deadline_us, &g_received_plan);
+    } else if (g_request.operation == StorageRecoveryOperation::kReceiveCandidate) {
+        g_result.error = ReceiveStorageRecoveryCandidateOnOwner(g_last_logical_export, ReadCancelled,
+            nullptr, g_request.deadline_us, &g_staged_candidate, &g_result.candidate);
     } else if (g_request.operation == StorageRecoveryOperation::kExportLogical ||
                g_request.operation == StorageRecoveryOperation::kExportRaw) {
         g_result.error = RunStorageRecoveryExportOnOwner(
@@ -119,6 +124,8 @@ void Coordinator(void*)
             }
             if (g_request.operation == StorageRecoveryOperation::kExportLogical)
                 g_last_logical_export = g_result.exported;
+            if (g_request.operation == StorageRecoveryOperation::kReceiveCandidate)
+                g_active_read.store(0, std::memory_order_release);
             if (g_request.operation == StorageRecoveryOperation::kReceiveVerificationPlan) {
                 if (g_active_read.exchange(0, std::memory_order_acq_rel) == 0 && g_result.error == ESP_OK)
                     g_result.error = ESP_ERR_INVALID_STATE;
@@ -163,8 +170,9 @@ bool Submit(StorageRecoveryOperation operation,
     g_export_cancelled.store(false, std::memory_order_relaxed);
     g_active_export.store(export_operation ? id : 0, std::memory_order_release);
     const bool plan_receive = operation == StorageRecoveryOperation::kReceiveVerificationPlan;
-    g_active_read.store(verify || plan_receive ? id : 0, std::memory_order_release);
-    if (export_operation) g_request.deadline_us = now + 30LL*60*1000000;
+    const bool candidate_receive = operation == StorageRecoveryOperation::kReceiveCandidate;
+    g_active_read.store(verify || plan_receive || candidate_receive ? id : 0, std::memory_order_release);
+    if (export_operation || candidate_receive) g_request.deadline_us = now + 30LL*60*1000000;
     if (verify) g_request.deadline_us = now + 90LL*1000000;
     if (plan_receive) g_request.deadline_us = now + kPlanIntakeUs;
     *operation_id = id;
@@ -254,6 +262,10 @@ bool ReadStorageRecoveryPlan(uint32_t id, StorageRecoveryPlanSummary* output)
 bool SubmitStorageRecoveryVerification(uint32_t plan_id, bool confirmed, uint32_t* id)
 {
     return confirmed && Submit(StorageRecoveryOperation::kVerifyHistory, {}, id, plan_id);
+}
+bool SubmitStorageRecoveryCandidateReceive(bool confirmed, uint32_t* id)
+{
+    return confirmed && Submit(StorageRecoveryOperation::kReceiveCandidate, {}, id);
 }
 bool CancelStorageRecoveryRead(uint32_t id)
 {

@@ -71,7 +71,8 @@ set(spiffs_writer_files
     main/problem_store.cpp
     main/word_pack.cpp
     main/note_pack.cpp
-    main/problem_pack.cpp)
+    main/problem_pack.cpp
+    main/runtime/recovery_candidate_stage.cpp)
 
 set(deep_sleep_call_count 0)
 foreach(source IN LISTS firmware_sources)
@@ -133,7 +134,7 @@ foreach(source IN LISTS firmware_sources)
     endif()
 
     # [storage-single-writer] SPIFFS mutation primitives are confined to the
-    # seven files that own durable pack/store I/O; every one of them is reached
+    # files that own durable pack/store or recovery staging I/O; each is reached
     # through a StorageService transaction. The journal's raw rename sequence
     # was the one path that bypassed the owner task, and this is what keeps the
     # next one from being added silently. Balanced against the NVS rule above,

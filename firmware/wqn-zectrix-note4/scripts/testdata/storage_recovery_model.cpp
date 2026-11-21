@@ -193,6 +193,35 @@ int main() {
       h.Send(ButtonId::kDownPower, ButtonEventType::kShortPress); h.Present();
       CHECK(h.model.selection() == 1); h.Send(ButtonId::kConfirm, ButtonEventType::kShortPress);
       CHECK(h.model.page() == Page::kConfirmRestart); }
+    for (bool verified : {false,true}) {
+        Harness h;
+        h.model.Begin(Action::kExportLogical,42);
+        wqn::services::StorageRecoveryExportResult evidence;
+        evidence.error = evidence.source_error = evidence.transfer_error = ESP_OK;
+        evidence.identity_available = evidence.commit_acknowledged = evidence.source_complete = true;
+        evidence.logical_manifest_verified = verified;
+        CHECK(h.model.ExportFinished(42,evidence,ESP_OK));
+        h.Present();
+        h.Send(ButtonId::kDownPower,ButtonEventType::kShortPress); h.Present();
+        h.Send(ButtonId::kDownPower,ButtonEventType::kShortPress); h.Present();
+        CHECK(h.model.page() == Page::kExportDigest);
+        h.Send(ButtonId::kConfirm,ButtonEventType::kPress);
+        h.Send(ButtonId::kConfirm,ButtonEventType::kShortPress);
+        if (!verified) {
+            CHECK(h.model.page() == Page::kOverview);
+            continue;
+        }
+        CHECK(h.model.page() == Page::kConfirmCandidate && h.Hold(2500) == Action::kNone);
+        h.Present();
+        CHECK(h.Hold(1999) == Action::kNone && h.Hold(2500) == Action::kReceiveCandidate);
+        h.model.Begin(Action::kReceiveCandidate,43);
+        CHECK(h.model.CanReceivePlan() && h.model.page() == Page::kBusy);
+        CHECK(h.Send(ButtonId::kUp,ButtonEventType::kPress) == Action::kCancelRead);
+        CHECK(!h.model.CandidateFinished(42,{},ESP_FAIL));
+        CHECK(h.model.CandidateFinished(43,{1438,4,true,false},ESP_OK));
+        CHECK(h.model.page() == Page::kCandidateResult && h.model.candidate().staged &&
+            !h.model.candidate().status_sent && h.model.CanReceivePlan());
+    }
     std::printf("Storage recovery model: %u checks, %u failures (NOT HIL)\n", checks, failures);
     return failures ? 1 : 0;
 }

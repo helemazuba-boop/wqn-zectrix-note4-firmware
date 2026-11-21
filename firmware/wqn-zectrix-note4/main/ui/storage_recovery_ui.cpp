@@ -166,6 +166,7 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
         line("摘要一致不代表数据已维修。", wqn::UiTextStyle::kWrappedBody);
         if (result.logical_manifest_verified && result.outbox_inspection_error == ESP_OK)
             line("下键查看学习记录副本。");
+        if (model.CanReceivePlan()) line("确认暂存维修候选。");
     } else if (model.page() == Page::kExportWordOutbox || model.page() == Page::kExportNoteOutbox) {
         const bool word=model.page()==Page::kExportWordOutbox;
         const auto& status=model.export_result().outbox[word?0:1];
@@ -180,6 +181,25 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
         else if(status.archive_matches)line("当前副本与保全证据一致。");
         else line("当前副本尚未与保全证据对齐。",wqn::UiTextStyle::kWarning);
         line(word?"下键查看 Note，上键返回。":"下键回到导出结果，上键返回。");
+    } else if (model.page() == Page::kConfirmCandidate) {
+        line("接收本次导出的维修候选？");
+        line("连接 USB，启动电脑端候选发送工具。", wqn::UiTextStyle::kWrappedBody);
+        line("候选仍需复验和安装确认。");
+        line("按住确认满 2 秒，再松开。上键返回。");
+    } else if (model.page() == Page::kCandidateResult) {
+        const auto& candidate = model.candidate();
+        if (candidate.staged) {
+            line("候选已暂存，等待独立核验。");
+            std::snprintf(text, sizeof(text), "%u 个文件，共 %lu B", unsigned(candidate.files),
+                static_cast<unsigned long>(candidate.wire_bytes));
+            line(text);
+            if (!candidate.status_sent) line("电脑可能未收到暂存结果。");
+        } else {
+            line("候选暂存未完成。");
+            std::snprintf(text, sizeof(text), "状态：%s", esp_err_to_name(model.error()));
+            line(text);
+        }
+        line("确认返回导出结果。");
     } else if (model.page() == Page::kConfirmPlanReceive) {
         line("接收本次导出的核验计划？");
         line("连接 USB，启动电脑端核验计划工具。", wqn::UiTextStyle::kWrappedBody);
@@ -234,7 +254,8 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
             line("上键可停止；请保留电脑接收结果。");
         } else if (model.reading()) {
             line(model.cancel_requested() ? "正在停止…" :
-                model.operation() == Action::kReceivePlan ? "等待电脑发送核验计划…" : "正在只读核验…");
+                model.operation() == Action::kReceivePlan ? "等待电脑发送核验计划…" :
+                model.operation() == Action::kReceiveCandidate ? "等待电脑发送候选或正在暂存…" : "正在只读核验…");
             line("上键可停止。");
         } else line(model.operation() == Action::kInspect ? "正在读取诊断状态…" : "正在保存重置请求…");
         line("请等待处理结果。");
@@ -276,6 +297,8 @@ void SubmitAction(Model* model, Action action, TaskHandle_t ui)
             wqn::services::StorageRecoveryExportKind::kRaw : wqn::services::StorageRecoveryExportKind::kLogical, true, &id);
     else if (action == Action::kReceivePlan)
         accepted = wqn::services::SubmitStorageRecoveryPlanReceive(true, &id);
+    else if (action == Action::kReceiveCandidate)
+        accepted = wqn::services::SubmitStorageRecoveryCandidateReceive(true, &id);
     else if (action == Action::kVerifyHistory)
         accepted = wqn::services::SubmitStorageRecoveryVerification(model->plan_id(), true, &id);
     if (accepted) model->Begin(action, id);
@@ -315,6 +338,8 @@ esp_err_t RunStorageRecoveryUi(esp_err_t boot_error, bool preservation_only)
                 if (!wqn::services::ReadStorageRecoveryVerificationResult(storage_result.operation_id, &verified))
                     verified.error = ESP_ERR_INVALID_STATE;
                 applied = model.VerificationFinished(storage_result.operation_id, verified);
+            } else if (storage_result.operation == wqn::services::StorageRecoveryOperation::kReceiveCandidate) {
+                applied = model.CandidateFinished(storage_result.operation_id, storage_result.candidate, storage_result.error);
             } else applied = model.ExportFinished(storage_result.operation_id, storage_result.exported, storage_result.error);
             if (applied) wqn::services::AcknowledgeStorageRecoveryResult(storage_result.operation_id);
         }

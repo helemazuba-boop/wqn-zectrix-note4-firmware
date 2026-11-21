@@ -1,0 +1,36 @@
+#pragma once
+
+#include "runtime/recovery_candidate.h"
+#include "runtime/storage_evidence.h"
+
+namespace wqn::runtime {
+
+struct RecoveryCandidateInput {
+    uint32_t wire_bytes = 0;
+    // These callbacks run synchronously on the storage owner. Return between
+    // reads on cancellation/deadline. EOF before wire_bytes is an error.
+    esp_err_t (*read)(uint8_t*, size_t capacity, size_t* received, void*) = nullptr;
+    esp_err_t (*finish)(void*) = nullptr;
+    void* context = nullptr;
+};
+
+struct RecoveryCandidateStage {
+    StorageEvidenceIdentity source;
+    std::array<uint8_t,32> source_manifest_sha256{};
+    RecoveryCandidateIdentity candidate;
+    RecoveryCandidateResult transfer;
+    uint32_t wire_bytes = 0;
+    std::array<uint8_t,32> wire_sha256{};
+    // This receipt is valid only in the current recovery boot and for the
+    // current spool. It authorizes a byte recheck, never installation.
+    bool staged = false;
+};
+
+esp_err_t StageRecoveryCandidateOnOwner(const StorageEvidenceIdentity&,
+    const std::array<uint8_t,32>& source_manifest_sha256, const RecoveryCandidateIdentity&,
+    const RecoveryCandidateInput&, const RecoveryCandidateBudget&, RecoveryCandidateStage*);
+
+esp_err_t RecheckRecoveryCandidateStageOnOwner(const RecoveryCandidateStage&,
+    const RecoveryCandidateBudget&);
+
+} // namespace wqn::runtime

@@ -74,6 +74,7 @@ def main():
             'esp_err.h': ERRORS, 'freertos/FreeRTOS.h': RTOS,
             'freertos/task.h': '#pragma once\n#include "freertos/FreeRTOS.h"\n',
             'esp_heap_caps.h': '#pragma once\nvoid heap_caps_free(void*);\n',
+            'mbedtls/sha256.h': '#pragma once\nstruct mbedtls_sha256_context {};\n',
             'esp_log.h': '#pragma once\nvoid HostLog(const char*,const char*,...);\n#define ESP_LOGI(...) HostLog(__VA_ARGS__)\n',
             'esp_timer.h': '#pragma once\n#include <cstdint>\nint64_t esp_timer_get_time();\n',
             'esp_system.h': '#pragma once\nvoid esp_restart();\n',

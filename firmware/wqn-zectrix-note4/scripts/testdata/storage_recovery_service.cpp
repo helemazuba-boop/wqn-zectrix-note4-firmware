@@ -6,6 +6,7 @@
 #include <mutex>
 #include <thread>
 #include "services/storage_recovery_service.h"
+#include "runtime/recovery_candidate_stage.h"
 #include "services/storage_service.h"
 #include "psram_task_stack.h"
 using namespace wqn;
@@ -114,6 +115,15 @@ esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationReques
     if (cancelled(context)) result->found_receipts = 123;
     return ESP_OK;
 }
+esp_err_t ReceiveStorageRecoveryCandidateOnOwner(const StorageRecoveryExportResult& exported,
+    bool (*cancelled)(void*),void* context,int64_t deadline,wqn::runtime::RecoveryCandidateStage*,
+    StorageRecoveryCandidateSummary* summary) {
+    CHECK(storage_owner && deadline == esp_timer_get_time()+1800000000LL && !cancelled(context));
+    if (!exported.logical_manifest_verified) return ESP_ERR_INVALID_STATE;
+    CHECK(exported.capture_id[0] == 11 && exported.manifest_sha256[0] == 42);
+    *summary = {1438,4,true,true};
+    return ESP_OK;
+}
 esp_err_t StartStorageService() { return start_error; }
 bool IsStorageServiceTask() { return storage_owner; }
 esp_err_t ExecuteStorageTransactionNamed(StorageTransaction transaction, void* context, const char*) {
@@ -220,10 +230,11 @@ int main() {
         CHECK(!ReadStorageRecoveryExportProgress(id, &progress));
     }
     preservation_only = true;
-    for (int operation = 0; operation < 3; ++operation) {
+    for (int operation = 0; operation < 4; ++operation) {
         CHECK(operation == 0 ? SubmitStorageRecoveryInspect(&id) :
               operation == 1 ? SubmitStorageRecoveryReset(returned_snapshot, &id) :
-              SubmitStorageRecoveryExport(StorageRecoveryExportKind::kLogical, true, &id));
+              operation == 2 ? SubmitStorageRecoveryExport(StorageRecoveryExportKind::kLogical, true, &id) :
+              SubmitStorageRecoveryCandidateReceive(true, &id));
         CHECK(Wait([&] { return ReadStorageRecoveryResult(&result); }));
         CHECK(result.error == ESP_ERR_INVALID_STATE);
         CHECK(AcknowledgeStorageRecoveryResult(id));
@@ -233,7 +244,7 @@ int main() {
     CHECK(result.error == ESP_OK && result.exported.persisted_data_bytes == 1234);
     CHECK(AcknowledgeStorageRecoveryResult(id));
     CHECK(inspect_calls == 1 && reset_calls == 3 && !wrong_owner);
-    CHECK(Wait([] { return ui_notifications.load() == 11; }));
+    CHECK(Wait([] { return ui_notifications.load() == 12; }));
     preservation_only = false;
     CHECK(SubmitStorageRecoveryExport(StorageRecoveryExportKind::kLogical, true, &id));
     CHECK(Wait([&] { return ReadStorageRecoveryResult(&result); }));
@@ -251,6 +262,13 @@ int main() {
     CHECK(!SubmitStorageRecoveryVerification(1, false, &id));
     CHECK(!SubmitStorageRecoveryVerification(1, true, nullptr));
     CHECK(!SubmitStorageRecoveryVerification(999, true, &id));
+    CHECK(!SubmitStorageRecoveryCandidateReceive(false, &id));
+    CHECK(SubmitStorageRecoveryCandidateReceive(true, &id));
+    CHECK(Wait([&] { return ReadStorageRecoveryResult(&result); }));
+    CHECK(result.operation_id == id && result.operation == StorageRecoveryOperation::kReceiveCandidate &&
+        result.error == ESP_OK && result.candidate.staged && result.candidate.status_sent &&
+        result.candidate.wire_bytes == 1438 && result.candidate.files == 4);
+    CHECK(!CancelStorageRecoveryRead(id) && AcknowledgeStorageRecoveryResult(id));
     const auto owner_before = owner_entered.load();
     uint32_t cancelled_id = 0;
     uint32_t plan_id = 0;
@@ -303,7 +321,7 @@ int main() {
     service_now.fetch_add(120000000);
     CHECK(!SubmitStorageRecoveryVerification(plan_id, true, &id));
     CHECK(owner_entered.load() == owner_before+3);
-    CHECK(Wait([] { return ui_notifications.load() == 18; }));
+    CHECK(Wait([] { return ui_notifications.load() == 20; }));
     { std::lock_guard<std::mutex> lock(task.mutex); task.stop = true; task.cv.notify_all(); }
     task.thread.join(); heap_caps_free(allocation);
     CHECK(allocations == frees);

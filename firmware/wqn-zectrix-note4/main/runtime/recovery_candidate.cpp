@@ -126,7 +126,8 @@ esp_err_t RecoveryCandidateReceiver::Feed(const uint8_t* data, size_t size) {
             file_received_ += n; result_.bytes += n; data += n; size -= n;
             if (file_received_ == file_.bytes) { error = EndFile(); if (error != ESP_OK) return error; }
         } else {
-            const size_t target = phase_ == Phase::kHeader ? 101 : phase_ == Phase::kFile ? 49 : 36;
+            const size_t target = phase_ == Phase::kHeader ? kRecoveryCandidateHeaderBytes :
+                phase_ == Phase::kFile ? kRecoveryCandidateFileHeaderBytes : kRecoveryCandidateTrailerBytes;
             const size_t n = std::min(size, target-used_);
             if (phase_ != Phase::kTrailer && mbedtls_sha256_update(&transcript_, data, n) != 0) return Fail(ESP_FAIL);
             std::memcpy(scratch_.data()+used_, data, n); used_ += n; data += n; size -= n;
