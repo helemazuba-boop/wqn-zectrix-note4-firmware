@@ -77,11 +77,14 @@ esp_err_t RunOnStorageOwner(void*)
         g_result.error = runtime::InspectStorageRecovery(&g_result.snapshot);
         // Metadata diagnostics only; no reset-id bytes, credentials, paths or
         // business records. This serial output is available without networking.
-        ESP_LOGI(kTag, "diagnostic: error=%s marker=%u generation=%lu reset_id_bytes=%u policy=%u",
+        const auto& repair = g_result.snapshot.repair;
+        ESP_LOGI(kTag, "diagnostic: error=%s marker=%u generation=%lu reset_id_bytes=%u policy=%u "
+            "repair_phase=%u targets=%u published=%u restored=%u",
             esp_err_to_name(g_result.error), g_result.snapshot.generation_found ? 1u : 0u,
             static_cast<unsigned long>(g_result.snapshot.observed_generation),
             static_cast<unsigned>(g_result.snapshot.reset_id_size),
-            static_cast<unsigned>(g_result.snapshot.reset_policy));
+            static_cast<unsigned>(g_result.snapshot.reset_policy), static_cast<unsigned>(repair.phase),
+            unsigned(repair.targets), unsigned(repair.published), unsigned(repair.restored));
     } else if (g_request.operation == StorageRecoveryOperation::kAuthorizeReset) {
         g_result.reset = runtime::AuthorizeStorageRecoveryReset(g_request.expected);
         g_result.error = g_result.reset.error;

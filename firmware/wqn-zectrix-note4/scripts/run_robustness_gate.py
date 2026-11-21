@@ -197,7 +197,7 @@ def cases():
                            r'Recovery Word context total: \d+ cases, \d+ checks, [1-9]\d* failures; production/SDK; NOT HIL'))
     result.append(Case('recovery_candidate_stage', 'R-08: export-bound staging, journal prefix, checkpoint replay and source-bound candidate metadata',
                        'runtime', ('test_recovery_candidate_stage.py',)))
-    for mutation in ('ignore-readback-digest', 'ignore-capacity', 'ignore-candidate-journal-prefix',
+    for mutation in ('ignore-readback-digest', 'ignore-capacity', 'ignore-repair-hold', 'ignore-candidate-journal-prefix',
                      'ignore-candidate-terminal-conflicts', 'skip-checkpoint-projection',
                      'ignore-manifest-file-pins', 'ignore-proof-request-order', 'ignore-relocated-source-pins'):
         result.append(Case(f'candidate-stage-{mutation}', 'R-08: bounded capacity, exact source prefix, complete readback and candidate replay required',
@@ -333,7 +333,7 @@ def cases():
         ('pack_json_boundaries', 'N-06: complete persisted pack text', ()),
         ('note_index_delivery', 'N-02: delayed results across full/targeted lanes', ()),
         ('sync_boot_recovery', 'R-08/R-18: pre-NVS preservation and normal recovery/startup ordering across WiFi/Agent profiles', ()),
-        ('storage_schema', 'R-18: explicit recovery intent, stale consent and boot replay', ()),
+        ('storage_schema', 'R-08/R-18: repair hold, explicit reset intent, stale consent and boot replay', ()),
         ('storage_mount_guard', 'R-18: ambiguous SPIFFS registration errors require actual mount proof', ()),
         ('outbox_forensics', 'R-08 ongoing: offline raw preservation and native journal/SDK CRC parity', ()),
         ('outbox_reconcile', 'R-08 ongoing: pinned raw evidence, authenticated receipts and non-authorizing review plans', ()),

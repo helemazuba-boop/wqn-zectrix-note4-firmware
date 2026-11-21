@@ -15,6 +15,7 @@ using Model = StorageRecoveryModel;
 using Page = Model::Page;
 using Action = Model::Action;
 using Policy = wqn::runtime::StorageRecoveryResetPolicy;
+using Repair = wqn::runtime::StorageRepairPhase;
 constexpr char kTag[] = "storage_recovery_ui";
 
 const char* VerificationScope(const wqn::services::StorageRecoveryPlanSessionSummary& plan)
@@ -89,6 +90,10 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
         line(text, wqn::UiTextStyle::kWarning);
         if (model.snapshot().reset_policy == Policy::kNewerFirmwareRequired)
             line("数据版本较新，请使用更新固件。");
+        else if (model.snapshot().repair.phase == Repair::kUnreadable)
+            line("维修状态无法读取，已保留本地数据。", wqn::UiTextStyle::kWrappedBody);
+        else if (model.snapshot().repair.phase != Repair::kNone)
+            line("有维修待复查，已暂停启动和清除。", wqn::UiTextStyle::kWrappedBody);
         else if (model.snapshot().reset_policy == Policy::kAlreadyPending)
             line("已有重置请求；重启将继续清除。");
         else if (!model.CanReset()) line("诊断未就绪，暂不可清除数据。");
@@ -107,7 +112,10 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
         line("按上键取消。");
     } else if (model.page() == Page::kConfirmRestart) {
         line(model.preservation_only() ? "恢复常规启动？" : "确认重启并重新检查存储？");
-        line("若先前已确认重置，重启将继续清除数据。", wqn::UiTextStyle::kWrappedBody);
+        if (model.snapshot().repair.phase != Repair::kNone)
+            line("维修记录保留，重启后仍需复查。", wqn::UiTextStyle::kWrappedBody);
+        else
+            line("若先前已确认重置，重启将继续清除数据。", wqn::UiTextStyle::kWrappedBody);
         line("短按确认重启，按上键返回。");
     } else if (model.page() == Page::kPreservation) {
         line(model.export_raw() ? "  学习记录与上下文" : "> 学习记录与上下文");
@@ -167,7 +175,7 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
         line("摘要一致不代表数据已维修。", wqn::UiTextStyle::kWrappedBody);
         if (result.logical_manifest_verified && result.outbox_inspection_error == ESP_OK)
             line("下键查看学习记录副本。");
-        if (model.CanReceivePlan()) line("确认暂存维修候选。");
+        if (model.CanStageCandidate()) line("确认暂存维修候选。");
     } else if (model.page() == Page::kExportWordOutbox || model.page() == Page::kExportNoteOutbox) {
         const bool word=model.page()==Page::kExportWordOutbox;
         const auto& status=model.export_result().outbox[word?0:1];
@@ -291,6 +299,13 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
         std::snprintf(text, sizeof(text), "数据版本：%lu / 固件支持：%lu",
             static_cast<unsigned long>(model.snapshot().observed_generation),
             static_cast<unsigned long>(wqn::runtime::kStorageSchemaGeneration)); line(text);
+        const auto& repair = model.snapshot().repair;
+        if (repair.targets != 0) {
+            std::snprintf(text, sizeof(text), "写入 %u/%u，回滚 %u/%u 待复查",
+                unsigned(repair.published), unsigned(repair.targets),
+                unsigned(repair.restored), unsigned(repair.targets));
+            line(text);
+        }
         line("诊断状态已输出串口，请保存日志。");
         line("本次诊断不含业务数据或凭据。");
         line("短按确认返回。");

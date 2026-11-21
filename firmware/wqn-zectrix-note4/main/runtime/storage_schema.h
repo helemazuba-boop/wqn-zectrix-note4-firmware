@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "esp_err.h"
+#include "runtime/storage_repair_intent.h"
 
 namespace wqn::runtime {
 
@@ -51,6 +52,7 @@ struct StorageRecoverySnapshot {
     size_t reset_id_size = 0;
     std::array<uint8_t, 16> reset_id{};
     std::array<uint8_t, 16> pending_reset_id{};
+    StorageRepairStatus repair;
     StorageRecoveryResetPolicy reset_policy = StorageRecoveryResetPolicy::kUnavailable;
 };
 

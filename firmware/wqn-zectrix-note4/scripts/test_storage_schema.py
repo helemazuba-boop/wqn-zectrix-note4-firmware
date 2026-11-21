@@ -105,7 +105,7 @@ def main():
     parser.add_argument('--mutation', choices=('accept-stale-schema',
                                               'ignore-reset-error', 'auto-format',
                                               'ignore-intent', 'allow-future-reset',
-                                              'nonempty-is-fresh', 'drop-intent-early'))
+                                              'nonempty-is-fresh', 'drop-intent-early', 'ignore-repair-hold'))
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     source = args.source or root / 'main/runtime/storage_schema.cpp'
@@ -123,6 +123,8 @@ def main():
         'allow-future-reset': (
             'if (generation_found && generation > kStorageSchemaGeneration)', 'if (false)'),
         'nonempty-is-fresh': ('if (bytes[i] != 0xff)', 'if (false)'),
+        'ignore-repair-hold': ('const auto repair_result = CheckNoRepairIntent();',
+                               'const auto repair_result = ESP_OK;'),
         'drop-intent-early': (
             'ESP_RETURN_ON_ERROR(ClearBusinessNvs(), kTag, "clear authorized NVS data");',
             'ESP_RETURN_ON_ERROR(ClearResetIntent(), kTag, "incorrect early clear");\n'
@@ -153,7 +155,7 @@ def main():
         binary = directory / 'schema'
         subprocess.run([
             compiler, '-std=c++17', '-Wall', '-Wextra', '-Werror',
-            '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+            '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-fno-pie', '-no-pie',
             '-I', str(directory), '-I', str(root / 'main'),
             str(root / 'scripts/testdata/storage_schema.cpp'), str(production),
             '-o', str(binary)], check=True, timeout=30)

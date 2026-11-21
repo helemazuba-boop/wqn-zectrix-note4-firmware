@@ -13,6 +13,7 @@
 
 #include "runtime/recovery_candidate_stage.h"
 #include "runtime/recovery_candidate_journal.h"
+#include "runtime/storage_repair_intent.h"
 #include "services/storage_recovery_candidate.h"
 #include "services/storage_recovery_export.h"
 
@@ -30,7 +31,7 @@ constexpr int64_t kDeadline = 100000000;
 enum class Fault { kNone, kCapacity, kCapacityQuery, kWrite, kNoSpace, kZeroWrite, kInterrupt, kFlush,
     kWriterClose, kReaderClose, kVerifyBytes, kReadbackShort, kReadbackStat, kAbortCleanup,
     kOwner, kBoot, kRaw, kLease, kMount, kCancel, kExpired, kInputTruncate, kEnd, kLateCancel, kReenter,
-    kArchiveDrift, kUsbAck };
+    kArchiveDrift, kUsbAck, kRepairPending, kRepairUnreadable };
 Fault fault;
 bool cancelled = false, interactive = false;
 unsigned created = 0, reserved = 0, fsyncs = 0, writes = 0;
@@ -146,6 +147,7 @@ std::string Frames(const Input& data, std::string challenge = Challenge())
 void StageCase(const Input& data, Fault next, esp_err_t expected, int wire_delta = 0)
 {
     Prepare(next);
+    const auto before = files;
     RecoveryCandidateStage output = accepted;
     InputPort port{data};
     const auto status = StageRecoveryCandidateOnOwner(source,source_manifest,data.identity,
@@ -169,6 +171,9 @@ void StageCase(const Input& data, Fault next, esp_err_t expected, int wire_delta
         if (next != Fault::kAbortCleanup) Check(files.size() == 2,"failed draft was removed");
         if (next == Fault::kCapacity || next == Fault::kCapacityQuery || next == Fault::kRaw)
             Check(port.reads == 0 && created == 0,"capacity and recovery admission precede reading or opening");
+        if (next == Fault::kRepairPending || next == Fault::kRepairUnreadable)
+            Check(port.reads == 0 && writes == 0 && files == before,
+                "pending or unreadable repair preserves every staged and original byte");
         if (wire_delta) Check(created == 0,"declared frame length checked before creating spool");
     }
     if (accepted.staged) {
@@ -803,6 +808,12 @@ esp_err_t ReadStorageEvidenceBootContextOnOwner(StorageEvidenceBootContext* boot
     boot->observed_generation = 3;
     return ESP_OK;
 }
+esp_err_t ReadStorageRepairIntent(StorageRepairIntent* intent) {
+    if (fault == Fault::kRepairUnreadable) return ESP_FAIL;
+    *intent = {};
+    if (fault == Fault::kRepairPending) intent->status.phase = StorageRepairPhase::kPublishing;
+    return ESP_OK;
+}
 } // namespace wqn::runtime
 
 namespace wqn::services {
@@ -875,6 +886,7 @@ int main(int argc,char** argv)
         {Fault::kReadbackShort,ESP_FAIL}, {Fault::kReadbackStat,ESP_ERR_INVALID_SIZE},
         {Fault::kOwner,ESP_ERR_INVALID_STATE}, {Fault::kBoot,ESP_ERR_INVALID_STATE}, {Fault::kRaw,ESP_ERR_INVALID_STATE},
         {Fault::kMount,ESP_ERR_INVALID_STATE}, {Fault::kLease,ESP_ERR_INVALID_STATE},
+        {Fault::kRepairPending,ESP_ERR_INVALID_STATE}, {Fault::kRepairUnreadable,ESP_FAIL},
         {Fault::kCancel,ESP_ERR_INVALID_STATE}, {Fault::kExpired,ESP_ERR_TIMEOUT},
         {Fault::kInputTruncate,ESP_ERR_INVALID_RESPONSE}, {Fault::kEnd,ESP_ERR_INVALID_RESPONSE},
         {Fault::kLateCancel,ESP_ERR_INVALID_STATE}, {Fault::kAbortCleanup,ESP_FAIL}

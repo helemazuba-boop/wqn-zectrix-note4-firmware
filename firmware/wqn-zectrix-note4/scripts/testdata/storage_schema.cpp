@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 #include "schema_ports.h"
+#include "runtime/storage_evidence.h"
 #include "runtime/storage_schema.h"
 
 unsigned checks = 0, cases = 0;
@@ -37,6 +38,8 @@ struct Environment {
     std::map<std::string, Bytes> files;
     bool immediate = false, initialized = false, mounted = false, mountable = true;
     bool last_auto_format = false, allow_lease = true, has_partition = true;
+    bool recovery_owner = true, preservation_only = false;
+    uint32_t recovery_generation = 3;
     esp_partition_t partition{3073}; // Includes a final partial read chunk.
     Bytes flash = Bytes(partition.size, 0xff);
     unsigned leases = 0, random_calls = 0;
@@ -90,6 +93,11 @@ bool HostAcquireLease() {
     ++env.leases; return true;
 }
 void HostReleaseLease() { CHECK(env.leases == 1); --env.leases; }
+esp_err_t wqn::runtime::ReadStorageEvidenceBootContextOnOwner(StorageEvidenceBootContext* boot) {
+    if (!env.recovery_owner) return ESP_ERR_INVALID_STATE;
+    *boot = {ESP_ERR_INVALID_STATE, env.recovery_generation, env.preservation_only};
+    return ESP_OK;
+}
 int nvs_flash_init() {
     const int result = Outcome("init"); env.initialized = result == ESP_OK; return result;
 }
@@ -532,8 +540,187 @@ void Recovery(bool immediate) {
         }
     }
 }
+StorageRepairIntent RepairIntent() {
+    StorageRepairIntent intent;
+    intent.status = {StorageRepairPhase::kAuthorized, 2, 0, 0};
+    intent.repair_id.fill(0x16);
+    intent.storage_reset_id.fill(0xa5);
+    intent.source_manifest_sha256.fill(0x32);
+    intent.install_plan_sha256.fill(0x53);
+    return intent;
+}
+
+Bytes RepairBytes() {
+    Bytes wire{'W','Q','N','R','P','R',1,3,1,2,0,0};
+    wire.insert(wire.end(),16,0x16);
+    wire.insert(wire.end(),16,0xa5);
+    wire.insert(wire.end(),32,0x32);
+    wire.insert(wire.end(),32,0x53);
+    wire.insert(wire.end(),32,0);
+    return wire;
+}
+
+void RepairGuard(bool immediate) {
+    CHECK(ReadStorageRepairIntent(nullptr) == ESP_ERR_INVALID_ARG);
+    for (uint32_t generation : {0u, 2u, 3u, 4u}) {
+        Reset(immediate); SetGeneration(generation); SetIntent();
+        StorageRecoverySnapshot old;
+        CHECK(InspectStorageRecovery(&old) == ESP_OK);
+        env.data["wqn_boot"]["repair_pending"] = {NVS_TYPE_BLOB, RepairBytes()};
+        ExpectPreserved();
+        CHECK(Calls("mount") == 0 && Calls("get-size:reset_pending") == (generation == 4 ? 0u : 1u));
+        CHECK(InvalidateStorageSchemaForFactoryReset() == ESP_ERR_INVALID_STATE);
+        CHECK(AuthorizeStorageRecoveryReset(old).outcome == StorageRecoveryResetOutcome::kRejected);
+        StorageRecoverySnapshot held;
+        CHECK(InspectStorageRecovery(&held) == (generation < 3 ? ESP_ERR_INVALID_STATE : ESP_OK));
+        CHECK(held.reset_policy == (generation == 4 ? StorageRecoveryResetPolicy::kNewerFirmwareRequired
+                                                   : StorageRecoveryResetPolicy::kUnavailable));
+        if (generation == 3) {
+            CHECK(held.repair.phase == StorageRepairPhase::kAuthorized);
+            CHECK(held.repair.targets == 2 && held.repair.published == 0 && held.repair.restored == 0);
+        }
+    }
+    Reset(immediate);
+    StorageRecoverySnapshot old;
+    CHECK(InspectStorageRecovery(&old) == ESP_OK && old.reset_policy == StorageRecoveryResetPolicy::kAllowed);
+    env.data["wqn_boot"]["repair_pending"] = {NVS_TYPE_BLOB, RepairBytes()};
+    CHECK(AuthorizeStorageRecoveryReset(old).outcome == StorageRecoveryResetOutcome::kRejected);
+    CHECK(!HasIntent());
+    env.data["wqn_boot"]["reset_id"].bytes[0] ^= 1;
+    CHECK(InspectStorageRecovery(&old) == ESP_ERR_INVALID_STATE);
+    CHECK(old.repair.phase == StorageRepairPhase::kUnreadable);
+    ExpectPreserved();
+    Reset(immediate); EmptyMedia();
+    env.data["wqn_boot"]["repair_pending"] = {NVS_TYPE_BLOB, RepairBytes()};
+    ExpectPreserved();
+    CHECK(Calls("partition-read") == 0 && env.random_calls == 0);
+    for (int shape = 0; shape < 10; ++shape) {
+        Reset(immediate); SetIntent();
+        auto bad = RepairBytes();
+        Value value{NVS_TYPE_BLOB, {}};
+        esp_err_t expected = ESP_ERR_INVALID_STATE;
+        switch (shape) {
+        case 0: bad.pop_back(); break;
+        case 1: bad.push_back(0); break;
+        case 2: bad[0] = 0; break;
+        case 3: bad[6] = 2; break;
+        case 4: bad[8] = 255; break;
+        case 5: bad[9] = 0; break;
+        case 6: bad[10] = 2; break;
+        case 7: bad.back() = 1; break;
+        case 8: value.type = NVS_TYPE_U32; expected = ESP_ERR_NVS_TYPE_MISMATCH; break;
+        case 9: env.short_blob = "repair_pending"; break;
+        }
+        value.bytes = bad;
+        env.data["wqn_boot"]["repair_pending"] = value;
+        ExpectPreserved(expected);
+        CHECK(Calls("mount") == 0);
+        StorageRecoverySnapshot held;
+        CHECK(InspectStorageRecovery(&held) == expected);
+        CHECK(held.repair.phase == StorageRepairPhase::kUnreadable);
+        CHECK(held.reset_policy == StorageRecoveryResetPolicy::kUnavailable);
+        CHECK(InvalidateStorageSchemaForFactoryReset() == expected);
+    }
+    for (const char* fault : {"find:repair_pending", "get-size:repair_pending", "get-data:repair_pending"}) {
+        Reset(immediate); SetIntent();
+        env.data["wqn_boot"]["repair_pending"] = {NVS_TYPE_BLOB, RepairBytes()};
+        Fail(fault); ExpectPreserved(ESP_FAIL);
+        CHECK(Calls("mount") == 0);
+    }
+}
+
+void RepairTransitions(bool immediate) {
+    Reset(immediate);
+    const auto plan = RepairIntent();
+    auto publishing = plan;
+    publishing.status.phase = StorageRepairPhase::kPublishing;
+    auto first = publishing;
+    first.status.published = 1;
+    first.readback_sha256.fill(0xb1);
+    auto second = first;
+    second.status.published = 2;
+    second.readback_sha256.fill(0xb2);
+    auto published = second;
+    published.status.phase = StorageRepairPhase::kPublished;
+    CHECK(RecordStorageRepairProgressOnOwner(nullptr, publishing) == ESP_ERR_INVALID_STATE);
+    CHECK(RecordStorageRepairProgressOnOwner(nullptr, plan) == ESP_OK);
+    CHECK(env.data.at("wqn_boot").at("repair_pending").bytes == RepairBytes());
+    CHECK(RecordStorageRepairProgressOnOwner(nullptr, plan) == ESP_OK && Calls("set:repair_pending") == 1);
+    CHECK(RecordStorageRepairProgressOnOwner(&plan, publishing) == ESP_OK);
+    CHECK(RecordStorageRepairProgressOnOwner(&publishing, second) == ESP_ERR_INVALID_STATE);
+    CHECK(RecordStorageRepairProgressOnOwner(&publishing, first) == ESP_OK);
+    CHECK(RecordStorageRepairProgressOnOwner(&publishing, first) == ESP_OK);
+    CHECK(RecordStorageRepairProgressOnOwner(nullptr, plan) == ESP_ERR_INVALID_STATE);
+    CHECK(RecordStorageRepairProgressOnOwner(&first, published) == ESP_ERR_INVALID_STATE);
+    auto wrong = second; wrong.install_plan_sha256[0] ^= 1;
+    CHECK(RecordStorageRepairProgressOnOwner(&first, wrong) == ESP_ERR_INVALID_STATE);
+    wrong = second; wrong.readback_sha256 = first.readback_sha256;
+    CHECK(RecordStorageRepairProgressOnOwner(&first, wrong) == ESP_ERR_INVALID_STATE);
+    CHECK(RecordStorageRepairProgressOnOwner(&first, second) == ESP_OK);
+    CHECK(RecordStorageRepairProgressOnOwner(&second, published) == ESP_OK);
+    Reboot(); ExpectPreserved();
+    auto rolling = published;
+    rolling.status.phase = StorageRepairPhase::kRollingBack;
+    CHECK(RecordStorageRepairProgressOnOwner(&published, rolling) == ESP_OK);
+    auto restored_first = rolling;
+    restored_first.status.restored = 1;
+    restored_first.readback_sha256.fill(0xc1);
+    CHECK(RecordStorageRepairProgressOnOwner(&rolling, restored_first) == ESP_OK);
+    auto restored_last = restored_first;
+    restored_last.status.restored = 2;
+    restored_last.readback_sha256.fill(0xc2);
+    CHECK(RecordStorageRepairProgressOnOwner(&restored_first, restored_last) == ESP_OK);
+    auto restored = restored_last;
+    restored.status.phase = StorageRepairPhase::kRestored;
+    CHECK(RecordStorageRepairProgressOnOwner(&restored_last, restored) == ESP_OK);
+    CHECK(RecordStorageRepairProgressOnOwner(&restored, published) == ESP_ERR_INVALID_STATE);
+    Reboot(); ExpectPreserved();
+    StorageRepairIntent current;
+    CHECK(ReadStorageRepairIntent(&current) == ESP_OK && current.status.phase == StorageRepairPhase::kRestored);
+    CHECK(current.status.published == 2 && current.status.restored == 2);
+    CHECK(current.readback_sha256 == restored.readback_sha256);
+    for (int reason = 0; reason < 6; ++reason) {
+        Reset(immediate);
+        if (reason == 0) env.recovery_owner = false;
+        if (reason == 1) env.preservation_only = true;
+        if (reason == 2) env.recovery_generation = 2;
+        if (reason == 3) env.allow_lease = false;
+        if (reason == 4) env.data.at("wqn_boot").at("reset_id").bytes[0] ^= 1;
+        if (reason == 5) SetIntent();
+        CHECK(RecordStorageRepairProgressOnOwner(nullptr, plan) == ESP_ERR_INVALID_STATE);
+        CHECK(Calls("open-rw:wqn_boot") == 0 && env.leases == 0);
+    }
+    for (bool advance : {false, true}) for (bool after : {false, true}) {
+        for (const char* fault : {"set:repair_pending", "commit:wqn_boot"}) {
+            Reset(immediate);
+            if (advance) { CHECK(RecordStorageRepairProgressOnOwner(nullptr, plan) == ESP_OK); Reboot(); }
+            Fail(fault, 1, ESP_FAIL, after);
+            const auto* expected = advance ? &plan : nullptr;
+            const auto& desired = advance ? publishing : plan;
+            CHECK(RecordStorageRepairProgressOnOwner(expected, desired) == ESP_FAIL);
+            Reboot();
+            CHECK(ReadStorageRepairIntent(&current) == ESP_OK);
+            if (current.status.phase == StorageRepairPhase::kNone)
+                CHECK(!advance && Boot().action == StorageSchemaBootAction::kReady);
+            else
+                ExpectPreserved();
+            CHECK(RecordStorageRepairProgressOnOwner(expected, desired) == ESP_OK);
+            Reboot(); ExpectPreserved();
+            CHECK(ReadStorageRepairIntent(&current) == ESP_OK && current.status.phase == desired.status.phase);
+            CHECK(env.leases == 0 && env.handles.empty());
+        }
+    }
+    Reset(immediate);
+    Fail("get-data:repair_pending");
+    CHECK(RecordStorageRepairProgressOnOwner(nullptr, plan) == ESP_FAIL);
+    Reboot(); ExpectPreserved();
+    CHECK(RecordStorageRepairProgressOnOwner(nullptr, plan) == ESP_OK);
+    CHECK(Calls("set:repair_pending") == 0);
+}
+
 int main() {
     Run(false); Run(true); Recovery(false); Recovery(true);
+    RepairGuard(false); RepairGuard(true); RepairTransitions(false); RepairTransitions(true);
     std::printf("PASS: boot schema %u checks in %u host scenarios (staged + immediate NVS); not HIL\n",
                 checks, cases);
 }

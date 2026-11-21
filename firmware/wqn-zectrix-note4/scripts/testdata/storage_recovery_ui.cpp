@@ -29,6 +29,7 @@ StorageRecoveryResult result;
 bool operation_pending = false, operation_ready = false, display_pending = false;
 bool warning_presented = false, stale_warning = false, stale_outcome = false;
 bool saw_uncertain = false, saw_diagnostics = false, paused_probe = false;
+bool saw_repair_hold = false, saw_repair_progress = false;
 bool startup_failed = false, export_started = false, export_cancelled = false;
 bool saw_export_identity = false, saw_export_digest = false;
 bool saw_word_outbox = false, saw_note_outbox = false;
@@ -151,7 +152,7 @@ bool ReadStorageRecoveryExportProgress(uint32_t id, uint32_t* bytes) {
     ++export_progress_polls; *bytes = 1024; return true;
 }
 bool SubmitStorageRecoveryInspect(uint32_t* id) {
-    CHECK((scenario < 8 || scenario == 10 || scenario == 11) && !operation_pending); ++inspect_count;
+    CHECK((scenario < 8 || scenario >= 10) && !operation_pending); ++inspect_count;
     operation_pending = true; operation_ready = false;
     result = {}; *id = ++operation_count; result.operation_id = *id;
     result.operation = StorageRecoveryOperation::kInspect; result.error = ESP_OK;
@@ -159,6 +160,14 @@ bool SubmitStorageRecoveryInspect(uint32_t* id) {
     result.snapshot.observed_generation = scenario == 3 ? 4 : 2;
     result.snapshot.reset_policy = scenario == 3 ? StorageRecoveryResetPolicy::kNewerFirmwareRequired
                                                 : StorageRecoveryResetPolicy::kAllowed;
+    if (scenario >= 12) {
+        result.snapshot.observed_generation = kStorageSchemaGeneration;
+        result.snapshot.reset_policy = StorageRecoveryResetPolicy::kUnavailable;
+        result.snapshot.repair = scenario == 12 ?
+            StorageRepairStatus{StorageRepairPhase::kRollingBack, 2, 2, 1} :
+            StorageRepairStatus{StorageRepairPhase::kUnreadable};
+        if (scenario == 13) result.error = result.snapshot.error = ESP_FAIL;
+    }
     return true;
 }
 bool SubmitStorageRecoveryReset(const StorageRecoverySnapshot& expected, uint32_t* id) {
@@ -194,6 +203,15 @@ DisplaySubmission RequestEpdUiRefresh(const UiFrame& input, const std::string& s
     CHECK(signature == FrameSignature(input) && input.prefer_full_refresh);
     CHECK(recovery.TryBegin(now));
     frame = input; outstanding = revision; display_pending = true;
+    if (Contains("有维修待复查") || Contains("维修状态无法读取")) {
+        saw_repair_hold = true;
+        CHECK(scenario >= 12 && Contains("清除本地数据（不可用）"));
+        CHECK(!Contains("重启将继续清除"));
+    }
+    if (Contains("写入 2/2，回滚 1/2 待复查")) {
+        saw_repair_progress = true;
+        CHECK(scenario == 12);
+    }
     if (Contains("导出设备信息")) {
         saw_export_identity = true;
         CHECK(Contains("MAC 20:6e:f1:b4:88:58"));
@@ -324,11 +342,12 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay) {
     return 1;
 }
 int main() {
-    for (scenario = 0; scenario < 12; ++scenario) {
+    for (scenario = 0; scenario < 14; ++scenario) {
         now = 100; sequence = 0; operation_count = inspect_count = reset_count = steps = attempts = 0;
         outstanding = received = 0; frame.lines.clear(); buttons.clear(); results.clear(); waits.clear();
         operation_pending = operation_ready = display_pending = false;
         warning_presented = stale_warning = stale_outcome = saw_uncertain = saw_diagnostics = paused_probe = false;
+        saw_repair_hold = saw_repair_progress = false;
         startup_failed = export_started = export_cancelled = false; export_progress_polls = 0;
         saw_export_identity = saw_export_digest = saw_word_outbox = saw_note_outbox = false;
         review_presented = saw_verification = failed_review = false; plan_id = 0;
@@ -345,6 +364,8 @@ int main() {
             Down, Down, Down, Down, Up, Press, Confirm, Hold, Hold, Confirm, Up, Up, Confirm, Press, Confirm};
         else if (scenario == 11) commands = {Down, Down, Confirm, Press, Confirm, Hold,
             Down, Down, Press, Confirm, Hold, Confirm, Up, Up, Confirm, Press, Confirm};
+        else if (scenario >= 12) commands = {Confirm, Confirm, Down, Down, Down, Confirm, Hold,
+            Up, Up, Confirm, Press, Confirm};
         else if (scenario == 7) commands = {Down, Down, Confirm, Press, Confirm, Hold, Confirm, Up, Confirm, Press, Confirm};
         else commands = {Down, Down, Down, Confirm, Hold, Press, Confirm};
         const unsigned before = restarts;
@@ -357,7 +378,7 @@ int main() {
         CHECK(scenario != 1 || (stale_warning && warning_presented && stale_outcome));
         CHECK(scenario != 2 || (saw_uncertain && stale_outcome));
         CHECK(scenario != 4 || paused_probe);
-        CHECK(scenario < 6 || scenario == 9 || (export_started && export_progress_polls != 0));
+        CHECK(scenario < 6 || scenario == 9 || scenario >= 12 || (export_started && export_progress_polls != 0));
         CHECK(scenario != 7 || export_cancelled);
         CHECK(scenario != 11 || (candidate_presented && saw_candidate));
         CHECK((scenario != 6 && scenario != 8) || (saw_export_identity && saw_export_digest));
@@ -366,6 +387,7 @@ int main() {
         CHECK(scenario != 10 || (inspect_count == 1 && failed_review && review_presented && saw_verification));
         CHECK(scenario != 10 || (saw_word_outbox && saw_note_outbox));
         CHECK(scenario != 5 || (startup_failed && saw_diagnostics && inspect_count == 1));
+        CHECK(scenario < 12 || (saw_repair_hold && (saw_repair_progress == (scenario == 12)) && !warning_presented));
     }
     const auto inspected = inspect_count;
     input_error = ESP_FAIL; CHECK(RunStorageRecoveryUi(ESP_FAIL) == ESP_FAIL);

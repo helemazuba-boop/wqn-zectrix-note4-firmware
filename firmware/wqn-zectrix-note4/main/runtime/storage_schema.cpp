@@ -1,5 +1,6 @@
 #include "runtime/storage_schema.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -11,8 +12,9 @@
 #include "esp_spiffs.h"
 #include "nvs.h"
 #include "nvs_flash.h"
-#include "runtime/sleep_coordinator.h"
 #include "runtime/nvs_typed_value.h"
+#include "runtime/sleep_coordinator.h"
+#include "runtime/storage_evidence.h"
 
 namespace {
 
@@ -21,6 +23,7 @@ constexpr char kSchemaNamespace[] = "wqn_boot";
 constexpr char kGenerationKey[] = "schema_gen";
 constexpr char kResetIdKey[] = "reset_id";
 constexpr char kResetIntentKey[] = "reset_pending";
+constexpr char kRepairIntentKey[] = "repair_pending";
 constexpr char kStoragePartitionLabel[] = "storage";
 constexpr char kStorageBasePath[] = "/storage";
 constexpr size_t kResetIdBytes = 16;
@@ -30,10 +33,16 @@ constexpr std::array<uint8_t, 12> kIntentHeader = {
     'W', 'Q', 'N', 'R', 'S', 'T', 1, 0, 3, 0, 0, 0};
 static_assert(wqn::runtime::kStorageSchemaGeneration == 3);
 using ResetIntent = std::array<uint8_t, kIntentHeader.size() + kResetIdBytes>;
+using wqn::runtime::StorageRepairIntent;
+using wqn::runtime::StorageRepairPhase;
+constexpr std::array<uint8_t, 8> kRepairHeader = {'W', 'Q', 'N', 'R', 'P', 'R', 1, 3};
+constexpr uint8_t kMaxRepairTargets = 16;
+using RepairWire = std::array<uint8_t, kRepairHeader.size() + 4 + 2 * 16 + 3 * 32>;
 
 static_assert(sizeof(kGenerationKey) <= 16, "NVS key must fit ESP-IDF's 15-character limit");
 static_assert(sizeof(kResetIdKey) <= 16, "NVS key must fit ESP-IDF's 15-character limit");
 static_assert(sizeof(kResetIntentKey) <= 16, "NVS key must fit ESP-IDF's 15-character limit");
+static_assert(sizeof(kRepairIntentKey) <= 16, "NVS key must fit ESP-IDF's 15-character limit");
 
 struct NvsHandle {
     ~NvsHandle()
@@ -45,6 +54,114 @@ struct NvsHandle {
 
     nvs_handle_t handle = 0;
 };
+
+template <size_t N>
+bool HasIdentity(const std::array<uint8_t, N>& bytes)
+{
+    return std::any_of(bytes.begin(), bytes.end(), [](uint8_t byte) { return byte != 0; });
+}
+
+bool ValidRepairIntent(const StorageRepairIntent& intent)
+{
+    const auto& status = intent.status;
+    if (!HasIdentity(intent.repair_id) || !HasIdentity(intent.source_manifest_sha256) ||
+        !HasIdentity(intent.install_plan_sha256) || status.targets == 0 ||
+        status.targets > kMaxRepairTargets || status.published > status.targets ||
+        status.restored > status.targets ||
+        HasIdentity(intent.readback_sha256) != (status.published != 0 || status.restored != 0)) {
+        return false;
+    }
+    switch (status.phase) {
+    case StorageRepairPhase::kAuthorized: return status.published == 0 && status.restored == 0;
+    case StorageRepairPhase::kPublishing: return status.restored == 0;
+    case StorageRepairPhase::kPublished:
+        return status.published == status.targets && status.restored == 0;
+    case StorageRepairPhase::kRollingBack: return true;
+    case StorageRepairPhase::kRestored: return status.restored == status.targets;
+    default: return false;
+    }
+}
+
+RepairWire EncodeRepairIntent(const StorageRepairIntent& intent)
+{
+    RepairWire wire{};
+    auto pos = std::copy(kRepairHeader.begin(), kRepairHeader.end(), wire.begin());
+    *pos++ = static_cast<uint8_t>(intent.status.phase);
+    *pos++ = intent.status.targets;
+    *pos++ = intent.status.published;
+    *pos++ = intent.status.restored;
+    const auto append = [&pos](const auto& field) {
+        pos = std::copy(field.begin(), field.end(), pos);
+    };
+    append(intent.repair_id);
+    append(intent.storage_reset_id);
+    append(intent.source_manifest_sha256);
+    append(intent.install_plan_sha256);
+    append(intent.readback_sha256);
+    return wire;
+}
+
+StorageRepairIntent DecodeRepairIntent(const RepairWire& wire)
+{
+    StorageRepairIntent intent;
+    auto pos = wire.begin() + kRepairHeader.size();
+    intent.status.phase = static_cast<StorageRepairPhase>(*pos++);
+    intent.status.targets = *pos++;
+    intent.status.published = *pos++;
+    intent.status.restored = *pos++;
+    const auto take = [&pos](auto& field) {
+        std::copy_n(pos, field.size(), field.begin());
+        pos += field.size();
+    };
+    take(intent.repair_id);
+    take(intent.storage_reset_id);
+    take(intent.source_manifest_sha256);
+    take(intent.install_plan_sha256);
+    take(intent.readback_sha256);
+    return intent;
+}
+
+bool CanAdvanceRepair(const StorageRepairIntent& before, const StorageRepairIntent& after)
+{
+    const auto& old = before.status;
+    const auto& next = after.status;
+    if (before.repair_id != after.repair_id || before.storage_reset_id != after.storage_reset_id ||
+        before.source_manifest_sha256 != after.source_manifest_sha256 ||
+        before.install_plan_sha256 != after.install_plan_sha256 || old.targets != next.targets) {
+        return false;
+    }
+    const bool publish_one = next.phase == StorageRepairPhase::kPublishing &&
+        old.phase == next.phase && next.published == old.published + 1 &&
+        next.restored == old.restored;
+    const bool restore_one = next.phase == StorageRepairPhase::kRollingBack &&
+        old.phase == next.phase && next.restored == old.restored + 1 &&
+        next.published == old.published;
+    if (publish_one || restore_one) return before.readback_sha256 != after.readback_sha256;
+    if (old.published != next.published || old.restored != next.restored ||
+        before.readback_sha256 != after.readback_sha256) return false;
+
+    switch (old.phase) {
+    case StorageRepairPhase::kAuthorized:
+        return next.phase == StorageRepairPhase::kPublishing ||
+            next.phase == StorageRepairPhase::kRollingBack;
+    case StorageRepairPhase::kPublishing:
+        return next.phase == StorageRepairPhase::kPublished ||
+            next.phase == StorageRepairPhase::kRollingBack;
+    case StorageRepairPhase::kPublished:
+        return next.phase == StorageRepairPhase::kRollingBack;
+    case StorageRepairPhase::kRollingBack:
+        return next.phase == StorageRepairPhase::kRestored;
+    default: return false;
+    }
+}
+
+esp_err_t CheckNoRepairIntent()
+{
+    StorageRepairIntent intent;
+    const auto error = wqn::runtime::ReadStorageRepairIntent(&intent);
+    if (error != ESP_OK) return error;
+    return intent.status.phase == StorageRepairPhase::kNone ? ESP_OK : ESP_ERR_INVALID_STATE;
+}
 
 constexpr bool IsCurrentSchema(bool generation_found, uint32_t generation, size_t reset_id_size)
 {
@@ -355,6 +472,93 @@ esp_err_t PerformAuthorizedLocalReset(const ResetId& reset_id)
 
 namespace wqn::runtime {
 
+esp_err_t ReadStorageRepairIntent(StorageRepairIntent* intent)
+{
+    if (intent == nullptr) return ESP_ERR_INVALID_ARG;
+    *intent = {};
+    intent->status.phase = StorageRepairPhase::kUnreadable;
+    NvsHandle nvs;
+    auto error = nvs_open(kSchemaNamespace, NVS_READONLY, &nvs.handle);
+    bool present = false;
+    if (error != ESP_ERR_NVS_NOT_FOUND) {
+        if (error != ESP_OK) return error;
+        error = ReadNvsTypedPresence(nvs.handle, kRepairIntentKey, NVS_TYPE_BLOB, &present);
+        if (error != ESP_OK) return error;
+    }
+    if (!present) {
+        intent->status.phase = StorageRepairPhase::kNone;
+        return ESP_OK;
+    }
+    RepairWire wire{};
+    size_t size = 0;
+    error = nvs_get_blob(nvs.handle, kRepairIntentKey, nullptr, &size);
+    if (error != ESP_OK) return error;
+    if (size != wire.size()) return ESP_ERR_INVALID_STATE;
+    error = nvs_get_blob(nvs.handle, kRepairIntentKey, wire.data(), &size);
+    if (error != ESP_OK) return error;
+    if (size != wire.size() || !std::equal(kRepairHeader.begin(), kRepairHeader.end(), wire.begin()))
+        return ESP_ERR_INVALID_STATE;
+    const auto decoded = DecodeRepairIntent(wire);
+    if (!ValidRepairIntent(decoded)) return ESP_ERR_INVALID_STATE;
+    *intent = decoded;
+    return ESP_OK;
+}
+
+esp_err_t RecordStorageRepairProgressOnOwner(
+    const StorageRepairIntent* expected, const StorageRepairIntent& next)
+{
+    if (!ValidRepairIntent(next) || (expected != nullptr && !ValidRepairIntent(*expected)))
+        return ESP_ERR_INVALID_ARG;
+    const auto desired = EncodeRepairIntent(next);
+    if (expected == nullptr && next.status.phase != StorageRepairPhase::kAuthorized)
+        return ESP_ERR_INVALID_STATE;
+    if (expected != nullptr && EncodeRepairIntent(*expected) != desired &&
+        !CanAdvanceRepair(*expected, next)) return ESP_ERR_INVALID_STATE;
+
+    StorageEvidenceBootContext boot;
+    auto error = ReadStorageEvidenceBootContextOnOwner(&boot);
+    if (error != ESP_OK) return error;
+    if (boot.preservation_only || boot.observed_generation != kStorageSchemaGeneration)
+        return ESP_ERR_INVALID_STATE;
+    SleepLease lease = SleepLease::TryAcquire(
+        SleepBlocker::kStorage, "storage-repair-intent", __FILE__, __LINE__);
+    if (!lease) return ESP_ERR_INVALID_STATE;
+
+    uint32_t generation = 0;
+    bool generation_found = false;
+    ResetId reset_id{};
+    size_t reset_id_size = 0;
+    error = ReadSchemaMarker(&generation, &generation_found, &reset_id, &reset_id_size);
+    if (error != ESP_OK) return error;
+    if (!IsCurrentSchema(generation_found, generation, reset_id_size) ||
+        reset_id != next.storage_reset_id) return ESP_ERR_INVALID_STATE;
+    bool reset_pending = false;
+    error = ReadResetIntent(&reset_pending, &reset_id);
+    if (error != ESP_OK) return error;
+    if (reset_pending) return ESP_ERR_INVALID_STATE;
+
+    StorageRepairIntent current;
+    error = ReadStorageRepairIntent(&current);
+    if (error != ESP_OK) return error;
+    if (EncodeRepairIntent(current) == desired) return ESP_OK;
+    if (expected == nullptr ? current.status.phase != StorageRepairPhase::kNone
+                            : EncodeRepairIntent(current) != EncodeRepairIntent(*expected)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    {
+        NvsHandle nvs;
+        error = nvs_open(kSchemaNamespace, NVS_READWRITE, &nvs.handle);
+        if (error != ESP_OK) return error;
+        error = nvs_set_blob(nvs.handle, kRepairIntentKey, desired.data(), desired.size());
+        if (error != ESP_OK) return error;
+        error = nvs_commit(nvs.handle);
+        if (error != ESP_OK) return error;
+    }
+    error = ReadStorageRepairIntent(&current);
+    if (error != ESP_OK) return error;
+    return EncodeRepairIntent(current) == desired ? ESP_OK : ESP_ERR_INVALID_STATE;
+}
+
 StorageSchemaBootResult EnsureStorageSchema()
 {
     StorageSchemaBootResult boot;
@@ -397,6 +601,13 @@ StorageSchemaBootResult EnsureStorageSchema()
         boot.error = ESP_ERR_INVALID_STATE;
         ESP_LOGE(kTag, "future storage generation=%lu; preserving data",
                  static_cast<unsigned long>(generation));
+        return boot;
+    }
+    const auto repair_result = CheckNoRepairIntent();
+    if (repair_result != ESP_OK) {
+        boot.error = repair_result;
+        ESP_LOGE(kTag, "storage repair intent requires recovery; preserving media: %s",
+                 esp_err_to_name(repair_result));
         return boot;
     }
     bool pending = false;
@@ -488,6 +699,7 @@ esp_err_t InvalidateStorageSchemaForFactoryReset()
     if (!IsCurrentSchema(found, generation, reset_id_size)) {
         return ESP_ERR_INVALID_STATE;
     }
+    ESP_RETURN_ON_ERROR(CheckNoRepairIntent(), kTag, "check repair intent before factory reset");
     bool pending = false;
     ESP_RETURN_ON_ERROR(ReadResetIntent(&pending, &reset_id), kTag, "read existing reset intent");
     if (pending) {
@@ -509,6 +721,18 @@ esp_err_t InspectStorageRecovery(StorageRecoverySnapshot* snapshot)
         snapshot->observed_generation > kStorageSchemaGeneration) {
         snapshot->reset_policy = StorageRecoveryResetPolicy::kNewerFirmwareRequired;
         return ESP_OK;
+    }
+    StorageRepairIntent repair;
+    snapshot->error = ReadStorageRepairIntent(&repair);
+    snapshot->repair = repair.status;
+    if (snapshot->error != ESP_OK) return snapshot->error;
+    if (repair.status.phase != StorageRepairPhase::kNone) {
+        if (!IsCurrentSchema(snapshot->generation_found, snapshot->observed_generation,
+                             snapshot->reset_id_size) || repair.storage_reset_id != snapshot->reset_id) {
+            snapshot->repair = {StorageRepairPhase::kUnreadable};
+            snapshot->error = ESP_ERR_INVALID_STATE;
+        }
+        return snapshot->error;
     }
     bool pending = false;
     snapshot->error = ReadResetIntent(&pending, &snapshot->pending_reset_id);

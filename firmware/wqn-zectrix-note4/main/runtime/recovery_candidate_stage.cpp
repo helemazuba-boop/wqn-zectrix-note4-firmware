@@ -201,14 +201,17 @@ esp_err_t StageRecoveryCandidateOnOwner(const StorageEvidenceIdentity& source_in
         return ESP_ERR_INVALID_ARG;
     auto error = Admit(budget);
     if (error != ESP_OK) return error;
+    StorageRepairIntent repair;
+    error = ReadStorageRepairIntent(&repair);
+    if (error != ESP_OK) return error;
+    if (repair.status.phase != StorageRepairPhase::kNone) return ESP_ERR_INVALID_STATE;
     RecoveryCandidateReceiver receiver;
     error = receiver.Begin(staged.candidate, kValidateOnly, budget);
     if (error != ESP_OK) return error;
 
     const uint8_t slot = active_slot == 0 ? 1 : 0;
-    // Reserved staging files have no authority after reboot. Reclaim only
-    // inactive slots, and keep the previous accepted spool until a new one has
-    // passed readback.
+    // With no repair in progress, reclaim only inactive slots and retain the
+    // previous accepted spool until a new one has passed readback.
     if ((error = Check(budget)) != ESP_OK) return error;
     if ((error = RemoveScratch(kPaths[slot])) != ESP_OK) return error;
     if (active_slot == kNoSlot) {

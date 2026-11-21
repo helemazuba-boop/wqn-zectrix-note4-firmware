@@ -16,6 +16,8 @@ from test_recovery_session_source import session_codecs
 from test_storage_recovery import RTOS
 
 MUTATIONS = {
+    "ignore-repair-hold": ("recovery_candidate_stage.cpp",
+        "if (repair.status.phase != StorageRepairPhase::kNone)", "if (false)"),
     "ignore-readback-digest": ("recovery_candidate_stage.cpp", "if (digest != expected)", "if (digest != expected && false)"),
     "ignore-capacity": ("recovery_candidate_stage.cpp", "if (used > total || bytes > total-used)",
                         "if ((used > total || bytes > total-used) && false)"),

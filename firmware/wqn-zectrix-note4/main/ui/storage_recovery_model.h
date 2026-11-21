@@ -41,6 +41,10 @@ public:
             exported_.source_error == ESP_OK && exported_.transfer_error == ESP_OK &&
             exported_.source_complete && exported_.commit_acknowledged && exported_.logical_manifest_verified;
     }
+    bool CanStageCandidate() const {
+        return CanReceivePlan() &&
+            snapshot_.repair.phase == wqn::runtime::StorageRepairPhase::kNone;
+    }
     const wqn::services::StorageRecoveryPlanSummary& plan() const { return plan_; }
     uint32_t plan_id() const { return plan_id_; }
     uint8_t plan_index() const { return plan_index_; }
@@ -52,6 +56,7 @@ public:
     const wqn::runtime::StorageRecoverySnapshot& snapshot() const { return snapshot_; }
     bool CanReset() const {
         return !preservation_only_ && snapshot_.error == ESP_OK &&
+            snapshot_.repair.phase == wqn::runtime::StorageRepairPhase::kNone &&
             snapshot_.reset_policy == wqn::runtime::StorageRecoveryResetPolicy::kAllowed;
     }
     void Presented(uint64_t version, int64_t now_ms) {
@@ -255,7 +260,8 @@ public:
             } else if (event.button == ButtonId::kUp && CanReceivePlan()) SetPage(Page::kOverview);
             else if (event.button == ButtonId::kConfirm) {
                 if (!CanReceivePlan()) SetPage(Page::kOverview);
-                else if (fresh_confirm) SetPage(page_ == Page::kExportDigest ? Page::kConfirmCandidate : Page::kConfirmPlanReceive);
+                else if (fresh_confirm && page_ != Page::kExportDigest) SetPage(Page::kConfirmPlanReceive);
+                else if (fresh_confirm && CanStageCandidate()) SetPage(Page::kConfirmCandidate);
             }
             return Action::kNone;
         }
