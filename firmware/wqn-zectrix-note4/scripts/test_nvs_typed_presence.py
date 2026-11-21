@@ -16,6 +16,7 @@ import struct
 import nvs_context_native as native
 from test_nvs_context import IDF, IDF_PYTHON
 from test_outbox_forensics import function
+from test_storage_schema import BOOT_REPAIR_CASES, boot_intent_fixture, boot_repair_rows
 
 
 def build(root,path,storage,schema,mutation=None):
@@ -35,8 +36,8 @@ def build(root,path,storage,schema,mutation=None):
                 'overwrite-cursor':('esp_err_t SaveWordSessionCursorNvs(',
                     'runtime::ReadNvsTypedPresence(nvs.handle, key, NVS_TYPE_BLOB, &present)',
                     '(present = false, ESP_OK)'),
-                'hide-boot-intent':('esp_err_t ReadResetIntent(',
-                    'wqn::runtime::ReadNvsTypedPresence(nvs.handle, kResetIntentKey, NVS_TYPE_BLOB, &present)',
+                'hide-boot-intent':('esp_err_t ReadStorageBootIntent(',
+                    'wqn::runtime::ReadNvsTypedPresence(nvs.handle, kBootIntentKey, NVS_TYPE_BLOB, &present)',
                     '(present = false, ESP_OK)'),
                 'drop-legacy-volume':('esp_err_t LoadVolumePercent(',
                     'type == NVS_TYPE_U8','false'),
@@ -62,7 +63,7 @@ def build(root,path,storage,schema,mutation=None):
     fixture=(root/'scripts/testdata/nvs_typed_presence.cpp').read_text()
     for marker,value in {'@@TYPED_HEADER@@':'#include "runtime/nvs_typed_value.h"' if header.exists() else '',
         '@@BUSINESS@@':bodies(business),'@@PUBLIC@@':bodies(public),
-        '@@BOOT@@':'\n'.join(function(boot,signature) for signature in ['esp_err_t ReadSchemaMarker(','esp_err_t ReadResetIntent('])}.items():
+        '@@BOOT@@':boot_intent_fixture(boot)}.items():
         if fixture.count(marker)!=1:raise RuntimeError('typed NVS fixture boundary drift')
         fixture=fixture.replace(marker,value)
     unit=path/'fixture.cpp';unit.write_text(fixture);binary=path/'test'
@@ -98,9 +99,9 @@ def main():
             ('audio','namespace','',''),('output_volume','data','u8','37')]
         failed=checks=0;results=[]
         for label in ['wrong','valid','legacy','absent','boot-wrong','boot-id-wrong','boot-valid','volume-i32',
-            'volume-low','volume-high','cursor-size','blob-empty','string-embedded-nul','string-empty-sdk']:
+            'volume-low','volume-high','cursor-size','blob-empty','string-embedded-nul','string-empty-sdk',*BOOT_REPAIR_CASES]:
             case=[]
-            for row in rows:
+            for row in boot_repair_rows(label, rows):
                 key,kind,encoding,value=row
                 if label=='absent' and kind!='namespace' and key!='key':continue
                 if label=='wrong' and kind=='data' and key not in ['schema_gen','reset_id','reset_pending']:

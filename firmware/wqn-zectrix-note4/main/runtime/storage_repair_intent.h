@@ -37,14 +37,17 @@ struct StorageRepairIntent {
     std::array<uint8_t, 32> readback_sha256{};
 };
 
-// Metadata only. An absent key returns kNone. An unreadable key fails closed.
+// Metadata only. A valid factory-reset intent or an absent intent returns
+// kNone. Unknown, unreadable or conflicting records fail closed.
 esp_err_t ReadStorageRepairIntent(StorageRepairIntent* intent);
 
 // Only the recovery storage owner may record a separately confirmed write
 // plan (expected == nullptr) or advance its durable checkpoint. Publication
 // requires kPublishing to be persisted first. Advance each target only after
 // its write, sync and readback. A failed NVS call may have persisted the update.
-// Terminal records remain present until a separate verified finalization.
+// Reset and repair use mutually exclusive records in the existing boot key so
+// that a reset-only firmware refuses the repair blob. Terminal records remain
+// present until a separate verified finalization.
 esp_err_t RecordStorageRepairProgressOnOwner(
     const StorageRepairIntent* expected, const StorageRepairIntent& next);
 

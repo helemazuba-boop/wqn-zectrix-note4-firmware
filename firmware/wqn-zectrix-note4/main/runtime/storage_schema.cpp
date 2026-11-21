@@ -22,8 +22,10 @@ constexpr char kTag[] = "storage_schema";
 constexpr char kSchemaNamespace[] = "wqn_boot";
 constexpr char kGenerationKey[] = "schema_gen";
 constexpr char kResetIdKey[] = "reset_id";
-constexpr char kResetIntentKey[] = "reset_pending";
-constexpr char kRepairIntentKey[] = "repair_pending";
+// The fixed recovery baseline recognizes this key and refuses unknown blobs.
+// Keep reset and repair mutually exclusive with a single NVS commit point.
+constexpr char kBootIntentKey[] = "reset_pending";
+constexpr char kLegacyRepairIntentKey[] = "repair_pending";
 constexpr char kStoragePartitionLabel[] = "storage";
 constexpr char kStorageBasePath[] = "/storage";
 constexpr size_t kResetIdBytes = 16;
@@ -41,8 +43,9 @@ using RepairWire = std::array<uint8_t, kRepairHeader.size() + 4 + 2 * 16 + 3 * 3
 
 static_assert(sizeof(kGenerationKey) <= 16, "NVS key must fit ESP-IDF's 15-character limit");
 static_assert(sizeof(kResetIdKey) <= 16, "NVS key must fit ESP-IDF's 15-character limit");
-static_assert(sizeof(kResetIntentKey) <= 16, "NVS key must fit ESP-IDF's 15-character limit");
-static_assert(sizeof(kRepairIntentKey) <= 16, "NVS key must fit ESP-IDF's 15-character limit");
+static_assert(sizeof(kBootIntentKey) <= 16, "NVS key must fit ESP-IDF's 15-character limit");
+static_assert(sizeof(kLegacyRepairIntentKey) <= 16, "NVS key must fit ESP-IDF's 15-character limit");
+static_assert(ResetIntent{}.size() != RepairWire{}.size());
 
 struct NvsHandle {
     ~NvsHandle()
@@ -155,14 +158,6 @@ bool CanAdvanceRepair(const StorageRepairIntent& before, const StorageRepairInte
     }
 }
 
-esp_err_t CheckNoRepairIntent()
-{
-    StorageRepairIntent intent;
-    const auto error = wqn::runtime::ReadStorageRepairIntent(&intent);
-    if (error != ESP_OK) return error;
-    return intent.status.phase == StorageRepairPhase::kNone ? ESP_OK : ESP_ERR_INVALID_STATE;
-}
-
 constexpr bool IsCurrentSchema(bool generation_found, uint32_t generation, size_t reset_id_size)
 {
     return generation_found &&
@@ -260,36 +255,54 @@ esp_err_t CommitSchemaMarker(const std::array<uint8_t, kResetIdBytes>& reset_id)
     return nvs_commit(nvs.handle);
 }
 
-esp_err_t ReadResetIntent(bool* found, ResetId* reset_id)
+struct StorageBootIntent {
+    ResetId reset_id{};
+    StorageRepairIntent repair;
+    bool reset_pending = false;
+    bool legacy_repair = false;
+};
+
+esp_err_t ReadStorageBootIntent(StorageBootIntent* intent)
 {
-    *found = false;
+    *intent = {};
     NvsHandle nvs;
-    esp_err_t result = nvs_open(kSchemaNamespace, NVS_READONLY, &nvs.handle);
-    if (result == ESP_ERR_NVS_NOT_FOUND) {
-        return ESP_OK;
-    }
-    ESP_RETURN_ON_ERROR(result, kTag, "open reset intent");
+    const auto opened = nvs_open(kSchemaNamespace, NVS_READONLY, &nvs.handle);
+    if (opened == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
+    ESP_RETURN_ON_ERROR(opened, kTag, "open boot intent");
     bool present = false;
     ESP_RETURN_ON_ERROR(
-        wqn::runtime::ReadNvsTypedPresence(nvs.handle, kResetIntentKey, NVS_TYPE_BLOB, &present),
-        kTag, "check reset intent type");
-    if (!present) return ESP_OK;
-    size_t size = 0;
-    result = nvs_get_blob(nvs.handle, kResetIntentKey, nullptr, &size);
-    ESP_RETURN_ON_ERROR(result, kTag, "read reset intent size");
-    if (size != sizeof(ResetIntent)) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    ResetIntent intent = {};
+        wqn::runtime::ReadNvsTypedPresence(nvs.handle, kBootIntentKey, NVS_TYPE_BLOB, &present),
+        kTag, "check boot intent type");
+    bool legacy = false;
     ESP_RETURN_ON_ERROR(
-        nvs_get_blob(nvs.handle, kResetIntentKey, intent.data(), &size),
-        kTag, "read reset intent");
-    if (size != intent.size() ||
-        std::memcmp(intent.data(), kIntentHeader.data(), kIntentHeader.size()) != 0) {
-        return ESP_ERR_INVALID_STATE;
+        wqn::runtime::ReadNvsTypedPresence(nvs.handle, kLegacyRepairIntentKey, NVS_TYPE_BLOB, &legacy),
+        kTag, "check legacy repair intent type");
+    if (present && legacy) return ESP_ERR_INVALID_STATE;
+    if (!present && !legacy) return ESP_OK;
+    const char* key = legacy ? kLegacyRepairIntentKey : kBootIntentKey;
+    size_t size = 0;
+    ESP_RETURN_ON_ERROR(nvs_get_blob(nvs.handle, key, nullptr, &size), kTag, "read boot intent size");
+    if (!legacy && size == ResetIntent{}.size()) {
+        ResetIntent wire{};
+        ESP_RETURN_ON_ERROR(nvs_get_blob(nvs.handle, key, wire.data(), &size), kTag, "read reset intent");
+        if (size != wire.size() || !std::equal(kIntentHeader.begin(), kIntentHeader.end(), wire.begin()))
+            return ESP_ERR_INVALID_STATE;
+        std::copy_n(wire.begin() + kIntentHeader.size(), kResetIdBytes, intent->reset_id.begin());
+        intent->reset_pending = true;
+        return ESP_OK;
     }
-    std::memcpy(reset_id->data(), intent.data() + kIntentHeader.size(), reset_id->size());
-    *found = true;
+
+    RepairWire wire{};
+    if (size != wire.size()) return ESP_ERR_INVALID_STATE;
+    ESP_RETURN_ON_ERROR(nvs_get_blob(nvs.handle, key, wire.data(), &size), kTag, "read repair intent");
+    if (size != wire.size() || !std::equal(kRepairHeader.begin(), kRepairHeader.end(), wire.begin()))
+        return ESP_ERR_INVALID_STATE;
+    const auto decoded = DecodeRepairIntent(wire);
+    if (!ValidRepairIntent(decoded)) return ESP_ERR_INVALID_STATE;
+    intent->repair = decoded;
+    // Checkpoints produced with the early key lack the rollback interlock.
+    // Preserve them for inspection and require independent reconciliation.
+    intent->legacy_repair = legacy;
     return ESP_OK;
 }
 
@@ -303,7 +316,7 @@ esp_err_t CommitResetIntent(const ResetId& reset_id)
         nvs_open(kSchemaNamespace, NVS_READWRITE, &nvs.handle),
         kTag, "open reset intent for commit");
     ESP_RETURN_ON_ERROR(
-        nvs_set_blob(nvs.handle, kResetIntentKey, intent.data(), intent.size()),
+        nvs_set_blob(nvs.handle, kBootIntentKey, intent.data(), intent.size()),
         kTag, "stage reset intent");
     return nvs_commit(nvs.handle);
 }
@@ -315,7 +328,7 @@ esp_err_t ClearResetIntent()
         nvs_open(kSchemaNamespace, NVS_READWRITE, &nvs.handle),
         kTag, "open completed reset intent");
     ESP_RETURN_ON_ERROR(
-        nvs_erase_key(nvs.handle, kResetIntentKey), kTag, "clear completed reset intent");
+        nvs_erase_key(nvs.handle, kBootIntentKey), kTag, "clear completed reset intent");
     return nvs_commit(nvs.handle);
 }
 
@@ -475,33 +488,11 @@ namespace wqn::runtime {
 esp_err_t ReadStorageRepairIntent(StorageRepairIntent* intent)
 {
     if (intent == nullptr) return ESP_ERR_INVALID_ARG;
-    *intent = {};
-    intent->status.phase = StorageRepairPhase::kUnreadable;
-    NvsHandle nvs;
-    auto error = nvs_open(kSchemaNamespace, NVS_READONLY, &nvs.handle);
-    bool present = false;
-    if (error != ESP_ERR_NVS_NOT_FOUND) {
-        if (error != ESP_OK) return error;
-        error = ReadNvsTypedPresence(nvs.handle, kRepairIntentKey, NVS_TYPE_BLOB, &present);
-        if (error != ESP_OK) return error;
-    }
-    if (!present) {
-        intent->status.phase = StorageRepairPhase::kNone;
-        return ESP_OK;
-    }
-    RepairWire wire{};
-    size_t size = 0;
-    error = nvs_get_blob(nvs.handle, kRepairIntentKey, nullptr, &size);
-    if (error != ESP_OK) return error;
-    if (size != wire.size()) return ESP_ERR_INVALID_STATE;
-    error = nvs_get_blob(nvs.handle, kRepairIntentKey, wire.data(), &size);
-    if (error != ESP_OK) return error;
-    if (size != wire.size() || !std::equal(kRepairHeader.begin(), kRepairHeader.end(), wire.begin()))
-        return ESP_ERR_INVALID_STATE;
-    const auto decoded = DecodeRepairIntent(wire);
-    if (!ValidRepairIntent(decoded)) return ESP_ERR_INVALID_STATE;
-    *intent = decoded;
-    return ESP_OK;
+    StorageBootIntent pending;
+    const auto error = ReadStorageBootIntent(&pending);
+    *intent = pending.repair;
+    if (error != ESP_OK) intent->status.phase = StorageRepairPhase::kUnreadable;
+    return error;
 }
 
 esp_err_t RecordStorageRepairProgressOnOwner(
@@ -532,31 +523,29 @@ esp_err_t RecordStorageRepairProgressOnOwner(
     if (error != ESP_OK) return error;
     if (!IsCurrentSchema(generation_found, generation, reset_id_size) ||
         reset_id != next.storage_reset_id) return ESP_ERR_INVALID_STATE;
-    bool reset_pending = false;
-    error = ReadResetIntent(&reset_pending, &reset_id);
+    StorageBootIntent current;
+    error = ReadStorageBootIntent(&current);
     if (error != ESP_OK) return error;
-    if (reset_pending) return ESP_ERR_INVALID_STATE;
-
-    StorageRepairIntent current;
-    error = ReadStorageRepairIntent(&current);
-    if (error != ESP_OK) return error;
-    if (EncodeRepairIntent(current) == desired) return ESP_OK;
-    if (expected == nullptr ? current.status.phase != StorageRepairPhase::kNone
-                            : EncodeRepairIntent(current) != EncodeRepairIntent(*expected)) {
+    if (current.reset_pending || current.legacy_repair) return ESP_ERR_INVALID_STATE;
+    const auto readback = EncodeRepairIntent(current.repair);
+    if (readback == desired) return ESP_OK;
+    if (expected == nullptr ? current.repair.status.phase != StorageRepairPhase::kNone
+                            : readback != EncodeRepairIntent(*expected)) {
         return ESP_ERR_INVALID_STATE;
     }
     {
         NvsHandle nvs;
         error = nvs_open(kSchemaNamespace, NVS_READWRITE, &nvs.handle);
         if (error != ESP_OK) return error;
-        error = nvs_set_blob(nvs.handle, kRepairIntentKey, desired.data(), desired.size());
+        error = nvs_set_blob(nvs.handle, kBootIntentKey, desired.data(), desired.size());
         if (error != ESP_OK) return error;
         error = nvs_commit(nvs.handle);
         if (error != ESP_OK) return error;
     }
-    error = ReadStorageRepairIntent(&current);
+    error = ReadStorageBootIntent(&current);
     if (error != ESP_OK) return error;
-    return EncodeRepairIntent(current) == desired ? ESP_OK : ESP_ERR_INVALID_STATE;
+    return !current.legacy_repair && EncodeRepairIntent(current.repair) == desired ?
+        ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
 StorageSchemaBootResult EnsureStorageSchema()
@@ -603,22 +592,16 @@ StorageSchemaBootResult EnsureStorageSchema()
                  static_cast<unsigned long>(generation));
         return boot;
     }
-    const auto repair_result = CheckNoRepairIntent();
-    if (repair_result != ESP_OK) {
-        boot.error = repair_result;
-        ESP_LOGE(kTag, "storage repair intent requires recovery; preserving media: %s",
-                 esp_err_to_name(repair_result));
+    StorageBootIntent intent;
+    const auto intent_result = ReadStorageBootIntent(&intent);
+    if (intent_result != ESP_OK || intent.repair.status.phase != StorageRepairPhase::kNone) {
+        boot.error = intent_result != ESP_OK ? intent_result : ESP_ERR_INVALID_STATE;
+        ESP_LOGE(kTag, "storage boot intent requires recovery; preserving media: %s",
+                 esp_err_to_name(boot.error));
         return boot;
     }
-    bool pending = false;
-    ResetId pending_id = {};
-    const esp_err_t intent_result = ReadResetIntent(&pending, &pending_id);
-    if (intent_result != ESP_OK) {
-        boot.error = intent_result;
-        ESP_LOGE(kTag, "storage reset intent unreadable; preserving data: %s",
-                 esp_err_to_name(intent_result));
-        return boot;
-    }
+    const bool pending = intent.reset_pending;
+    auto& pending_id = intent.reset_id;
 
     if (!pending && IsCurrentSchema(generation_found, generation, reset_id_size)) {
         const esp_err_t spiffs_result = ValidateStorageSpiffs();
@@ -699,10 +682,10 @@ esp_err_t InvalidateStorageSchemaForFactoryReset()
     if (!IsCurrentSchema(found, generation, reset_id_size)) {
         return ESP_ERR_INVALID_STATE;
     }
-    ESP_RETURN_ON_ERROR(CheckNoRepairIntent(), kTag, "check repair intent before factory reset");
-    bool pending = false;
-    ESP_RETURN_ON_ERROR(ReadResetIntent(&pending, &reset_id), kTag, "read existing reset intent");
-    if (pending) {
+    StorageBootIntent intent;
+    ESP_RETURN_ON_ERROR(ReadStorageBootIntent(&intent), kTag, "read intent before factory reset");
+    if (intent.repair.status.phase != StorageRepairPhase::kNone) return ESP_ERR_INVALID_STATE;
+    if (intent.reset_pending) {
         return ESP_OK;
     }
     esp_fill_random(reset_id.data(), reset_id.size());
@@ -722,10 +705,14 @@ esp_err_t InspectStorageRecovery(StorageRecoverySnapshot* snapshot)
         snapshot->reset_policy = StorageRecoveryResetPolicy::kNewerFirmwareRequired;
         return ESP_OK;
     }
-    StorageRepairIntent repair;
-    snapshot->error = ReadStorageRepairIntent(&repair);
+    StorageBootIntent intent;
+    snapshot->error = ReadStorageBootIntent(&intent);
+    if (snapshot->error != ESP_OK) {
+        snapshot->repair.phase = StorageRepairPhase::kUnreadable;
+        return snapshot->error;
+    }
+    const auto& repair = intent.repair;
     snapshot->repair = repair.status;
-    if (snapshot->error != ESP_OK) return snapshot->error;
     if (repair.status.phase != StorageRepairPhase::kNone) {
         if (!IsCurrentSchema(snapshot->generation_found, snapshot->observed_generation,
                              snapshot->reset_id_size) || repair.storage_reset_id != snapshot->reset_id) {
@@ -734,11 +721,9 @@ esp_err_t InspectStorageRecovery(StorageRecoverySnapshot* snapshot)
         }
         return snapshot->error;
     }
-    bool pending = false;
-    snapshot->error = ReadResetIntent(&pending, &snapshot->pending_reset_id);
-    if (snapshot->error != ESP_OK) return snapshot->error;
-    snapshot->reset_policy = pending ? StorageRecoveryResetPolicy::kAlreadyPending
-                                     : StorageRecoveryResetPolicy::kAllowed;
+    snapshot->pending_reset_id = intent.reset_id;
+    snapshot->reset_policy = intent.reset_pending ? StorageRecoveryResetPolicy::kAlreadyPending
+                                                  : StorageRecoveryResetPolicy::kAllowed;
     return ESP_OK;
 }
 

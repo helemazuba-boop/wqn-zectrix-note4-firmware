@@ -98,14 +98,46 @@ public:
 }
 '''
 
+def boot_intent_fixture(source):
+    """Compile the current typed entry and codecs in both SDK NVS harnesses."""
+    from test_outbox_forensics import function
+
+    declarations = source[source.index('constexpr char kSchemaNamespace[]'):
+                          source.index('static_assert(sizeof(kGenerationKey)')]
+    return '\n'.join((declarations,
+        'template <size_t N>\n' + function(source, 'bool HasIdentity('),
+        function(source, 'bool ValidRepairIntent('),
+        function(source, 'StorageRepairIntent DecodeRepairIntent('),
+        function(source, 'struct StorageBootIntent {') + ';',
+        function(source, 'esp_err_t ReadSchemaMarker('),
+        function(source, 'esp_err_t ReadStorageBootIntent('),
+    ))
+
+BOOT_REPAIR_CASES = ('boot-repair', 'boot-repair-short', 'boot-repair-legacy', 'boot-repair-conflict')
+
+
+def boot_repair_rows(label, rows):
+    if label not in BOOT_REPAIR_CASES:
+        return rows
+    record = b'WQNRPR\x01\x03\x01\x02\0\0' + b'\x16'*16 + b'\x11'*16 + b'\x32'*32 + b'\x53'*32 + bytes(32)
+    if label == 'boot-repair-short':
+        record = record[:-1]
+    key = 'repair_pending' if label in ('boot-repair-legacy', 'boot-repair-conflict') else 'reset_pending'
+    index = next(i for i, row in enumerate(rows) if row[0]=='reset_pending')
+    end = index+1 if label=='boot-repair-conflict' else index
+    return rows[:end] + [(key, 'data', 'hex2bin', record.hex())] + rows[index+1:]
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path)
+    parser.add_argument('--rollback-source', type=Path,
+                        help='Compile a pinned older schema implementation against the same simulated media.')
     parser.add_argument('--mutation', choices=('accept-stale-schema',
                                               'ignore-reset-error', 'auto-format',
                                               'ignore-intent', 'allow-future-reset',
-                                              'nonempty-is-fresh', 'drop-intent-early', 'ignore-repair-hold'))
+                                              'nonempty-is-fresh', 'drop-intent-early', 'ignore-repair-hold',
+                                              'write-private-repair-key'))
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     source = args.source or root / 'main/runtime/storage_schema.cpp'
@@ -123,8 +155,12 @@ def main():
         'allow-future-reset': (
             'if (generation_found && generation > kStorageSchemaGeneration)', 'if (false)'),
         'nonempty-is-fresh': ('if (bytes[i] != 0xff)', 'if (false)'),
-        'ignore-repair-hold': ('const auto repair_result = CheckNoRepairIntent();',
-                               'const auto repair_result = ESP_OK;'),
+        'ignore-repair-hold': (
+            'if (intent_result != ESP_OK || intent.repair.status.phase != StorageRepairPhase::kNone)',
+            'if (intent_result != ESP_OK)'),
+        'write-private-repair-key': (
+            'nvs_set_blob(nvs.handle, kBootIntentKey, desired.data(), desired.size())',
+            'nvs_set_blob(nvs.handle, kLegacyRepairIntentKey, desired.data(), desired.size())'),
         'drop-intent-early': (
             'ESP_RETURN_ON_ERROR(ClearBusinessNvs(), kTag, "clear authorized NVS data");',
             'ESP_RETURN_ON_ERROR(ClearResetIntent(), kTag, "incorrect early clear");\n'
@@ -152,12 +188,24 @@ def main():
         if args.mutation:
             production = directory / 'storage_schema.cpp'
             production.write_text(body)
+        rollback = []
+        if args.rollback_source:
+            older = args.rollback_source.read_text()
+            for name in ('EnsureStorageSchema', 'InspectStorageRecovery',
+                         'AuthorizeStorageRecoveryReset', 'InvalidateStorageSchemaForFactoryReset',
+                         'ReadStorageRepairIntent', 'RecordStorageRepairProgressOnOwner'):
+                older = older.replace(name + '(', 'Rollback' + name + '(')
+            rollback_source = directory / 'rollback_schema.cpp'
+            rollback_source.write_text('#include "runtime/storage_schema.h"\n'
+                'namespace wqn::runtime { esp_err_t RollbackReadStorageRepairIntent(StorageRepairIntent*); }\n'
+                + older)
+            rollback = ['-DWQN_TEST_ROLLBACK', str(rollback_source)]
         binary = directory / 'schema'
         subprocess.run([
             compiler, '-std=c++17', '-Wall', '-Wextra', '-Werror',
             '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-fno-pie', '-no-pie',
             '-I', str(directory), '-I', str(root / 'main'),
-            str(root / 'scripts/testdata/storage_schema.cpp'), str(production),
+            str(root / 'scripts/testdata/storage_schema.cpp'), str(production), *rollback,
             '-o', str(binary)], check=True, timeout=30)
         return subprocess.run([str(binary)], timeout=15).returncode
 

@@ -14,6 +14,7 @@
 #include "nvs_storage.hpp"
 #include "esp_log.h"
 #include "storage.h"
+#include "runtime/storage_schema.h"
 @@TYPED_HEADER@@
 
 namespace {
@@ -122,15 +123,15 @@ constexpr const char* kVolumeNvsKey="output_volume";
 namespace boot {
 using business::NvsHandle;
 [[maybe_unused]] constexpr const char* kTag="typed-boot-test";
-constexpr const char* kSchemaNamespace="wqn_boot";
-constexpr const char* kGenerationKey="schema_gen";
-constexpr const char* kResetIdKey="reset_id";
-constexpr const char* kResetIntentKey="reset_pending";
-constexpr size_t kResetIdBytes=16;
-using ResetId=std::array<uint8_t,kResetIdBytes>;
-constexpr std::array<uint8_t,12> kIntentHeader={'W','Q','N','R','S','T',1,0,3,0,0,0};
-using ResetIntent=std::array<uint8_t,kIntentHeader.size()+kResetIdBytes>;
 @@BOOT@@
+
+esp_err_t ReadResetIntent(bool* found, ResetId* id) {
+    StorageBootIntent pending;
+    const auto error = ReadStorageBootIntent(&pending);
+    *found = pending.reset_pending;
+    *id = pending.reset_id;
+    return error;
+}
 }
 
 int main(int argc,char** argv) {
@@ -211,6 +212,20 @@ int main(int argc,char** argv) {
             if(std::strcmp(key,"reset_pending")==0)check(boot::ReadResetIntent(&found,&id)==ESP_FAIL,"reset intent lookup error propagates");
             else check(boot::ReadSchemaMarker(&generation,&found,&id,&size)==ESP_FAIL,"boot marker lookup error propagates");
         }
+    } else if(kind=="boot-repair" || kind=="boot-repair-legacy"){
+        reset();boot::StorageBootIntent pending;
+        check(boot::ReadStorageBootIntent(&pending)==ESP_OK && !pending.reset_pending &&
+            pending.repair.status.phase==wqn::runtime::StorageRepairPhase::kAuthorized &&
+            pending.repair.status.targets==2 && pending.repair.storage_reset_id[0]==0x11 &&
+            pending.legacy_repair==(kind=="boot-repair-legacy"), "repair blob cannot authorize a reset");
+        reset();
+        disappeared=kind=="boot-repair-legacy"?"repair_pending":"reset_pending";
+        check(boot::ReadStorageBootIntent(&pending)==ESP_ERR_NVS_NOT_FOUND && !pending.reset_pending,
+            "repair disappearance fails closed");
+    } else if(kind=="boot-repair-short" || kind=="boot-repair-conflict"){
+        reset();boot::StorageBootIntent pending;
+        check(boot::ReadStorageBootIntent(&pending)==ESP_ERR_INVALID_STATE && !pending.reset_pending,
+            "unknown or conflicting boot intents cannot authorize a reset");
     } else if(kind=="volume-i32"){
         reset();int percent=-1;check(wqn::LoadVolumePercent(&percent)==ESP_OK && percent==73,"current i32 volume format");
     } else if(kind=="volume-low" || kind=="volume-high"){
