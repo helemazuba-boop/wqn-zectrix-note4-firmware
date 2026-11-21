@@ -129,13 +129,19 @@ bool PinEquals(string_view raw,const std::array<uint8_t,32>& pin)
 
 bool IsObject(string_view raw) { return !raw.empty() && raw.front()=='{'; }
 
-bool File(string_view raw,RecoveryCandidateRole role,RecoveryCandidateFile* file)
+bool File(string_view raw,RecoveryCandidateRole role,uint8_t slot,RecoveryCandidateFile* file)
 {
     string_view bytes,sha;
     file->role=role;
+    file->checkpoint=slot;
     return Object(raw,{{"bytes",&bytes},{"sha256",&sha}}) &&
         Unsigned(bytes,&file->bytes) && file->bytes!=0 && Pin(sha,&file->sha256);
 }
+
+constexpr std::array<string_view,kRecoveryCandidateReviewSessions> kCheckpointNames{
+    "checkpoint-00.v1","checkpoint-01.v1","checkpoint-02.v1","checkpoint-03.v1",
+    "checkpoint-04.v1","checkpoint-05.v1","checkpoint-06.v1",
+};
 
 bool Counts(string_view raw,size_t pending,size_t acknowledged,size_t suspended,size_t records)
 {
@@ -194,8 +200,11 @@ esp_err_t Ids(string_view raw,size_t count,const RecoveryCandidateBudget& budget
 }
 } // namespace
 
-esp_err_t RecoveryCandidateMetadata::ReadManifest(string_view raw,RecoveryJournalDomain domain)
+esp_err_t RecoveryCandidateMetadata::ReadManifest(string_view raw,RecoveryJournalDomain domain,
+    RecoveryCandidateReviewSlot slot)
 {
+    if (!slot.Valid() || (slot.count>1 && domain!=RecoveryJournalDomain::kWord)) return ESP_ERR_INVALID_ARG;
+    slot_=slot;
     // Bundle-level host attestations are informational. The original binds
     // below through its independently observed paths, hashes and size.
     string_view format,kind,files,proposals,ready,authority,retained,nvs,source,evidence,plan,build,blockers,scope;
@@ -216,11 +225,19 @@ esp_err_t RecoveryCandidateMetadata::ReadManifest(string_view raw,RecoveryJourna
         blockers.front()!='[' || Plain(scope).empty() || !Unsigned(proposals,&count) || count==0 ||
         count>(word ? kWordObservationOutboxCapacity : kNoteObservationOutboxCapacity))
         return ESP_ERR_INVALID_RESPONSE;
-    string_view proof,journal,checkpoint;
-    if (!Object(files,{{"proof.json",&proof},{"journal.v1",&journal},{"checkpoint-00.v1",&checkpoint}}) ||
-        !File(proof,RecoveryCandidateRole::kProof,&files_[0]) ||
-        !File(journal,RecoveryCandidateRole::kJournal,&files_[1]) ||
-        !File(checkpoint,RecoveryCandidateRole::kCheckpoint,&files_[2])) return ESP_ERR_INVALID_RESPONSE;
+    string_view proof,journal;
+    std::array<string_view,kRecoveryCandidateReviewSessions> checkpoints{};
+    if (!Object(files,{{"proof.json",&proof},{"journal.v1",&journal},
+            {kCheckpointNames[0],&checkpoints[0]}, {kCheckpointNames[1],&checkpoints[1],true},
+            {kCheckpointNames[2],&checkpoints[2],true}, {kCheckpointNames[3],&checkpoints[3],true},
+            {kCheckpointNames[4],&checkpoints[4],true}, {kCheckpointNames[5],&checkpoints[5],true},
+            {kCheckpointNames[6],&checkpoints[6],true}}) ||
+        !File(proof,RecoveryCandidateRole::kProof,0,&files_[0]) ||
+        !File(journal,RecoveryCandidateRole::kJournal,0,&files_[1])) return ESP_ERR_INVALID_RESPONSE;
+    for (uint8_t i=0;i<checkpoints.size();++i) {
+        if (i<slot.count ? !File(checkpoints[i],RecoveryCandidateRole::kCheckpoint,i,&files_[i+2]) :
+            !checkpoints[i].empty()) return ESP_ERR_INVALID_RESPONSE;
+    }
     proposals_=static_cast<size_t>(count);
     return ESP_OK;
 }
@@ -237,15 +254,22 @@ esp_err_t RecoveryCandidateMetadata::ReadProof(string_view raw,const RecoveryNat
         sessions.front()!='[' || proposals_>original.journal.summary().pending)
         return ESP_ERR_INVALID_RESPONSE;
     sessions.remove_prefix(1);
-    const auto entry=Take(sessions);
+    string_view entry;
+    for (uint8_t i=0;i<slot_.count;++i) {
+        const auto row=Take(sessions);
+        if (!IsObject(row) || sessions.empty() || sessions.front()!=(i+1==slot_.count ? ']' : ','))
+            return ESP_ERR_INVALID_RESPONSE;
+        sessions.remove_prefix(1);
+        if (i==slot_.index) entry=row;
+    }
     string_view source_session,session_sha,checkpoint,ids,native,nvs;
-    if (sessions!="]" || !Object(entry,{{"source_session",&source_session},{"source_session_sha256",&session_sha},
+    if (!Object(entry,{{"source_session",&source_session},{"source_session_sha256",&session_sha},
             {"candidate_session",&checkpoint},{"request_ids",&ids},{"native",&native},{"nvs_session_context",&nvs,true}}) ||
         Plain(source_session)!=saved.basename.data() || !PinEquals(session_sha,saved.sha256) ||
-        Plain(checkpoint)!="checkpoint-00.v1" || (with_nvs_ ? !Nvs(nvs,original,session) : !nvs.empty()))
+        Plain(checkpoint)!=kCheckpointNames[slot_.index] || (with_nvs_ ? !Nvs(nvs,original,session) : !nvs.empty()))
         return ESP_ERR_INVALID_RESPONSE;
     string_view id,mode,total,matching,prefix,position,next,reload,invariant,before,after,pause,checkpoint_pause;
-    uint64_t found=0;
+    uint64_t found=0, selected=0;
     const auto& rows=original.journal.summary();
     if (!Object(native,{{"session_id",&id},{"mode",&mode},{"proposals",&total},{"matching_proposals",&matching},
             {"prefix_bytes",&prefix},{"position",&position},{"checkpoint_next_sequence",&next},
@@ -253,7 +277,7 @@ esp_err_t RecoveryCandidateMetadata::ReadProof(string_view raw,const RecoveryNat
             {"candidate",&after},{"pause_overlay_applied",&pause,true},{"checkpoint_paused",&checkpoint_pause,true}}) ||
         Plain(id)!=session || reload!="true" || invariant!="true" ||
         !Unsigned(mode,&found) || found!=original.session_mode ||
-        !Unsigned(total,&found) || found!=proposals_ || !Unsigned(matching,&found) || found!=proposals_ ||
+        !Unsigned(total,&found) || found!=proposals_ || !Unsigned(matching,&selected) || selected==0 || selected>proposals_ ||
         !Unsigned(prefix,&found) || found!=journal.size ||
         !Unsigned(next,&next_sequence_) || !Unsigned(position,&position_) ||
         !Counts(before,rows.pending,rows.acknowledged,rows.suspended,rows.records) ||
@@ -262,19 +286,21 @@ esp_err_t RecoveryCandidateMetadata::ReadProof(string_view raw,const RecoveryNat
     const bool has_overlay=with_nvs_ && original.word_context.overlay_present;
     if (has_overlay ? (pause!="true" || checkpoint_pause!=(original.word_context.paused ? "true" : "false"))
         : (!pause.empty() || !checkpoint_pause.empty())) return ESP_ERR_INVALID_RESPONSE;
-    return Ids(ids,proposals_,budget,&ordered_ids_);
+    matching_=static_cast<size_t>(selected);
+    return Ids(ids,matching_,budget,&ordered_ids_);
 }
 
 bool RecoveryCandidateMetadata::MatchesFile(const RecoveryCandidateFile& actual) const
 {
-    const auto index=static_cast<size_t>(actual.role)-2;
-    return index<files_.size() && actual.checkpoint==0 && files_[index].role==actual.role &&
+    const auto index=actual.role==RecoveryCandidateRole::kCheckpoint ?
+        size_t{2}+actual.checkpoint : static_cast<size_t>(actual.role)-2;
+    return index<2U+slot_.count && files_[index].checkpoint==actual.checkpoint && files_[index].role==actual.role &&
         files_[index].bytes==actual.bytes && files_[index].sha256==actual.sha256;
 }
 
-bool RecoveryCandidateMetadata::MatchesJournal(const std::array<uint8_t,32>& ordered_ids,size_t count) const
+bool RecoveryCandidateMetadata::MatchesJournal(const std::array<uint8_t,32>& ordered_ids,size_t selected,size_t total) const
 {
-    return count==proposals_ && ordered_ids==ordered_ids_;
+    return total==proposals_ && selected==matching_ && ordered_ids==ordered_ids_;
 }
 
 bool RecoveryCandidateMetadata::MatchesCheckpoint(const RecoveryNativeState& original) const

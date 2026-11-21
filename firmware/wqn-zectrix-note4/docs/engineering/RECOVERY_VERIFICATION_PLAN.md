@@ -17,4 +17,28 @@ python3 scripts/send_recovery_verification_plan.py \
 
 协议行使用 `WQVP1`。设备发送 `O` 行，包含一次性挑战、capture ID、MAC、ELF 和已保存清单摘要。电脑只在四项导出身份一致时发送一次 `P` 行，包含该挑战、范围、三项 UUID 及固定文件角色的大小和 SHA-256。设备以 `A` 行回显挑战，表示计划帧到达。后续设备显示、确认及核验各有独立结果。设备从本地原件推导会话，再与已确认的会话比较，取得匹配后才向云端查询。
 
+## 多个 Word 会话
+
+先在设备暂存候选。将每个会话的模式、完整 UUID 和源文件选择写入 JSON 数组，顺序与候选的 `checkpoint-00.v1` 等文件一致。一个计划可包含两到七个不同模式的 Word 会话，共用账号、设备和日志副本。Note 的当前会话使用单会话计划。
+
+```json
+[
+  {"kind": "word", "mode": "sequential", "session_id": "11111111-1111-4111-8111-111111111111"},
+  {"kind": "word", "mode": "random", "session_id": "22222222-2222-4222-8222-222222222222"}
+]
+```
+
+`kind` 可用 `local-word`，并按需要填 `session_backup`、`descriptor_backup`、`eligibility_round` 和 `eligibility_backup`。日志副本仍通过命令参数选择。
+
+```sh
+python3 scripts/send_recovery_verification_plan.py \
+  --windows-port COM7 --bundle "$wqn_evidence_bundle" \
+  --manifest-sha256 "$wqn_manifest_sha256" \
+  --user-id "$wqn_user_id" --device-id "$wqn_device_id" \
+  --sessions-file "$wqn_sessions_json" \
+  --candidate-manifest-sha256 "$wqn_candidate_manifest_sha256"
+```
+
+设备逐页显示会话。下键查看下一项，最后一页呈现后才可长按确认。电脑端先发送带会话数和候选清单摘要的 `B` 行，再逐个发送 `P` 行和结束 `E` 行。完整接收才回送 `A`。设备逐个验证 checkpoint、证明和云端回执，并在最后一个会话联网结束后重新核对全部原件和同一份暂存包。候选 ACK 必须全部归入已确认的会话。
+
 本阶段使用已完整交付的逻辑证据及可准入原件，结果只交付核验计数与错误状态。设备端在不可解释原件上的结构化保全挂起、候选安装和掉电回滚仍在实现中。

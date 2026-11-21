@@ -1,6 +1,5 @@
 #include "runtime/recovery_candidate_journal.h"
 #include "runtime/recovery_candidate_checkpoint.h"
-#include "runtime/recovery_candidate_metadata.h"
 
 #include <algorithm>
 #include <bitset>
@@ -25,7 +24,8 @@ struct Reader {
     const RecoveryNativeState& original;
     const RecoveryCandidateBudget budget;
     const std::string_view session;
-    const bool single_checkpoint;
+    const RecoveryCandidateReviewSlot slot;
+    const bool expected_layout;
     const size_t record_bytes = original.journal.record_bytes();
     const size_t prefix_bytes = original.journal_source.selected.size;
     const size_t pending = original.journal.summary().pending;
@@ -36,14 +36,16 @@ struct Reader {
     std::unique_ptr<uint8_t[],PsramDeleter> payload;
     size_t payload_size = 0, payload_read = 0;
     RecoveryCandidateRole role = RecoveryCandidateRole::kManifest;
+    uint16_t checkpoint_index = 0;
     mbedtls_sha256_context prefix_hash, request_hash;
     size_t prefix_read = 0, marker_bytes = 0, markers_expected = 0;
     RecoveryJournalRecord marker;
     bool journal_checked = false;
     bool finished = false;
 
-    Reader(const RecoveryNativeState& source,const RecoveryCandidateBudget& limit,std::string_view sid,bool single)
-        : original(source),budget(limit),session(sid),single_checkpoint(single)
+    Reader(const RecoveryNativeState& source,const RecoveryCandidateBudget& limit,std::string_view sid,
+            RecoveryCandidateReviewSlot scope,bool expected)
+        : original(source),budget(limit),session(sid),slot(scope),expected_layout(expected)
     {
         mbedtls_sha256_init(&prefix_hash);
         mbedtls_sha256_init(&request_hash);
@@ -95,11 +97,12 @@ struct Reader {
 
     esp_err_t Begin(const RecoveryCandidateFile& file) {
         role = file.role;
+        checkpoint_index = file.checkpoint;
         if (role!=RecoveryCandidateRole::kManifest && result.metadata_error==ESP_OK && !metadata.MatchesFile(file))
             result.metadata_error=ESP_ERR_INVALID_CRC;
         switch (role) {
         case RecoveryCandidateRole::kManifest:
-            result.metadata_error=single_checkpoint ?
+            result.metadata_error=expected_layout ?
                 Buffer(file.bytes,RecoveryCandidateMetadata::kManifestBytes) : ESP_ERR_NOT_SUPPORTED;
             return Check();
         case RecoveryCandidateRole::kProof:
@@ -107,9 +110,9 @@ struct Reader {
                 result.metadata_error=Buffer(file.bytes,RecoveryCandidateMetadata::ProofBytes(pending));
             return Check();
         case RecoveryCandidateRole::kCheckpoint:
-            if (!journal_checked || file.checkpoint!=0) {
+            if (!journal_checked || file.checkpoint>=slot.count) {
                 result.checkpoint_error=ESP_ERR_INVALID_STATE;
-            } else if (original.checkpoint_word_source || original.checkpoint_note_source) {
+            } else if (file.checkpoint==slot.index && (original.checkpoint_word_source || original.checkpoint_note_source)) {
                 const size_t maximum=original.domain==RecoveryJournalDomain::kWord ?
                     RetainedWordSessionMaxBytes() : RetainedNoteSessionMaxBytes();
                 result.checkpoint_error=Buffer(file.bytes,maximum);
@@ -155,18 +158,19 @@ struct Reader {
         const auto error = ValidateRecoveryCandidateAck(domain,marker);
         if (error != ESP_OK) return error;
         const char* id = marker.request_id(domain);
-        if (!RequestId(id) || result.acknowledgements >= markers_expected) return ESP_ERR_INVALID_RESPONSE;
+        if (!RequestId(id) || result.total_acknowledgements >= markers_expected) return ESP_ERR_INVALID_RESPONSE;
         const size_t slot = FindPending(id);
         if (slot == pending) return ESP_ERR_NOT_FOUND;
         if (terminal_conflicts.test(slot)) return ESP_ERR_INVALID_STATE;
         if (moved_pending.test(slot)) return ESP_ERR_INVALID_RESPONSE;
         const auto* row = Pending(slot);
-        if (session != row->session_id(domain) || original.session_mode != row->mode())
-            return ESP_ERR_INVALID_STATE;
+        const bool selected=session==row->session_id(domain);
+        if (selected ? original.session_mode!=row->mode() : this->slot.count==1) return ESP_ERR_INVALID_STATE;
         moved_pending.set(slot);
-        result.proposed[result.acknowledgements++] = row;
+        result.proposed[result.total_acknowledgements++] = row;
+        if (selected) ++result.acknowledgements;
         constexpr uint8_t separator='\n';
-        if (result.metadata_error==ESP_OK &&
+        if (selected && result.metadata_error==ESP_OK &&
             (mbedtls_sha256_update(&request_hash,reinterpret_cast<const uint8_t*>(id),std::strlen(id))!=0 ||
              mbedtls_sha256_update(&request_hash,&separator,1)!=0))
             result.metadata_error=ESP_FAIL;
@@ -207,31 +211,32 @@ struct Reader {
                 if (payload_read!=payload_size) return ESP_ERR_INVALID_SIZE;
                 const std::string_view text(reinterpret_cast<const char*>(payload.get()),payload_size);
                 if (role==RecoveryCandidateRole::kManifest) {
-                    result.metadata_error=metadata.ReadManifest(text,original.domain);
+                    result.metadata_error=metadata.ReadManifest(text,original.domain,slot);
                 } else if (role==RecoveryCandidateRole::kProof) {
                     result.metadata_error=metadata.ReadProof(text,original,session,budget);
                 } else {
                     const RecoveryJournalAckProjection projection{result.proposed.get(),
-                        result.acknowledgements,moved_pending};
+                        result.total_acknowledgements,moved_pending};
                     const RecoveryJournalReplayBudget replay_budget{budget.deadline_us,budget.cancelled,budget.context};
                     result.checkpoint_error=ReviewRecoveryCandidateCheckpoint(original,projection,
                         payload.get(),payload_size,replay_budget);
                 }
                 payload.reset();
             }
-            if (role==RecoveryCandidateRole::kCheckpoint && result.metadata_error==ESP_OK &&
+            if (role==RecoveryCandidateRole::kCheckpoint && checkpoint_index==slot.index && result.metadata_error==ESP_OK &&
                 (result.checkpoint_error!=ESP_OK || !metadata.MatchesCheckpoint(original)))
                 result.metadata_error=ESP_ERR_INVALID_RESPONSE;
             return Check();
         }
-        if (prefix_read != prefix_bytes || marker_bytes != 0 || result.acknowledgements != markers_expected)
+        if (prefix_read != prefix_bytes || marker_bytes != 0 || result.total_acknowledgements != markers_expected ||
+            result.acknowledgements==0)
             return ESP_ERR_INVALID_SIZE;
         std::array<uint8_t,32> digest;
         if (mbedtls_sha256_finish(&prefix_hash,digest.data()) != 0) return ESP_FAIL;
         if (digest != original.journal_source.selected.sha256) return ESP_ERR_INVALID_CRC;
         if (result.metadata_error==ESP_OK) {
             if (mbedtls_sha256_finish(&request_hash,digest.data())!=0) result.metadata_error=ESP_FAIL;
-            else if (!metadata.MatchesJournal(digest,result.acknowledgements))
+            else if (!metadata.MatchesJournal(digest,result.acknowledgements,result.total_acknowledgements))
                 result.metadata_error=ESP_ERR_INVALID_RESPONSE;
         }
         journal_checked = true;
@@ -270,9 +275,9 @@ bool RecoveryCandidateJournalReview::Contains(const char* request_id,RecoveryJou
 
 esp_err_t ReviewRecoveryCandidateJournalOnOwner(const RecoveryCandidateStage& stage,
     const RecoveryNativeState& original,const RecoveryNativeStateProof& proof,const RecoveryCandidateBudget& budget,
-    RecoveryCandidateJournalReview* output)
+    RecoveryCandidateJournalReview* output,RecoveryCandidateReviewSlot slot)
 {
-    if (!output) return ESP_ERR_INVALID_ARG;
+    if (!output || !slot.Valid()) return ESP_ERR_INVALID_ARG;
     if (!services::IsStorageServiceTask() || proof.error!=ESP_OK || !proof.native_state_complete ||
         !proof.contexts_rechecked || !proof.content_source_complete || !original.journal.complete() ||
         original.journal.domain()!=original.domain || !original.journal_source.source_bytes_decoded ||
@@ -287,7 +292,9 @@ esp_err_t ReviewRecoveryCandidateJournalOnOwner(const RecoveryCandidateStage& st
     const auto session = word ? storage_codec::View(original.word->remote.session_id) :
         storage_codec::View(original.note->remote.session_id);
     if (!Uuid(session)) return ESP_ERR_INVALID_STATE;
-    Reader reader(original,budget,session,stage.transfer.files==4);
+    const bool expected_layout=stage.transfer.files==slot.count+3;
+    if (slot.count>1 && (!word || !expected_layout)) return ESP_ERR_INVALID_STATE;
+    Reader reader(original,budget,session,slot,expected_layout);
     const auto sink = reader.Sink();
     const auto error = RecheckRecoveryCandidateStageOnOwner(stage,reader.budget,&sink);
     if (error!=ESP_OK) return error;
@@ -295,7 +302,11 @@ esp_err_t ReviewRecoveryCandidateJournalOnOwner(const RecoveryCandidateStage& st
     // Replay consumed the ACKs in wire order. Only the subsequent receipt
     // membership lookup uses sorted references.
     auto* const first=reader.result.proposed.get();
-    std::sort(first,first+reader.result.acknowledgements,[&](const auto* a,const auto* b) {
+    auto* const last=std::remove_if(first,first+reader.result.total_acknowledgements,[&](const auto* row) {
+        return session!=row->session_id(original.domain);
+    });
+    if (size_t(last-first)!=reader.result.acknowledgements) return ESP_ERR_INVALID_STATE;
+    std::sort(first,last,[&](const auto* a,const auto* b) {
         return std::strcmp(a->request_id(original.domain),b->request_id(original.domain))<0;
     });
     const auto stop=reader.Check();

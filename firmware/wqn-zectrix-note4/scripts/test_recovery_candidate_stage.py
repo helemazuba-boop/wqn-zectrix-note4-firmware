@@ -27,7 +27,7 @@ MUTATIONS = {
     "ignore-manifest-file-pins": ("recovery_candidate_metadata.cpp",
         "files_[index].bytes==actual.bytes && files_[index].sha256==actual.sha256", "true"),
     "ignore-proof-request-order": ("recovery_candidate_metadata.cpp",
-        "return count==proposals_ && ordered_ids==ordered_ids_;", "(void)ordered_ids; return count==proposals_;"),
+        "return total==proposals_ && selected==matching_ && ordered_ids==ordered_ids_;", "(void)ordered_ids; return total==proposals_ && selected==matching_;"),
     "skip-checkpoint-projection": ("recovery_candidate_checkpoint.cpp",
         "error=ReplayRecoveryNoteJournal(source.journal,*source.checkpoint_note_source,budget,&replayed,&replay,&projection);",
         "(void)projection; error=ReplayRecoveryNoteJournal(source.journal,*source.checkpoint_note_source,budget,&replayed,&replay);"),
@@ -109,15 +109,22 @@ def main():
         expected = verify_export(exported, manifest)
         CandidateTests.setUpClass()
         try:
-            for domain, journal, session in (("word", "wout.v1", "wsq.v1"), ("note", "nout.v1", "nses.v1")):
+            for domain, journal, sessions in (
+                ("word", "wout.v1", ("wsq.v1",)),
+                ("note", "nout.v1", ("nses.v1",)),
+                ("word", "wout.v1", ("wsq.v1", "wsr.v1")),
+            ):
                 host = CandidateTests()
                 try:
                     if domain == "note":
                         host.note_context()
+                    elif len(sessions) > 1:
+                        host.multi_word_context()
                     else:
                         host.context()
                     host.generate()
-                    args = [str(binary), manifest, str(host.case.bundle / session), str(host.case.bundle / journal)]
+                    source = host.case.bundle
+                    args = [str(binary), manifest, *(str(source / session) for session in sessions), str(source / journal)]
                     proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                             stderr=None, bufsize=0, env=env)
                     io = ProcessLines(proc)
@@ -125,13 +132,13 @@ def main():
                         result = exchange(io, expected, host.output, host.pin, domain, 10)
                     finally:
                         io.close()
-                    assert proc.returncode == 0 and result["wire_bytes"] > 512, (domain, proc.returncode, result)
+                    assert proc.returncode == 0 and result["wire_bytes"] > 512, (sessions, proc.returncode, result)
                     assert result["status"] == "candidate_staged" and result["installation_ready"] is False, result
                 finally:
                     host.doCleanups()
         finally:
             CandidateTests.tearDownClass()
-    print("Host candidate exchange: native Word/Note producer, real USB receiver and device metadata/checkpoint review")
+    print("Host candidate exchange: native Word/Note and two-session Word producers, USB staging and device checkpoint review")
     return 0
 
 

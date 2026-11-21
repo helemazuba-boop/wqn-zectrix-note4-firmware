@@ -41,16 +41,19 @@ std::string Frame(std::string_view fields, std::string_view challenge)
 }
 bool Cancelled(void*) { return stop || (cancel_at_ack && written.find("WQVP1 A ") != written.npos); }
 
-void Test(const char* name, const StorageRecoveryExportResult& exported, std::string data, esp_err_t expected, Role role = Role::kBackup)
+void Test(const char* name, const StorageRecoveryExportResult& exported, std::string data, esp_err_t expected, Role role = Role::kBackup,bool batch=false)
 {
     scenario = name;
     input = std::move(data);
     written.clear(); now = 0; opens = 0; offset = 0;
-    StorageRecoveryVerificationRequest plan;
-    plan.capture_id.fill(0xff);
-    const auto status = ReceiveStorageRecoveryPlanOnOwner(exported, Cancelled, nullptr, deadline, &plan);
+    StorageRecoveryVerificationPlan received;
+    received.first.capture_id.fill(0xff);
+    const auto status = ReceiveStorageRecoveryPlanOnOwner(exported, Cancelled, nullptr, deadline, &received);
+    const auto& plan=received.first;
     CHECK(status == expected);
     if (expected == ESP_OK) {
+        CHECK(received.sessions==(batch?2:1));
+        if (batch) CHECK(received.candidate_manifest_sha256[0]==0xcc && received.Session(1).mode==0);
         CHECK(opens == 1 && plan.capture_id == exported.capture_id && plan.manifest_sha256 == exported.manifest_sha256);
         CHECK(plan.kind == RecoveryVerificationKind::kLocalWord && plan.mode == 5);
         CHECK(std::string_view(plan.expected_session_id.data()) == uuid);
@@ -61,7 +64,7 @@ void Test(const char* name, const StorageRecoveryExportResult& exported, std::st
             " " + std::string(64,'3') + " " + std::string(64,'4') + "\n";
         CHECK(written == offer + "WQVP1 A " + nonce + "\n");
     } else {
-        CHECK(plan.capture_id[0] == 0 && plan.expected_session_id[0] == 0);
+        CHECK(received.sessions == 0 && plan.capture_id[0] == 0 && plan.expected_session_id[0] == 0);
         if (!cancel_at_ack) CHECK(written.find("WQVP1 A ") == written.npos);
         if (!owner || preserve || !exported.logical_manifest_verified || stop) CHECK(opens == 0);
     }
@@ -112,8 +115,15 @@ int main(int argc, char** argv)
         if (manifest.size() != 64) return 3;
         for (size_t i = 0; i < 32; ++i)
             exported.manifest_sha256[i] = std::stoul(manifest.substr(i*2,2), nullptr, 16);
-        StorageRecoveryVerificationRequest result;
-        if (ReceiveStorageRecoveryPlanOnOwner(exported,nullptr,nullptr,deadline,&result) != ESP_OK) return 1;
+        StorageRecoveryVerificationPlan received;
+        if (ReceiveStorageRecoveryPlanOnOwner(exported,nullptr,nullptr,deadline,&received) != ESP_OK) return 1;
+        const auto& result=received.first;
+        if (argv[2][0]=='M') {
+            return received.sessions==2 && received.candidate_manifest_sha256[0]==0xcc &&
+                received.Session(0).mode==5 && received.Session(1).mode==0 &&
+                received.Session(1).session.bytes==7 && result.journal.role==Role::kPrimary ? 0 : 2;
+        }
+        if (received.sessions!=1) return 2;
         const bool interrupted = argv[2][0] == 'R';
         const auto expected_role = interrupted ? Role::kInterrupted : Role::kPrimary;
         if (result.kind != RecoveryVerificationKind::kLocalWord || result.mode != 5 ||
@@ -130,6 +140,29 @@ int main(int argc, char** argv)
     const auto accepted = Frame(fields, nonce);
     Test("valid after old control and stale plan", exported,
         "WQNT1 F discarded\n"+Frame(fields,std::string(32,'1'))+accepted,ESP_OK);
+    const auto batch_begin="WQVP1 B "+nonce+" 2 "+std::string(64,'c')+"\n";
+    const auto batch_end="WQVP1 E "+nonce+"\n";
+    const std::string second="W 0 "+std::string(uuid)+" "+uuid+
+        " 00112233-4455-6677-8899-aabbccddee00 "+pin+" "+journal+" - -";
+    Test("two sessions pinned as a batch",exported,batch_begin+accepted+Frame(second,nonce)+batch_end,
+        ESP_OK,Role::kBackup,true);
+    Test("missing batch terminator",exported,batch_begin+accepted+Frame(second,nonce),ESP_ERR_TIMEOUT);
+    Test("short batch",exported,batch_begin+accepted+batch_end,ESP_ERR_INVALID_RESPONSE);
+    Test("duplicate session and mode",exported,batch_begin+accepted+accepted+batch_end,ESP_ERR_INVALID_RESPONSE);
+    auto changed=second;
+    changed[4]='1';
+    Test("mixed actor batch",exported,batch_begin+accepted+Frame(changed,nonce)+batch_end,ESP_ERR_INVALID_RESPONSE);
+    changed=second;
+    changed[changed.find(journal)]='P';
+    Test("mixed journal batch",exported,batch_begin+accepted+Frame(changed,nonce)+batch_end,ESP_ERR_INVALID_RESPONSE);
+    Test("overfilled batch",exported,batch_begin+accepted+Frame(second,nonce)+Frame(second,nonce)+batch_end,
+        ESP_ERR_INVALID_RESPONSE);
+    Test("stale second batch row",exported,batch_begin+accepted+Frame(second,std::string(32,'1'))+batch_end,
+        ESP_ERR_INVALID_RESPONSE);
+    Test("zero candidate pin",exported,"WQVP1 B "+nonce+" 2 "+std::string(64,'0')+"\n"+accepted,
+        ESP_ERR_INVALID_RESPONSE);
+    Test("non-Word row in a batch",exported,batch_begin+accepted+Frame("N"+second.substr(1),nonce)+batch_end,
+        ESP_ERR_INVALID_RESPONSE);
     const auto journal_offset = fields.find(journal);
     const auto selected = [&](char token) {
         auto body = fields;

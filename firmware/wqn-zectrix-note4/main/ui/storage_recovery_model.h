@@ -43,6 +43,7 @@ public:
     }
     const wqn::services::StorageRecoveryPlanSummary& plan() const { return plan_; }
     uint32_t plan_id() const { return plan_id_; }
+    uint8_t plan_index() const { return plan_index_; }
     const wqn::services::StorageRecoveryVerificationResult& verification() const { return verification_; }
     const wqn::services::StorageRecoveryCandidateSummary& candidate() const { return candidate_; }
     void ExportProgress(uint32_t bytes) {
@@ -103,7 +104,10 @@ public:
         operation_ = Action::kNone;
         error_ = error;
         plan_ = plan;
-        plan_id_ = error == ESP_OK ? id : 0;
+        plan_index_ = 0;
+        if (error_==ESP_OK && (plan_.sessions==0 || plan_.sessions>wqn::runtime::kRecoveryCandidateReviewSessions ||
+            (plan_.sessions>1 && !plan_.review_candidate_journal))) error_=ESP_ERR_INVALID_STATE;
+        plan_id_ = error_ == ESP_OK ? id : 0;
         SetPage(plan_id_ ? Page::kReviewPlan : Page::kPlanError);
         return true;
     }
@@ -208,6 +212,13 @@ public:
                 SetPage(Page::kExportResult);
                 return Action::kNone;
             }
+            if (page_==Page::kReviewPlan && presented_ && event.occurred_at_ms>presented_at_ms_ &&
+                event.button==ButtonId::kDownPower && event.type==ButtonEventType::kShortPress &&
+                plan_index_+1<plan_.sessions) {
+                ++plan_index_;
+                SetPage(Page::kReviewPlan);
+                return Action::kNone;
+            }
             if (!presented_ || event.occurred_at_ms <= presented_at_ms_ || event.button != ButtonId::kConfirm) {
                 held_at_ms_ = 0;
                 return Action::kNone;
@@ -220,7 +231,7 @@ public:
                 event.occurred_at_ms - held < 2000 || event.duration_ms < 2000) return Action::kNone;
             if (page_ == Page::kConfirmPlanReceive) return Action::kReceivePlan;
             if (page_ == Page::kConfirmCandidate) return Action::kReceiveCandidate;
-            return plan_id_ ? Action::kVerifyHistory : Action::kNone;
+            return plan_id_ && plan_index_+1==plan_.sessions ? Action::kVerifyHistory : Action::kNone;
         }
         if (!presented_ || event.occurred_at_ms <= presented_at_ms_) return Action::kNone;
         if (event.button == ButtonId::kConfirm && event.type == ButtonEventType::kPress)
@@ -316,6 +327,7 @@ private:
     uint32_t exported_bytes_ = 0;
     wqn::services::StorageRecoveryExportResult exported_;
     uint32_t plan_id_ = 0;
+    uint8_t plan_index_ = 0;
     wqn::services::StorageRecoveryPlanSummary plan_;
     wqn::services::StorageRecoveryVerificationResult verification_;
     wqn::services::StorageRecoveryCandidateSummary candidate_;

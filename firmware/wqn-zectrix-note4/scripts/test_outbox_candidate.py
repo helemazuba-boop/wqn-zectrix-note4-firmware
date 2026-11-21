@@ -91,7 +91,7 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(state['next_sequence'],10)
         self.assertEqual(self.verify()['status'],'native_candidate_verified')
 
-    def test_every_word_mode_uses_the_same_complete_candidate_journal(self):
+    def multi_word_context(self):
         session=bytearray((self.native/'word/checkpoint-session.bin').read_bytes())
         other_sid='11111111-1111-1111-1111-111111111112'
         original_sid=b'11111111-1111-1111-1111-111111111111'
@@ -99,12 +99,15 @@ class CandidateTests(unittest.TestCase):
         struct.pack_into('<I',session,12,f.journal_crc(session[16:]))
         journal=bytearray((self.native/'word/healthy.bin').read_bytes());size=200
         for offset in range(0,len(journal),size):
-            journal[offset+8]=1
+            if journal[offset+6]!=3: journal[offset+8]=1
             journal[offset+24]=ord('a')
             if journal[offset+6]==1: journal[offset+89:offset+125]=other_sid.encode()
             struct.pack_into('<I',journal,offset+196,f.journal_crc(journal[offset:offset+196]))
         self.context(names={'wout.v1':(self.native/'word/healthy.bin').read_bytes()+journal,
             'wsq.v1':'checkpoint-session.bin','wsr.v1':bytes(session)})
+
+    def test_every_word_mode_uses_the_same_complete_candidate_journal(self):
+        self.multi_word_context()
         self.generate()
         proof=json.loads((self.output/'proof.json').read_text())
         self.assertEqual(len(proof['sessions']),2)

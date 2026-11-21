@@ -1,6 +1,7 @@
 #include "ui/storage_recovery_ui.h"
 
 #include <cstdio>
+#include <optional>
 
 #include "button_input.h"
 #include "esp_system.h"
@@ -16,7 +17,7 @@ using Action = Model::Action;
 using Policy = wqn::runtime::StorageRecoveryResetPolicy;
 constexpr char kTag[] = "storage_recovery_ui";
 
-const char* VerificationScope(const wqn::services::StorageRecoveryPlanSummary& plan)
+const char* VerificationScope(const wqn::services::StorageRecoveryPlanSessionSummary& plan)
 {
     using Kind = wqn::services::RecoveryVerificationKind;
     static constexpr const char* word[] = {"Word 顺序", "Word 随机", "Word 查词",
@@ -206,20 +207,26 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
         line("按住确认满 2 秒，再松开。上键返回。");
     } else if (model.page() == Page::kReviewPlan) {
         line("联网只读核验", wqn::UiTextStyle::kWarning);
-        line(VerificationScope(model.plan()));
-        line("会话编号");
-        const char* session = model.plan().session_id.data();
+        const auto& plan=model.plan();
+        const auto& entry=plan.Session(model.plan_index());
+        line(VerificationScope(entry));
+        if (plan.sessions>1) {
+            std::snprintf(text,sizeof(text),"会话 %u/%u",unsigned(model.plan_index()+1),unsigned(plan.sessions));
+            line(text);
+        } else line("会话编号");
+        const char* session = entry.session_id.data();
         std::snprintf(text, sizeof(text), "%.18s", session); line(text);
         line(session + 18);
-        const auto domain = model.plan().kind == wqn::services::RecoveryVerificationKind::kNote
+        const auto domain = entry.kind == wqn::services::RecoveryVerificationKind::kNote
             ? wqn::runtime::RecoveryJournalDomain::kNote : wqn::runtime::RecoveryJournalDomain::kWord;
         const char* path = wqn::runtime::RecoveryJournalCopyPath(domain, model.plan().journal_role);
         if (path) {
             std::snprintf(text, sizeof(text), "记录来源：%s", path + sizeof("/storage/") - 1);
             line(text);
         }
-        if (model.plan().review_candidate_journal) line("同时核对暂存候选的 ACK 和检查点。");
-        line("按住确认满 2 秒，再松开。上键取消。");
+        if (plan.review_candidate_journal) line("同时核对暂存候选的 ACK 和检查点。");
+        line(model.plan_index()+1<plan.sessions ? "下键查看下一会话。上键取消。" :
+            "按住确认满 2 秒，再松开。上键取消。");
     } else if (model.page() == Page::kPlanError) {
         line("核验计划接收失败、取消或已过期。", wqn::UiTextStyle::kWrappedBody);
         std::snprintf(text, sizeof(text), "状态：%s", esp_err_to_name(model.error())); line(text);
@@ -227,7 +234,10 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
     } else if (model.page() == Page::kVerificationResult) {
         const auto& result = model.verification();
         if (result.complete) {
-            line("只读核验完成");
+            if (result.verified_sessions>1) {
+                std::snprintf(text,sizeof(text),"已只读核验 %u 个会话",unsigned(result.verified_sessions));
+                line(text);
+            } else line("只读核验完成");
             std::snprintf(text, sizeof(text), "回执  已匹配 %u  缺失 %u  冲突 %u",
                 unsigned(result.found_receipts), unsigned(result.missing_receipts), unsigned(result.conflicting_receipts));
             line(text);
@@ -338,7 +348,11 @@ esp_err_t RunStorageRecoveryUi(esp_err_t boot_error, bool preservation_only)
     const TaskHandle_t ui = xTaskGetCurrentTaskHandle();
     ESP_RETURN_ON_ERROR(wqn::InitButtonInput(), kTag, "initialize recovery buttons");
     ESP_RETURN_ON_ERROR(wqn::StartButtonInputTask(ui), kTag, "start recovery buttons");
-    Model model(boot_error, preservation_only);
+    // Boot recovery has one UI owner. Recreate the model on each entry
+    // (including restart-free host tests) without putting plan pages on the
+    // main task stack.
+    static std::optional<Model> model_slot;
+    auto& model=model_slot.emplace(boot_error,preservation_only);
     if (!preservation_only) SubmitAction(&model, Action::kInspect, ui);
     // Recovery is the only boot UI consumer. Keep the frame and its storage
     // result mailbox copy off the main task stack.
@@ -355,7 +369,8 @@ esp_err_t RunStorageRecoveryUi(esp_err_t boot_error, bool preservation_only)
             else if (storage_result.operation == wqn::services::StorageRecoveryOperation::kAuthorizeReset)
                 applied = model.ResetFinished(storage_result.operation_id, storage_result.reset);
             else if (storage_result.operation == wqn::services::StorageRecoveryOperation::kReceiveVerificationPlan) {
-                wqn::services::StorageRecoveryPlanSummary plan;
+                static wqn::services::StorageRecoveryPlanSummary plan;
+                plan={};
                 auto error = storage_result.error;
                 if (error == ESP_OK && !wqn::services::ReadStorageRecoveryPlan(storage_result.operation_id, &plan))
                     error = ESP_ERR_INVALID_STATE;

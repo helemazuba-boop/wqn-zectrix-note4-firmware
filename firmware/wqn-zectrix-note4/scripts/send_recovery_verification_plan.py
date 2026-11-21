@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 from capture_recovery_evidence import open_port
 from outbox_forensics import UUID
@@ -27,19 +28,7 @@ def compact_uuid(value):
     return value.replace("-", "")[:24]
 
 
-def plan_from_bundle(args):
-    for value in (args.user_id, args.device_id, args.session_id):
-        compact_uuid(value)
-    kind = {"word": "W", "local-word": "L", "note": "N"}[args.kind]
-    modes = NOTE_MODES if kind == "N" else WORD_MODES
-    if args.mode not in modes or (kind == "L" and args.mode not in ("sequential", "shuffle")):
-        raise ValueError("unsupported study mode for this plan")
-    mode = modes.index(args.mode)
-    shuffle = kind == "L" and args.mode == "shuffle"
-    if (kind != "L" and args.descriptor_backup) or (shuffle != bool(args.eligibility_round)) or (
-        args.eligibility_backup and not shuffle
-    ):
-        raise ValueError("invalid descriptor or immutable eligibility selection")
+def evidence_from_bundle(args):
     expected_manifest = pin(args.manifest_sha256, 32).hex()
     verify_bundle(args.bundle, expected_manifest)
     raw = read_bound(args.bundle / "manifest.json", 1024 * 1024)
@@ -54,6 +43,22 @@ def plan_from_bundle(args):
     files = {bytes.fromhex(row["name_hex"]).decode("utf-8", "surrogateescape"): row
         for row in manifest["entities"] if row["domain"] == 0 and row["presence"] == 1 and row["error"] == 0}
 
+    return expected_offer, files
+
+
+def plan_fields(args, files):
+    for value in (args.user_id, args.device_id, args.session_id):
+        compact_uuid(value)
+    kind = {"word": "W", "local-word": "L", "note": "N"}[args.kind]
+    modes = NOTE_MODES if kind == "N" else WORD_MODES
+    if args.mode not in modes or (kind == "L" and args.mode not in ("sequential", "shuffle")):
+        raise ValueError("unsupported study mode for this plan")
+    mode = modes.index(args.mode)
+    shuffle = kind == "L" and args.mode == "shuffle"
+    if (kind != "L" and args.descriptor_backup) or (shuffle != bool(args.eligibility_round)) or (
+        args.eligibility_backup and not shuffle
+    ):
+        raise ValueError("invalid descriptor or immutable eligibility selection")
     def file_pin(stem, role, allow_empty=False):
         name = stem + {"P": ".v1", "R": ".rec", "B": ".bak"}[role]
         if name not in files:
@@ -74,10 +79,55 @@ def plan_from_bundle(args):
         file_pin("nout" if kind == "N" else "wout", args.journal_role, allow_empty=True),
         file_pin("wl" + compact_uuid(args.session_id), role(args.descriptor_backup)) if kind == "L" else "-",
         file_pin("we" + compact_uuid(args.eligibility_round), role(args.eligibility_backup)) if shuffle else "-"]
-    return expected_offer, " ".join(fields).encode("ascii")
+    return " ".join(fields).encode("ascii")
 
 
-def exchange(io, identity, fields, timeout):
+def plan_from_bundle(args):
+    identity, files = evidence_from_bundle(args)
+    return identity, plan_fields(args, files)
+
+
+def batch_from_bundle(args):
+    pin(args.candidate_manifest_sha256, 32)
+    raw = read_bound(args.sessions_file, 8192)
+    specs = json.loads(raw, object_pairs_hook=unique_fields)
+    if not isinstance(specs, list) or not 2 <= len(specs) <= len(WORD_MODES):
+        raise ValueError("a batch requires two to seven Word sessions in checkpoint order")
+    identity, files = evidence_from_bundle(args)
+    required = {"kind", "mode", "session_id"}
+    flags = {"session_backup", "descriptor_backup", "eligibility_backup"}
+    modes, ids, rows = set(), set(), []
+    for spec in specs:
+        if (not isinstance(spec, dict) or not required <= spec.keys() or
+            not spec.keys() <= required | flags | {"eligibility_round"} or
+            any(type(spec.get(flag, False)) is not bool for flag in flags) or
+            any(not isinstance(spec[key], str) for key in required) or
+            spec["kind"] not in ("word", "local-word") or spec["mode"] in modes or
+            spec["session_id"].lower() in ids or
+            ("eligibility_round" in spec and not isinstance(spec["eligibility_round"], str))):
+            raise ValueError("invalid or repeated batch session")
+        options = {flag: False for flag in flags}
+        options["eligibility_round"] = None
+        options.update(spec)
+        row = SimpleNamespace(**vars(args))
+        for name, value in options.items():
+            setattr(row, name, value)
+        rows.append(plan_fields(row, files))
+        modes.add(spec["mode"])
+        ids.add(spec["session_id"].lower())
+    return identity, rows
+
+
+def unique_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError("duplicate batch session field")
+        fields[key] = value
+    return fields
+
+
+def exchange(io, identity, fields, timeout, candidate_manifest=None):
     deadline = time.monotonic() + timeout
     expected_ack = None
     while True:
@@ -99,7 +149,14 @@ def exchange(io, identity, fields, timeout):
             challenge, *actual = offer.groups()
             if tuple(actual) != identity:
                 raise ValueError("device offer differs from the verified logical export")
-            io.write(b"WQVP1 P " + challenge + b" " + fields + b"\n")
+            if candidate_manifest is None:
+                io.write(b"WQVP1 P " + challenge + b" " + fields + b"\n")
+            else:
+                digest = pin(candidate_manifest, 32).hex().encode("ascii")
+                io.write(b"WQVP1 B " + challenge + f" {len(fields)} ".encode("ascii") + digest + b"\n")
+                for session in fields:
+                    io.write(b"WQVP1 P " + challenge + b" " + session + b"\n")
+                io.write(b"WQVP1 E " + challenge + b"\n")
             expected_ack = b"WQVP1 A " + challenge
     raise TimeoutError("device did not acknowledge the verification plan")
 
@@ -109,9 +166,9 @@ def main():
     parser.add_argument("--windows-port", required=True)
     parser.add_argument("--bundle", required=True, type=Path)
     parser.add_argument("--manifest-sha256", required=True)
-    parser.add_argument("--kind", required=True, choices=("word", "local-word", "note"))
-    parser.add_argument("--mode", required=True, choices=WORD_MODES + ("recent",))
-    for name in ("user-id", "device-id", "session-id"):
+    parser.add_argument("--kind", choices=("word", "local-word", "note"))
+    parser.add_argument("--mode", choices=WORD_MODES + ("recent",))
+    for name in ("user-id", "device-id"):
         parser.add_argument("--" + name, required=True)
     for name in ("session", "descriptor", "eligibility"):
         parser.add_argument(f"--{name}-backup", action="store_true")
@@ -121,12 +178,23 @@ def main():
     journal.add_argument("--journal-recovery", dest="journal_role", action="store_const", const="R",
                          help="select the published .rec journal")
     parser.set_defaults(journal_role="P")
+    parser.add_argument("--session-id")
     parser.add_argument("--eligibility-round")
+    parser.add_argument("--sessions-file", type=Path, help="JSON array of Word sessions in candidate checkpoint order")
+    parser.add_argument("--candidate-manifest-sha256", help="bind a batch to the candidate already staged on the device")
     args = parser.parse_args()
-    identity, fields = plan_from_bundle(args)
+    if args.sessions_file:
+        if (not args.candidate_manifest_sha256 or args.kind or args.mode or args.session_id or
+            args.session_backup or args.descriptor_backup or args.eligibility_backup or args.eligibility_round):
+            parser.error("use --sessions-file with --candidate-manifest-sha256 and per-session options in the file")
+        identity, fields = batch_from_bundle(args)
+    else:
+        if not (args.kind and args.mode and args.session_id) or args.candidate_manifest_sha256:
+            parser.error("the single-session plan needs --kind, --mode and --session-id")
+        identity, fields = plan_from_bundle(args)
     port = open_port(args.windows_port)
     try:
-        exchange(port, identity, fields, 120)
+        exchange(port, identity, fields, 120, args.candidate_manifest_sha256)
     finally:
         port.close()
     print(json.dumps({"status": "plan_acknowledged", "awaiting_device_confirmation": True}))

@@ -2,6 +2,7 @@
 """Recovery plan ports, durable logical export input, and host/device wire interoperability."""
 
 import argparse
+import json
 import hashlib
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ import tempfile
 from types import SimpleNamespace
 
 from capture_recovery_evidence import ProcessLines
-from send_recovery_verification_plan import exchange, plan_from_bundle
+from send_recovery_verification_plan import batch_from_bundle, exchange, plan_from_bundle
 import storage_evidence_receive as logical
 from test_storage_recovery import RTOS
 from test_binary_outbox_recovery import ERR
@@ -22,7 +23,7 @@ SID = "00112233-4455-6677-8899-aabbccddeeff"
 STEM = SID.replace("-", "")[:24]
 
 
-def bundle(directory):
+def bundle(directory, extra=None):
     wire = directory / "export.wqe"
     frames = []
 
@@ -33,6 +34,7 @@ def bundle(directory):
     append(1, identity)
     contents = {"wsh.v1": b"session", "wout.v1": b"", "wout.rec": b"interrupted",
                 f"wl{STEM}.bak": b"descriptor", f"we{STEM}.v1": b"round"}
+    contents.update(extra or {})
     files = sorted(set(logical.FIXED) | contents.keys())
     entries = [(0, name, contents.get(name)) for name in files] + [(1, name, None) for name in sorted(logical.KEYS)]
     for number, (domain, name, body) in enumerate(entries, 1):
@@ -66,7 +68,7 @@ def build(temp, mutation):
     original = ROOT / "main/services/storage_recovery_plan.cpp"
     if mutation:
         source = original.read_text()
-        condition = "line.substr(0,challenge.size()) != std::string_view(challenge.data(),challenge.size())"
+        condition = "line.substr(2,challenge.size())!=std::string_view(challenge.data(),challenge.size())"
         if source.count(condition) != 1:
             raise RuntimeError("plan challenge mutation boundary drift")
         original = temp / original.name
@@ -113,6 +115,26 @@ def main():
             finally:
                 io.close()
             assert process.returncode == 0
+        second_sid = "11111111-1111-1111-1111-111111111112"
+        multi = temp / "multi"
+        multi.mkdir()
+        batch_export, batch_digest = bundle(multi, {"wsq.v1": b"another"})
+        spec = multi / "sessions.json"
+        spec.write_text(json.dumps([
+            dict(kind="local-word", mode="shuffle", session_id=SID, descriptor_backup=True, eligibility_round=SID),
+            dict(kind="word", mode="sequential", session_id=second_sid),
+        ]))
+        multiple = SimpleNamespace(bundle=batch_export, manifest_sha256=batch_digest, sessions_file=spec,
+            candidate_manifest_sha256="cc"*32, user_id=SID, device_id=SID, journal_role="P")
+        batch_identity, rows = batch_from_bundle(multiple)
+        process = subprocess.Popen([str(binary), batch_digest, "M"], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=None, bufsize=0, env=env)
+        io = ProcessLines(process)
+        try:
+            exchange(io, batch_identity, rows, 4, multiple.candidate_manifest_sha256)
+        finally:
+            io.close()
+        assert process.returncode == 0
         wrong = (identity[0], b"33"*6, *identity[2:])
         process = subprocess.Popen([str(binary), digest, "R"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=None, bufsize=0, env=env)
@@ -133,7 +155,7 @@ def main():
             assert "evidence bytes differ" in str(error)
         else:
             raise AssertionError("changed export admitted")
-    print("Recovery plan host: primary and interrupted bundle pins reach production receiver; wrong device and changed bundle rejected")
+    print("Recovery plan host: single and two-session bundle pins reach production receiver; wrong device and changed bundle rejected")
     return 0
 
 

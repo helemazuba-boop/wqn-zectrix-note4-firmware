@@ -31,7 +31,7 @@ std::atomic<bool> wrong_owner{false};
 int start_error = ESP_OK, delivery_error = ESP_OK;
 bool fail_alloc = false, fail_create = false, preservation_only = false;
 unsigned allocations = 0, frees = 0;
-bool block_verification = false;
+bool block_verification = false, word_batch = false;
 std::atomic<unsigned> verification_entered{0};
 std::atomic<int64_t> service_now{1000000};
 void* allocation = nullptr;
@@ -84,15 +84,26 @@ esp_err_t RunStorageRecoveryExportOnOwner(StorageRecoveryExportKind kind, bool(*
     return result->error = ESP_OK;
 }
 esp_err_t ReceiveStorageRecoveryPlanOnOwner(const StorageRecoveryExportResult& exported,
-    bool(*cancelled)(void*), void* context, int64_t deadline, StorageRecoveryVerificationRequest* result) {
+    bool(*cancelled)(void*), void* context, int64_t deadline, StorageRecoveryVerificationPlan* plan) {
     CHECK(storage_owner && deadline == esp_timer_get_time()+60000000 && !cancelled(context));
     if (!exported.logical_manifest_verified) return ESP_ERR_INVALID_STATE;
+    plan->sessions=1;
+    auto* result=&plan->first;
     result->kind = RecoveryVerificationKind::kNote;
     result->mode = 1;
     result->expected_session_id[0] = '1';
     result->journal.role = wqn::runtime::RecoveryJournalCopyRole::kInterrupted;
     result->capture_id = exported.capture_id;
     result->manifest_sha256 = exported.manifest_sha256;
+    if (word_batch) {
+        result->kind=RecoveryVerificationKind::kServerWord;
+        result->mode=0;
+        auto second=*result;
+        second.mode=2;
+        second.expected_session_id[0]='2';
+        CHECK(plan->Add(second));
+        plan->candidate_manifest_sha256[0]=0x51;
+    }
     return ESP_OK;
 }
 esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationRequest& request,
@@ -116,6 +127,20 @@ esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationReques
     if (cancelled(context)) result->found_receipts = 123;
     return ESP_OK;
 }
+esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationPlan& plan,
+    const StorageRecoveryExportResult& exported, bool(*cancelled)(void*), void* context, int64_t deadline,
+    StorageRecoveryVerificationResult* result,const wqn::runtime::RecoveryCandidateStage& stage) {
+    CHECK(!storage_owner && !cancelled(context) && deadline==91000000LL);
+    CHECK(plan.sessions==2 && plan.Session(0).mode==0 && plan.Session(1).mode==2);
+    CHECK(plan.Request(1).journal.role==wqn::runtime::RecoveryJournalCopyRole::kInterrupted &&
+        stage.source_manifest_sha256==exported.manifest_sha256 &&
+        stage.candidate.manifest_sha256==plan.candidate_manifest_sha256);
+    verification_entered.fetch_add(1);
+    result->complete=true;
+    result->verified_sessions=2;
+    result->phase=RecoveryVerificationPhase::kComplete;
+    return ESP_OK;
+}
 esp_err_t ReceiveStorageRecoveryCandidateOnOwner(const StorageRecoveryExportResult& exported,
     bool (*cancelled)(void*),void* context,int64_t deadline,wqn::runtime::RecoveryCandidateStage* stage,
     StorageRecoveryCandidateSummary* summary) {
@@ -125,8 +150,11 @@ esp_err_t ReceiveStorageRecoveryCandidateOnOwner(const StorageRecoveryExportResu
     stage->staged = true;
     stage->source.capture_id = exported.capture_id;
     stage->source_manifest_sha256 = exported.manifest_sha256;
-    stage->candidate.domain = wqn::runtime::RecoveryCandidateDomain::kNote;
-    *summary = {1438,4,true,true};
+    stage->candidate.domain = word_batch ? wqn::runtime::RecoveryCandidateDomain::kWord :
+        wqn::runtime::RecoveryCandidateDomain::kNote;
+    stage->candidate.manifest_sha256[0]=word_batch?0x51:0;
+    stage->transfer.files=word_batch?5:4;
+    *summary = {1438,stage->transfer.files,true,true};
     return ESP_OK;
 }
 esp_err_t StartStorageService() { return start_error; }
@@ -327,6 +355,28 @@ int main() {
     CHECK(!SubmitStorageRecoveryVerification(plan_id, true, &id));
     CHECK(owner_entered.load() == owner_before+3);
     CHECK(Wait([] { return ui_notifications.load() == 20; }));
+    word_batch=true;
+    service_now=1000000;
+    for (bool matching : {false,true}) {
+        if (matching) {
+            CHECK(SubmitStorageRecoveryCandidateReceive(true,&id));
+            CHECK(Wait([&] { return ReadStorageRecoveryResult(&result); }));
+            CHECK(result.candidate.files==5 && AcknowledgeStorageRecoveryResult(id));
+        }
+        CHECK(SubmitStorageRecoveryPlanReceive(true,&plan_id));
+        CHECK(Wait([&] { return ReadStorageRecoveryResult(&result); }));
+        StorageRecoveryPlanSummary summary;
+        CHECK(ReadStorageRecoveryPlan(plan_id,&summary) && summary.sessions==2 &&
+            summary.Session(1).mode==2 && summary.review_candidate_journal==matching);
+        CHECK(AcknowledgeStorageRecoveryResult(plan_id));
+        CHECK(SubmitStorageRecoveryVerification(plan_id,true,&id)==matching);
+        if (matching) {
+            StorageRecoveryVerificationResult verified;
+            CHECK(Wait([&] { return ReadStorageRecoveryVerificationResult(id,&verified); }));
+            CHECK(verified.complete && verified.verified_sessions==2 && verification_entered==3);
+            CHECK(AcknowledgeStorageRecoveryResult(id));
+        }
+    }
     { std::lock_guard<std::mutex> lock(task.mutex); task.stop = true; task.cv.notify_all(); }
     task.thread.join(); heap_caps_free(allocation);
     CHECK(allocations == frees);

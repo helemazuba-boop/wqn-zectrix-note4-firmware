@@ -222,6 +222,36 @@ int main() {
         CHECK(h.model.page() == Page::kCandidateResult && h.model.candidate().staged &&
             !h.model.candidate().status_sent && h.model.CanReceivePlan());
     }
+    for (bool staged : {false,true}) {
+        Harness h;
+        h.model.Begin(Action::kExportLogical,42);
+        wqn::services::StorageRecoveryExportResult evidence;
+        evidence.error=evidence.source_error=evidence.transfer_error=ESP_OK;
+        evidence.identity_available=evidence.commit_acknowledged=evidence.source_complete=evidence.logical_manifest_verified=true;
+        CHECK(h.model.ExportFinished(42,evidence,ESP_OK));
+        h.model.Begin(Action::kReceivePlan,43);
+        wqn::services::StorageRecoveryPlanSummary plan;
+        plan.sessions=3;
+        plan.review_candidate_journal=staged;
+        CHECK(h.model.PlanFinished(43,plan,ESP_OK));
+        if (!staged) {
+            CHECK(h.model.page()==Page::kPlanError && h.model.plan_id()==0);
+            continue;
+        }
+        CHECK(h.model.page()==Page::kReviewPlan && h.model.plan_index()==0);
+        h.Present();
+        CHECK(h.Hold(2500)==Action::kNone);
+        CHECK(h.Send(ButtonId::kDownPower,ButtonEventType::kShortPress)==Action::kNone);
+        CHECK(h.model.plan_index()==1);
+        CHECK(h.Send(ButtonId::kDownPower,ButtonEventType::kShortPress)==Action::kNone);
+        CHECK(h.model.plan_index()==1);
+        h.Present();
+        CHECK(h.Hold(2500)==Action::kNone);
+        CHECK(h.Send(ButtonId::kDownPower,ButtonEventType::kShortPress)==Action::kNone);
+        CHECK(h.model.plan_index()==2 && h.Hold(2500)==Action::kNone);
+        h.Present();
+        CHECK(h.Hold(2500)==Action::kVerifyHistory);
+    }
     std::printf("Storage recovery model: %u checks, %u failures (NOT HIL)\n", checks, failures);
     return failures ? 1 : 0;
 }

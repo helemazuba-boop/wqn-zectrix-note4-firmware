@@ -588,7 +588,7 @@ Bytes ReadFixture(const char* name)
     return {std::istreambuf_iterator<char>(stream),std::istreambuf_iterator<char>()};
 }
 
-bool ReviewHostCandidate(const char* session_path,const char* journal_path)
+bool ReviewHostCandidate(const char* session_path,const char* journal_path,RecoveryCandidateReviewSlot slot={})
 {
     const auto fail=[](const char* step,esp_err_t error=ESP_FAIL) {
         std::fprintf(stderr,"host candidate preparation %s: %d\n",step,error);
@@ -639,12 +639,12 @@ bool ReviewHostCandidate(const char* session_path,const char* journal_path)
     proof.native_state_complete=proof.contexts_rechecked=proof.content_source_complete=true;
     RecoveryCandidateJournalReview result;
     const auto before=files;
-    const auto error=ReviewRecoveryCandidateJournalOnOwner(accepted,*original,proof,Budget(),&result);
+    const auto error=ReviewRecoveryCandidateJournalOnOwner(accepted,*original,proof,Budget(),&result,slot);
     if (error!=ESP_OK || result.checkpoint_error!=ESP_OK || result.metadata_error!=ESP_OK)
         std::fprintf(stderr,"host candidate metadata: %s journal=%d checkpoint=%d metadata=%d\n",
             note?"note":"word",error,result.checkpoint_error,result.metadata_error);
     return error==ESP_OK && result.checkpoint_error==ESP_OK && result.metadata_error==ESP_OK &&
-        result.acknowledgements!=0 && files==before && handles.empty();
+        result.acknowledgements==1 && result.total_acknowledgements==slot.count && files==before && handles.empty();
 }
 } // namespace
 
@@ -795,7 +795,7 @@ int main(int argc,char** argv)
     source.firmware_elf_sha256.fill(0x33);
     source_manifest.fill(0x44);
     files[kOriginal] = originals;
-    if (argc == 2 || argc == 4) {
+    if (argc == 2 || argc == 4 || argc == 5) {
         interactive = true;
         const std::string manifest(argv[1]);
         if (manifest.size() != 64) return 3;
@@ -805,7 +805,9 @@ int main(int argc,char** argv)
         const auto error = ReceiveStorageRecoveryCandidateOnOwner(Export(),Cancelled,nullptr,kDeadline,&accepted,&summary);
         return error == ESP_OK && summary.staged && summary.status_sent && files.at(kOriginal) == originals &&
             RecheckRecoveryCandidateStageOnOwner(accepted,Budget()) == ESP_OK &&
-            (argc == 2 || ReviewHostCandidate(argv[2],argv[3])) ? 0 : 1;
+            (argc == 2 || (argc == 4 && ReviewHostCandidate(argv[2],argv[3])) ||
+             (argc == 5 && ReviewHostCandidate(argv[2],argv[4],{2,0}) &&
+                ReviewHostCandidate(argv[3],argv[4],{2,1}))) ? 0 : 1;
     }
     const auto word = Make(false), note = Make(true);
     files[kA] = {1,2};

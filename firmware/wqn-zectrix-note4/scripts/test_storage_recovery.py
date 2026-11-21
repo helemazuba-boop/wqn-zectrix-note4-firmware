@@ -121,6 +121,7 @@ def main():
                 '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer',
                 '-fno-pie', '-no-pie', f'-DconfigTICK_RATE_HZ={args.tick_hz}',
                 '-I'+str(tmp), '-I'+str(root/'main'), '-I'+str(root/'components/display_service/include'),
+                '-I'+str(root/'components/device_protocol/include'),
                 *map(str, sources), '-o', str(binary)], check=True, timeout=60)
             done = subprocess.run([str(binary)], timeout=30, env=dict(os.environ,
                 ASAN_OPTIONS='detect_leaks=1:halt_on_error=1', UBSAN_OPTIONS='halt_on_error=1'))

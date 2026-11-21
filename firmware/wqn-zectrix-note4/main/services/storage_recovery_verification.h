@@ -3,6 +3,8 @@
 #include <array>
 #include <cstdint>
 #include "services/storage_recovery_export.h"
+#include "runtime/recovery_candidate_scope.h"
+#include "device_protocol/receipt_values.h"
 
 namespace wqn::runtime { struct RecoveryCandidateStage; }
 
@@ -23,16 +25,55 @@ struct RecoveryVerificationJournal {
     std::array<uint8_t,32> sha256{};
 };
 
-// Fixed source pins and expected cloud owner from the confirmed recovery
-// plan. Session ID and receipt IDs come exclusively from actual storage.
-struct StorageRecoveryVerificationRequest {
+// The per-session fields map to fixed native paths and an expected UUID.
+// Shared evidence and journal pins bind every session in a batch.
+struct RecoveryVerificationSession {
     RecoveryVerificationKind kind = RecoveryVerificationKind::kServerWord;
     uint8_t mode = 0;
-    std::array<char,37> user_id{}, device_id{}, expected_session_id{};
+    std::array<char,37> expected_session_id{};
+    RecoveryVerificationFile session, descriptor, eligibility;
+};
+struct StorageRecoveryVerificationRequest : RecoveryVerificationSession {
+    std::array<char,37> user_id{}, device_id{};
     std::array<uint8_t,16> capture_id{};
     std::array<uint8_t,32> manifest_sha256{};
-    RecoveryVerificationFile session, descriptor, eligibility;
     RecoveryVerificationJournal journal;
+};
+
+struct StorageRecoveryVerificationPlan {
+    StorageRecoveryVerificationRequest first;
+    std::array<RecoveryVerificationSession,runtime::kRecoveryCandidateReviewSessions-1> remaining{};
+    std::array<uint8_t,32> candidate_manifest_sha256{};
+    uint8_t sessions = 0;
+
+    const RecoveryVerificationSession& Session(uint8_t index) const {
+        return index==0 ? static_cast<const RecoveryVerificationSession&>(first) : remaining[index-1];
+    }
+    StorageRecoveryVerificationRequest Request(uint8_t index) const {
+        auto request=first;
+        static_cast<RecoveryVerificationSession&>(request)=Session(index);
+        return request;
+    }
+    bool Add(const StorageRecoveryVerificationRequest& request) {
+        if (sessions>=runtime::kRecoveryCandidateReviewSessions) return false;
+        if (sessions==0) {
+            first=request;
+        } else {
+            if (request.kind==RecoveryVerificationKind::kNote || first.kind==RecoveryVerificationKind::kNote ||
+                first.user_id!=request.user_id || first.device_id!=request.device_id ||
+                first.capture_id!=request.capture_id || first.manifest_sha256!=request.manifest_sha256 ||
+                first.journal.role!=request.journal.role || first.journal.bytes!=request.journal.bytes ||
+                first.journal.sha256!=request.journal.sha256) return false;
+            for (uint8_t i=0;i<sessions;++i) {
+                const auto& previous=Session(i);
+                if (previous.mode==request.mode || protocol::outbox::values::SameUuid(
+                    {previous.expected_session_id.data(),36},{request.expected_session_id.data(),36})) return false;
+            }
+            remaining[sessions-1]=request;
+        }
+        ++sessions;
+        return true;
+    }
 };
 
 struct StorageRecoveryVerificationResult {
@@ -47,8 +88,10 @@ struct StorageRecoveryVerificationResult {
     esp_err_t candidate_metadata_error = ESP_ERR_NOT_FOUND;
     uint16_t candidate_acknowledgements = 0;
     bool candidate_reviewed = false;
+    uint8_t verified_sessions = 0;
     uint64_t server_next_sequence = 0;
     std::array<uint8_t,32> manifest_sha256{}, originals_fingerprint{};
+    std::array<uint8_t,32> candidate_manifest_sha256{}, candidate_wire_sha256{};
     std::array<char,65> context_sha256{};
     bool complete = false;
 };
@@ -61,5 +104,9 @@ struct StorageRecoveryVerificationResult {
 esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationRequest&,
     const StorageRecoveryExportResult&, bool (*cancelled)(void*), void* context,
     int64_t deadline_us, StorageRecoveryVerificationResult*, const runtime::RecoveryCandidateStage* = nullptr);
+
+esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationPlan&,
+    const StorageRecoveryExportResult&, bool (*cancelled)(void*), void* context,
+    int64_t deadline_us, StorageRecoveryVerificationResult*, const runtime::RecoveryCandidateStage&);
 
 } // namespace wqn::services

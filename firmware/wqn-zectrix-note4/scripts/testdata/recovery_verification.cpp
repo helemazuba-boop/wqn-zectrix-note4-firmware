@@ -44,6 +44,7 @@ enum class Fault {
     kReceiptTime, kReceiptSequence, kReceiptAction, kIncomplete, kCancelled, kTimeout,
     kRecheckDrift, kRecheckUnproven, kFingerprint, kLateCancel,
     kCandidatePrefix, kCandidateSpoolDrift, kCandidateOtherExport, kCandidateCheckpoint, kCandidateMetadata,
+    kBatchUnknownAck, kBatchSecondReceiptMissing, kBatchOriginalDrift, kBatchStageDrift, kBatchCancel,
 };
 
 unsigned checks=0, failures=0, cases=0;
@@ -61,6 +62,10 @@ std::vector<std::string_view> steps;
 const RecoveryNativeState* admitted_state;
 int candidate_id = -1;
 unsigned candidate_rechecks = 0;
+bool batch_active=false,batch_rechecking=false;
+unsigned history_reads=0, live_originals=0;
+bool Second() { return batch_active && word_mode==word::Mode::kDictionary; }
+const char* ActiveSid() { return Second() ? kOtherSid : kSid; }
 
 bool Local() { return kind == RecoveryVerificationKind::kLocalWord; }
 bool Word() { return kind != RecoveryVerificationKind::kNote; }
@@ -98,8 +103,8 @@ esp_err_t Feed(RecoveryJournal& journal, unsigned index, bool other=false, bool 
     const auto request_id = RequestId(index);
     std::memcpy(row.data()+request_offset, request_id.data(), request_id.size());
     if (!ack) {
-        row[7] = ActionByte();
-        row[8] = ModeByte();
+        row[7] = batch_active ? (other?5:0) : ActionByte();
+        row[8] = batch_active ? (other?2:0) : ModeByte();
         SetNumber(row.data()+(Word() ? 12 : 10), 8, index);
         if (!Word()) SetNumber(row.data()+18, 8, index+1);
         SetNumber(row.data()+(Word() ? 20 : 26), 4, Word() ? LastOrdinal()+1 : 2);
@@ -113,7 +118,7 @@ esp_err_t Feed(RecoveryJournal& journal, unsigned index, bool other=false, bool 
 }
 template<class Session>
 void InitSession(Session& remote) {
-    CHECK(remote.session_id.assign(kSid, 36));
+    CHECK(remote.session_id.assign(ActiveSid(), 36));
     CHECK(remote.seed.assign("seed-1", 6));
     remote.progress_revision = 4;
 }
@@ -161,12 +166,14 @@ void NoteSession(BoundedNoteSessionData& remote) {
 esp_err_t Originals(const RecoveryNativeStateRequest& request, const RecoverySessionSourceBudget& budget,
     RecoveryNativeStateOwner* output, RecoveryNativeStateProof* proof) {
     CHECK(owner && budget.deadline_us == kDeadline);
+    if (batch_active) word_mode=static_cast<word::Mode>(request.session.mode);
     CHECK(request.domain == (Word() ? RecoveryJournalDomain::kWord : RecoveryJournalDomain::kNote));
     CHECK(request.session.mode == ModeByte() && request.journal.role == journal_role);
-    CHECK(request.retain_checkpoint_source == (candidate_id>=0));
+    CHECK(request.retain_checkpoint_source == (candidate_id>=0 && !batch_rechecking));
     steps.push_back("native");
     if (fault == Fault::kReadFailure) return ESP_ERR_INVALID_CRC;
     RecoveryNativeStateOwner state(new RecoveryNativeState{});
+    CHECK(++live_originals==1);
     state->domain = request.domain;
     state->context.pairing_binding_found = true;
     state->context.pairing_binding[0] = 19;
@@ -209,6 +216,10 @@ esp_err_t Originals(const RecoveryNativeStateRequest& request, const RecoverySes
     proof->native_state_complete = proof->contexts_rechecked = true;
     proof->local_descriptor_complete = proof->word_traversal_complete = Local();
     proof->fingerprint[0] = 9;
+    if (batch_active) {
+        proof->fingerprint[1] = request.session.mode+1;
+        if (batch_rechecking && !Second() && fault==Fault::kBatchOriginalDrift) proof->fingerprint[3]=1;
+    }
     admitted_state = state.get();
     *output = std::move(state);
     return ESP_OK;
@@ -227,6 +238,8 @@ bool IsStorageEvidenceBootModeActive() { return fault != Fault::kWrongBoot; }
 void RecoveryNativeStateDeleter::operator()(RecoveryNativeState* p) const {
     // Bounded owners normally use heap_caps_malloc. Release test-created ones
     // before the aggregate destructor releases its actual journal workspace.
+    CHECK(live_originals==1);
+    --live_originals;
     delete p->word.release();
     delete p->note.release();
     delete p->descriptor.release();
@@ -264,14 +277,17 @@ bool RecoveryCandidateJournalReview::Contains(const char* id,RecoveryJournalDoma
     return proposed && acknowledgements==1 && std::strcmp(proposed[0]->request_id(domain),id)==0;
 }
 esp_err_t ReviewRecoveryCandidateJournalOnOwner(const RecoveryCandidateStage&,const RecoveryNativeState& source,
-    const RecoveryNativeStateProof&,const RecoveryCandidateBudget&,RecoveryCandidateJournalReview* review) {
+    const RecoveryNativeStateProof&,const RecoveryCandidateBudget&,RecoveryCandidateJournalReview* review,RecoveryCandidateReviewSlot slot) {
     CHECK(owner && candidate_id>=0);
     if (fault==Fault::kCandidatePrefix) return ESP_ERR_INVALID_CRC;
+    CHECK(batch_active ? (slot.count==2 && slot.index==unsigned(Second())) : (slot.count==1 && slot.index==0));
+    const auto id=batch_active && Second() ? 98 : candidate_id;
     for (size_t i=0; i<source.journal.summary().pending; ++i) {
         const auto* pending=source.journal.record(RecoveryJournalGroup::kPending,i);
-        if (pending->request_id(source.domain)==RequestId(candidate_id)) {
+        if (pending->request_id(source.domain)==RequestId(id)) {
             review->proposed.reset(new const RecoveryJournalRecord*[1]{pending});
             review->acknowledgements=1;
+            review->total_acknowledgements=batch_active ? (fault==Fault::kBatchUnknownAck ? 3:2) : 1;
             review->checkpoint_error=fault==Fault::kCandidateCheckpoint ? ESP_ERR_INVALID_CRC : ESP_OK;
             review->metadata_error=fault==Fault::kCandidateCheckpoint || fault==Fault::kCandidateMetadata ?
                 ESP_ERR_INVALID_RESPONSE : ESP_OK;
@@ -284,7 +300,9 @@ esp_err_t RecheckRecoveryCandidateStageOnOwner(const RecoveryCandidateStage&,con
     const RecoveryCandidateSink* sink) {
     CHECK(owner && !sink && candidate_id>=0);
     ++candidate_rechecks;
-    return fault==Fault::kCandidateSpoolDrift ? ESP_ERR_INVALID_CRC : ESP_OK;
+    if (batch_rechecking) CHECK(candidate_rechecks==3 && history_reads==2 && live_originals==0);
+    return fault==Fault::kCandidateSpoolDrift || (batch_rechecking && fault==Fault::kBatchStageDrift) ?
+        ESP_ERR_INVALID_CRC : ESP_OK;
 }
 } // namespace wqn::runtime
 
@@ -294,7 +312,10 @@ esp_err_t ExecuteStorageTransactionNamed(StorageTransaction fn, void* context, c
     CHECK(!owner);
     steps.emplace_back(name);
     owner = true;
+    batch_rechecking=std::string_view(name)=="recovery-recheck-batch";
+    if (batch_rechecking) CHECK(history_reads==2);
     const auto status = fn(context);
+    batch_rechecking=false;
     owner = false;
     return status;
 }
@@ -309,11 +330,12 @@ esp_err_t FetchStorageRecoveryHistory(const RecoveryHistoryQuery& query, const R
     const RecoveryHistorySink& sink, RecoveryHistoryProof* proof) {
     CHECK(!owner && budget.deadline_us == kDeadline);
     CHECK(query.domain == (Word() ? RecoveryHistoryDomain::kWord : RecoveryHistoryDomain::kNote));
-    CHECK(std::string_view(query.session_id.data()) == kSid && std::string_view(query.user_id.data()) == kUser &&
+    CHECK(std::string_view(query.session_id.data()) == ActiveSid() && std::string_view(query.user_id.data()) == kUser &&
         std::string_view(query.device_id.data()) == kDevice);
     CHECK(query.pairing_binding[0] == 19 && query.source_mac[0] == 2 &&
-        query.elf_sha256[0] == 4 && query.manifest_sha256[0] == 6 && query.receipt_count == kObservations);
+        query.elf_sha256[0] == 4 && query.manifest_sha256[0] == 6 && query.receipt_count == (Second()?1:kObservations));
     steps.push_back("history");
+    ++history_reads;
     proof->http_status = 200;
     RecoveryContextPage page;
     Set(page.context_sha256, Hex('c'));
@@ -325,7 +347,7 @@ esp_err_t FetchStorageRecoveryHistory(const RecoveryHistoryQuery& query, const R
     page.session.optional_count = Local() ? 2 : 500;
     page.session.snapshot_count = page.session.scope_count = 1;
     page.session.progress_revision = 4;
-    page.session.next_sequence = 19;
+    page.session.next_sequence = Second()?99:19;
     // Actual SQL/wire values, independent of the native mapping.
     const bool dictionary = Word() && word_mode == word::Mode::kDictionary;
     const bool shuffle = Word() && word_mode == word::Mode::kShuffle;
@@ -383,10 +405,10 @@ esp_err_t FetchStorageRecoveryHistory(const RecoveryHistoryQuery& query, const R
             row = {};
             status = sink.receipt_id(at+i, &row.request_id, sink.context);
             if (status != ESP_OK) return status;
-            const auto index = at+i;
+            const auto index = Second()?98:at+i;
             const bool expected_id = std::string_view(row.request_id.data()) == RequestId(index);
             if (fault == Fault::kWrongReceiptId && index == 0) Set(row.request_id, RequestId(90));
-            row.state = index == 2 ? ReceiptState::kMissing :
+            row.state = index == 2 || (Second() && fault==Fault::kBatchSecondReceiptMissing) ? ReceiptState::kMissing :
                 index == 16 ? ReceiptState::kConflict : ReceiptState::kFound;
             row.sequence = fault == Fault::kReceiptSequence && index == 0 ? 19 : index;
             Set(row.item_id, fault == Fault::kWrongReceiptItem && index == 0 ? kSecondItem : kItem);
@@ -403,7 +425,7 @@ esp_err_t FetchStorageRecoveryHistory(const RecoveryHistoryQuery& query, const R
     proof->candidates = CandidateTotal();
     proof->receipts = query.receipt_count;
     proof->complete = fault != Fault::kIncomplete;
-    if (fault == Fault::kCancelled) cancelled = true;
+    if (fault == Fault::kCancelled || (Second() && fault==Fault::kBatchCancel)) cancelled = true;
     if (fault == Fault::kTimeout) now = budget.deadline_us;
     return ESP_OK;
 }
@@ -490,6 +512,70 @@ void Test(std::string_view name, Fault injection, RecoveryVerificationKind domai
             result.candidate_metadata_error == ESP_ERR_NOT_FOUND);
     }
 }
+void BatchTest(std::string_view name,Fault which,esp_err_t expected,bool swapped_pin=false)
+{
+    ++cases;
+    label=name;
+    fault=which;
+    batch_active=true; batch_rechecking=false;
+    kind=RecoveryVerificationKind::kServerWord;
+    word_mode=word::Mode::kSequential;
+    journal_role=RecoveryJournalCopyRole::kPrimary;
+    candidate_id=1;
+    candidate_rechecks=history_reads=0;
+    now=1000000;
+    owner=cancelled=false;
+    steps.clear();
+
+    StorageRecoveryExportResult exported;
+    exported.source_complete=exported.commit_acknowledged=exported.identity_available=exported.logical_manifest_verified=true;
+    exported.capture_id[0]=5;
+    exported.manifest_sha256[0]=6;
+    exported.mac[0]=2;
+    exported.firmware_elf_sha256[0]=4;
+    StorageRecoveryVerificationRequest request;
+    request.kind=kind;
+    Set(request.user_id,kUser); Set(request.device_id,kDevice);
+    request.capture_id=exported.capture_id; request.manifest_sha256=exported.manifest_sha256;
+    request.journal.sha256[0]=11;
+    request.session.sha256[0]=10;
+    Set(request.expected_session_id,kSid);
+    StorageRecoveryVerificationPlan plan;
+    plan.candidate_manifest_sha256[0]=0x51;
+    CHECK(plan.Add(request));
+    request.mode=2;
+    request.session.sha256[0]=12;
+    Set(request.expected_session_id,kOtherSid);
+    CHECK(plan.Add(request));
+    RecoveryCandidateStage stage;
+    stage.staged=true;
+    stage.source={exported.capture_id,exported.mac,exported.firmware_elf_sha256};
+    stage.source_manifest_sha256=exported.manifest_sha256;
+    stage.candidate.manifest_sha256=plan.candidate_manifest_sha256;
+    stage.transfer.files=5;
+    stage.wire_sha256.fill(0x52);
+    if (swapped_pin) stage.candidate.manifest_sha256[0]^=1;
+    const auto poll=[](void*) { return cancelled; };
+    StorageRecoveryVerificationResult result;
+    result.verified_sessions=80;
+    result.complete=true;
+    const auto error=RunStorageRecoveryVerificationBatch(plan,exported,poll,nullptr,kDeadline,&result,stage);
+    CHECK(error==expected && result.error==expected && live_originals==0);
+    if (expected==ESP_OK) {
+        CHECK(result.complete && result.verified_sessions==2 && result.candidate_acknowledgements==2 &&
+            result.other_session_observations==0 && result.found_receipts==17 && result.duplicate_observations==1 &&
+            result.candidate_metadata_error==ESP_OK && candidate_rechecks==3 && result.originals_fingerprint[0]!=0 &&
+            result.candidate_manifest_sha256==stage.candidate.manifest_sha256 && result.candidate_wire_sha256==stage.wire_sha256 &&
+            std::string_view(result.context_sha256.data()).size()==64 && result.context_sha256[0]!=0);
+    } else {
+        CHECK(!result.complete && result.verified_sessions==0 && result.candidate_acknowledgements==0 &&
+            result.found_receipts==0 && result.originals_fingerprint[0]==0 &&
+            result.candidate_manifest_sha256[0]==0 && result.candidate_wire_sha256[0]==0);
+        if (which==Fault::kBatchOriginalDrift) CHECK(candidate_rechecks==2 && history_reads==2);
+        if (swapped_pin) CHECK(steps.empty());
+    }
+    batch_active=false;
+}
 } // namespace
 
 int main() {
@@ -544,6 +630,13 @@ int main() {
     Test("recheck proof required", Fault::kRecheckUnproven, K::kNote, ESP_ERR_INVALID_STATE, P::kRecheck, true, true);
     Test("fingerprint mismatch", Fault::kFingerprint, K::kNote, ESP_ERR_INVALID_STATE, P::kRecheck, true, true);
     Test("late cancel after recheck", Fault::kLateCancel, K::kNote, ESP_ERR_INVALID_STATE, P::kRecheck, true, true);
+    BatchTest("batch Word two modes",Fault::kNone,ESP_OK);
+    BatchTest("batch cannot publish an ACK outside the confirmed sessions",Fault::kBatchUnknownAck,ESP_ERR_INVALID_RESPONSE);
+    BatchTest("batch second receipt missing discards the first result",Fault::kBatchSecondReceiptMissing,ESP_ERR_INVALID_RESPONSE);
+    BatchTest("batch earlier original changed after second HTTPS round",Fault::kBatchOriginalDrift,ESP_ERR_INVALID_STATE);
+    BatchTest("batch spooled candidate changed in final recheck",Fault::kBatchStageDrift,ESP_ERR_INVALID_CRC);
+    BatchTest("batch late cancellation clears the durable evidence result",Fault::kBatchCancel,ESP_ERR_INVALID_STATE);
+    BatchTest("confirm one candidate and then substitute another",Fault::kNone,ESP_ERR_INVALID_STATE,true);
     std::printf("Recovery verification: %u cases, %u checks, %u failures (host ports; NOT HIL)\n", cases, checks, failures);
     return failures != 0;
 }

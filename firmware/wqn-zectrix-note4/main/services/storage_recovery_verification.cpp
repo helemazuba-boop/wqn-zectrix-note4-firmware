@@ -85,6 +85,7 @@ struct Round {
     uint64_t last_ordinal=0;
     bool session_seen=false;
     const RecoveryCandidateStage* candidate=nullptr;
+    RecoveryCandidateReviewSlot slot{};
     RecoveryCandidateJournalReview candidate_journal{};
     uint16_t matched_candidate_acks=0;
 
@@ -133,7 +134,7 @@ esp_err_t ReadOriginals(void* context)
     if(round.candidate){
         round.staged.candidate_reviewed=true;
         round.staged.candidate_journal_error=ReviewRecoveryCandidateJournalOnOwner(*round.candidate,
-            *round.native,round.admitted,round.CandidateBudget(),&round.candidate_journal);
+            *round.native,round.admitted,round.CandidateBudget(),&round.candidate_journal,round.slot);
     }
     return round.Check();
 }
@@ -151,6 +152,8 @@ esp_err_t RecheckOriginals(void* context)
                 round.CandidateBudget());
             if(round.staged.candidate_journal_error==ESP_OK){
                 round.staged.candidate_acknowledgements=round.matched_candidate_acks;
+                round.staged.candidate_manifest_sha256=round.candidate->candidate.manifest_sha256;
+                round.staged.candidate_wire_sha256=round.candidate->wire_sha256;
                 round.staged.candidate_checkpoint_error=round.candidate_journal.checkpoint_error;
                 round.staged.candidate_metadata_error=round.candidate_journal.metadata_error;
             }
@@ -309,15 +312,11 @@ esp_err_t ComparePage(const RecoveryContextPage& page,void* context)
     round.pending=0;
     return ESP_OK;
 }
-} // namespace
-
-esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationRequest& input,
+esp_err_t VerifySession(const StorageRecoveryVerificationRequest& input,
     const StorageRecoveryExportResult& evidence,bool (*cancelled)(void*),void* context,int64_t deadline,
-    StorageRecoveryVerificationResult* result,const RecoveryCandidateStage* candidate)
+    StorageRecoveryVerificationResult* result,const RecoveryCandidateStage* candidate,
+    RecoveryCandidateReviewSlot slot,uint16_t* candidate_total)
 {
-    if(!result)return ESP_ERR_INVALID_ARG;
-    if(g_verifying.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;
-    Release release;
     const auto request=input;
     const auto exported=evidence;
     *result={};
@@ -342,6 +341,7 @@ esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationReques
     if(deadline-now>kRoundBudgetUs)return fail(ESP_ERR_INVALID_ARG);
 
     Round round{request,exported,{deadline,cancelled,context},{},{},{},{},{}};
+    round.slot=slot;
     const RecoveryCandidateStage staged_candidate=candidate?*candidate:RecoveryCandidateStage{};
     if(candidate){
         if(!staged_candidate.staged||staged_candidate.source.capture_id!=exported.capture_id||
@@ -404,7 +404,148 @@ esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationReques
     round.staged.retained_candidates=static_cast<uint16_t>(round.retained_seen);
     round.staged.error=ESP_OK;
     round.staged.complete=true;
+    round.staged.verified_sessions=1;
+    if(candidate_total)*candidate_total=round.candidate_journal.total_acknowledgements;
     *result=round.staged;
+    return ESP_OK;
+}
+
+struct BatchRecheck {
+    const StorageRecoveryVerificationPlan& plan;
+    const StorageRecoveryExportResult& exported;
+    const RecoveryCandidateStage& stage;
+    const RecoverySessionSourceBudget budget;
+    std::array<std::array<uint8_t,32>,kRecoveryCandidateReviewSessions> fingerprints{};
+};
+
+esp_err_t RecheckBatch(void* context)
+{
+    const auto& batch=*static_cast<const BatchRecheck*>(context);
+    for(uint8_t i=0;i<batch.plan.sessions;++i){
+        const auto request=batch.plan.Request(i);
+        // The admitted model owns one journal. Release it before the next
+        // iteration. Reobserve every fallback, content and NVS fingerprint
+        // after the last session's network I/O.
+        Round round{request,batch.exported,batch.budget,{},{},{},{},{}};
+        const auto error=ReadOriginals(&round);
+        if(error!=ESP_OK)return error;
+        if(round.admitted.fingerprint!=batch.fingerprints[i])return ESP_ERR_INVALID_STATE;
+    }
+    return RecheckRecoveryCandidateStageOnOwner(batch.stage,
+        {batch.budget.deadline_us,batch.budget.cancelled,batch.budget.context});
+}
+} // namespace
+
+esp_err_t RunStorageRecoveryVerification(const StorageRecoveryVerificationRequest& input,
+    const StorageRecoveryExportResult& evidence,bool (*cancelled)(void*),void* context,int64_t deadline,
+    StorageRecoveryVerificationResult* result,const RecoveryCandidateStage* candidate)
+{
+    if(!result)return ESP_ERR_INVALID_ARG;
+    if(g_verifying.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;
+    Release release;
+    return VerifySession(input,evidence,cancelled,context,deadline,result,candidate,{},nullptr);
+}
+
+esp_err_t RunStorageRecoveryVerificationBatch(const StorageRecoveryVerificationPlan& input,
+    const StorageRecoveryExportResult& evidence,bool (*cancelled)(void*),void* context,int64_t deadline,
+    StorageRecoveryVerificationResult* result,const RecoveryCandidateStage& candidate)
+{
+    if(!result)return ESP_ERR_INVALID_ARG;
+    if(g_verifying.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;
+    Release release;
+    // Snapshot the entire selection and stage before any owner callback.
+    const auto plan=input;
+    const auto exported=evidence;
+    const auto stage=candidate;
+    *result={};
+    const auto fail=[&](esp_err_t error){return result->error=error;};
+    if(plan.sessions<2 || plan.sessions>kRecoveryCandidateReviewSessions ||
+        !Present(plan.candidate_manifest_sha256))return fail(ESP_ERR_INVALID_ARG);
+    if(!stage.staged || stage.candidate.domain!=RecoveryCandidateDomain::kWord ||
+        stage.candidate.manifest_sha256!=plan.candidate_manifest_sha256 ||
+        stage.transfer.files!=plan.sessions+3)return fail(ESP_ERR_INVALID_STATE);
+    uint8_t modes=0;
+    for(uint8_t i=0;i<plan.sessions;++i){
+        const auto& row=plan.Session(i);
+        if(row.kind==RecoveryVerificationKind::kNote || row.mode>=kRecoveryCandidateReviewSessions ||
+            (modes&(1U<<row.mode)))return fail(ESP_ERR_INVALID_ARG);
+        modes|=1U<<row.mode;
+        for(uint8_t j=0;j<i;++j)
+            if(values::SameUuid(View(row.expected_session_id),View(plan.Session(j).expected_session_id)))
+                return fail(ESP_ERR_INVALID_ARG);
+    }
+
+    BatchRecheck recheck{plan,exported,stage,{deadline,cancelled,context}};
+    StorageRecoveryVerificationResult combined;
+    std::array<std::array<char,64>,kRecoveryCandidateReviewSessions> contexts{};
+    uint16_t total_acks=0;
+    size_t source_observations=0, seen=0;
+    const auto add=[](uint16_t& destination,uint16_t value) {
+        if(value>UINT16_MAX-destination)return false;
+        destination+=value;
+        return true;
+    };
+    for(uint8_t i=0;i<plan.sessions;++i){
+        const auto row=plan.Request(i);
+        StorageRecoveryVerificationResult session;
+        uint16_t journal_total=0;
+        const auto error=VerifySession(row,exported,cancelled,context,deadline,&session,&stage,
+            {plan.sessions,i},&journal_total);
+        result->phase=session.phase;
+        result->http_status=session.http_status;
+        if(error!=ESP_OK)return fail(error);
+        if(!session.complete || !session.candidate_reviewed || session.candidate_acknowledgements==0 ||
+            session.candidate_journal_error!=ESP_OK || session.candidate_checkpoint_error!=ESP_OK ||
+            session.candidate_metadata_error!=ESP_OK)return fail(ESP_ERR_INVALID_RESPONSE);
+        const size_t covered=size_t(session.found_receipts)+session.missing_receipts+
+            session.conflicting_receipts+session.duplicate_observations;
+        if(i==0){
+            total_acks=journal_total;
+            source_observations=covered+session.other_session_observations;
+        }else if(total_acks!=journal_total || source_observations!=covered+session.other_session_observations){
+            return fail(ESP_ERR_INVALID_STATE);
+        }
+        seen+=covered;
+        recheck.fingerprints[i]=session.originals_fingerprint;
+        std::copy_n(session.context_sha256.begin(),contexts[i].size(),contexts[i].begin());
+        if(!add(combined.candidate_acknowledgements,session.candidate_acknowledgements) ||
+            !add(combined.pins,session.pins) || !add(combined.retained_candidates,session.retained_candidates) ||
+            !add(combined.historical_candidates,session.historical_candidates) ||
+            !add(combined.found_receipts,session.found_receipts) ||
+            !add(combined.missing_receipts,session.missing_receipts) ||
+            !add(combined.conflicting_receipts,session.conflicting_receipts) ||
+            !add(combined.duplicate_observations,session.duplicate_observations))return fail(ESP_ERR_INVALID_SIZE);
+    }
+    if(combined.candidate_acknowledgements!=total_acks || seen>source_observations)
+        return fail(ESP_ERR_INVALID_RESPONSE);
+    result->phase=RecoveryVerificationPhase::kRecheck;
+    auto error=ExecuteStorageTransactionNamed(RecheckBatch,&recheck,"recovery-recheck-batch");
+    if(error!=ESP_OK)return fail(error);
+    if(cancelled&&cancelled(context))return fail(ESP_ERR_INVALID_STATE);
+    if(esp_timer_get_time()>=deadline)return fail(ESP_ERR_TIMEOUT);
+    const auto* fingerprints=reinterpret_cast<const uint8_t*>(recheck.fingerprints.data());
+    std::array<uint8_t,32> history_digest;
+    if(mbedtls_sha256(fingerprints,plan.sessions*sizeof(recheck.fingerprints[0]),
+        combined.originals_fingerprint.data(),0)!=0 ||
+        mbedtls_sha256(reinterpret_cast<const uint8_t*>(contexts.data()),plan.sessions*sizeof(contexts[0]),
+            history_digest.data(),0)!=0)return fail(ESP_FAIL);
+    constexpr char hex[]="0123456789abcdef";
+    for(size_t i=0;i<history_digest.size();++i){
+        combined.context_sha256[i*2]=hex[history_digest[i]>>4];
+        combined.context_sha256[i*2+1]=hex[history_digest[i]&15];
+    }
+    if(cancelled&&cancelled(context))return fail(ESP_ERR_INVALID_STATE);
+    if(esp_timer_get_time()>=deadline)return fail(ESP_ERR_TIMEOUT);
+    combined.complete=combined.candidate_reviewed=true;
+    combined.error=combined.candidate_journal_error=combined.candidate_checkpoint_error=combined.candidate_metadata_error=ESP_OK;
+    combined.phase=RecoveryVerificationPhase::kComplete;
+    combined.http_status=result->http_status;
+    combined.manifest_sha256=exported.manifest_sha256;
+    combined.candidate_manifest_sha256=stage.candidate.manifest_sha256;
+    combined.candidate_wire_sha256=stage.wire_sha256;
+    combined.other_session_observations=source_observations-seen;
+    combined.verified_sessions=plan.sessions;
+    *result=combined;
     return ESP_OK;
 }
 } // namespace wqn::services

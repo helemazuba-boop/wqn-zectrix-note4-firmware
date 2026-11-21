@@ -24,6 +24,14 @@ MUTATIONS = {
         "if(round.native->material_policy.duplicate_observations[source_index])continue;",
         "/* incorrectly query recurring receipt IDs */",
     ),
+    "skip-batch-original-recheck": (
+        "round.admitted.fingerprint!=batch.fingerprints[i]",
+        "(round.admitted.fingerprint!=batch.fingerprints[i] && false)",
+    ),
+    "skip-batch-ack-coverage": (
+        "combined.candidate_acknowledgements!=total_acks || seen>source_observations",
+        "seen>source_observations",
+    ),
     "skip-source-recheck": (
         "round.rechecked.fingerprint!=round.admitted.fingerprint",
         "false",
@@ -53,7 +61,9 @@ def main():
         temp = Path(folder)
         headers = {
             "sdkconfig.h": "#pragma once\n",
-            "mbedtls/sha256.h": "#pragma once\nstruct mbedtls_sha256_context {};\n",
+            "mbedtls/sha256.h": "#pragma once\n#include <openssl/sha.h>\nstruct mbedtls_sha256_context {};\n"
+                "inline int mbedtls_sha256(const unsigned char* p,size_t n,unsigned char* out,int) "
+                "{return SHA256(p,n,out) ? 0 : 1;}\n",
             "esp_timer.h": "#pragma once\n#include <cstdint>\nint64_t esp_timer_get_time();\n",
             "esp_heap_caps.h": (
                 "#pragma once\n#include <cstddef>\nconstexpr unsigned MALLOC_CAP_SPIRAM=1, MALLOC_CAP_8BIT=2;\n"
@@ -110,7 +120,7 @@ def main():
             str(ROOT / "main/runtime/recovery_journal.cpp"),
             str(ROOT / "main/runtime/recovery_material_policy.cpp"),
             str(ROOT / "scripts/testdata/recovery_verification.cpp"),
-            str(production), str(names), str(crc), "-o", str(binary),
+            str(production), str(names), str(crc), "-lcrypto", "-o", str(binary),
         ], check=True, timeout=60)
         return subprocess.run([str(binary)], timeout=30, env={
             **os.environ, "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1", "UBSAN_OPTIONS": "halt_on_error=1",

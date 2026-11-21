@@ -23,7 +23,6 @@ struct Request {
     StorageRecoveryOperation operation = StorageRecoveryOperation::kInspect;
     runtime::StorageRecoverySnapshot expected;
     int64_t deadline_us = 0;
-    StorageRecoveryVerificationRequest verification;
 };
 static_assert(std::is_trivially_copyable_v<Request>);
 static_assert(std::is_trivially_copyable_v<StorageRecoveryResult>);
@@ -32,7 +31,7 @@ static_assert(std::is_trivially_copyable_v<StorageRecoveryResult>);
 Request g_request;
 StorageRecoveryResult g_result;
 StorageRecoveryExportResult g_last_logical_export;
-StorageRecoveryVerificationRequest g_received_plan;
+StorageRecoveryVerificationPlan g_received_plan;
 uint32_t g_plan_id = 0;
 int64_t g_plan_expires_us = 0;
 StorageRecoveryVerificationResult g_verification;
@@ -51,12 +50,14 @@ bool g_starting = false;
 bool ExportCancelled(void*) { return g_export_cancelled.load(std::memory_order_acquire); }
 bool ReadCancelled(void*) { return g_active_read.load(std::memory_order_acquire) == 0; }
 void ExportProgress(uint32_t bytes, void*) { g_export_progress.store(bytes, std::memory_order_release); }
-bool HasCandidateFor(const StorageRecoveryVerificationRequest& plan) {
-    const auto domain = plan.kind == RecoveryVerificationKind::kNote ?
+bool HasCandidateFor(const StorageRecoveryVerificationPlan& plan) {
+    const auto domain = plan.first.kind == RecoveryVerificationKind::kNote ?
         runtime::RecoveryCandidateDomain::kNote : runtime::RecoveryCandidateDomain::kWord;
     return g_staged_candidate.staged && g_staged_candidate.candidate.domain == domain &&
-        g_staged_candidate.source.capture_id == plan.capture_id &&
-        g_staged_candidate.source_manifest_sha256 == plan.manifest_sha256;
+        g_staged_candidate.source.capture_id == plan.first.capture_id &&
+        g_staged_candidate.source_manifest_sha256 == plan.first.manifest_sha256 &&
+        (plan.sessions==1 || (g_staged_candidate.candidate.manifest_sha256==plan.candidate_manifest_sha256 &&
+            g_staged_candidate.transfer.files==plan.sessions+3));
 }
 
 esp_err_t RunOnStorageOwner(void*)
@@ -114,9 +115,15 @@ void Coordinator(void*)
         g_result.operation = g_request.operation;
         if (g_request.operation == StorageRecoveryOperation::kVerifyHistory) {
             g_verification = {};
-            g_result.error = RunStorageRecoveryVerification(g_request.verification, g_last_logical_export,
-                ReadCancelled, nullptr, g_request.deadline_us, &g_verification,
-                HasCandidateFor(g_request.verification) ? &g_staged_candidate : nullptr);
+            const bool candidate=HasCandidateFor(g_received_plan);
+            if (g_received_plan.sessions>1) {
+                g_result.error = candidate ? RunStorageRecoveryVerificationBatch(g_received_plan, g_last_logical_export,
+                    ReadCancelled, nullptr, g_request.deadline_us, &g_verification, g_staged_candidate) : ESP_ERR_INVALID_STATE;
+            } else {
+                g_result.error = RunStorageRecoveryVerification(g_received_plan.first, g_last_logical_export,
+                    ReadCancelled, nullptr, g_request.deadline_us, &g_verification, candidate ? &g_staged_candidate : nullptr);
+            }
+            g_received_plan.sessions = 0;
             if (g_active_read.exchange(0, std::memory_order_acq_rel) == 0 && g_verification.complete) {
                 g_verification = {};
                 g_result.error = ESP_ERR_INVALID_STATE;
@@ -140,7 +147,7 @@ void Coordinator(void*)
                 if (g_result.error == ESP_OK) {
                     g_plan_id = g_request.operation_id;
                     g_plan_expires_us = esp_timer_get_time() + kPlanReviewUs;
-                } else g_received_plan = {};
+                } else g_received_plan.sessions = 0;
             }
         }
         g_request = {};
@@ -163,16 +170,16 @@ bool Submit(StorageRecoveryOperation operation,
             std::memory_order_acq_rel, std::memory_order_acquire)) return false;
     const bool verify = operation == StorageRecoveryOperation::kVerifyHistory;
     const auto now = esp_timer_get_time();
-    if (verify && (plan_id == 0 || plan_id != g_plan_id || now >= g_plan_expires_us)) {
+    if (verify && (plan_id == 0 || plan_id != g_plan_id || now >= g_plan_expires_us ||
+        g_received_plan.sessions==0 || (g_received_plan.sessions>1 && !HasCandidateFor(g_received_plan)))) {
         g_state.store(State::kIdle, std::memory_order_release);
         return false;
     }
     uint32_t id = g_next_id.fetch_add(1, std::memory_order_relaxed);
     if (id == 0) id = g_next_id.fetch_add(1, std::memory_order_relaxed);
-    g_request = {id, operation, snapshot, 0,
-        verify ? g_received_plan : StorageRecoveryVerificationRequest{}};
+    g_request = {id, operation, snapshot, 0};
     g_plan_id = 0;
-    g_received_plan = {};
+    if (!verify) g_received_plan.sessions = 0;
     const bool export_operation = operation == StorageRecoveryOperation::kExportLogical || operation == StorageRecoveryOperation::kExportRaw;
     g_export_progress.store(0, std::memory_order_relaxed);
     g_export_cancelled.store(false, std::memory_order_relaxed);
@@ -264,8 +271,15 @@ bool ReadStorageRecoveryPlan(uint32_t id, StorageRecoveryPlanSummary* output)
     if (!output || id == 0 || g_state.load(std::memory_order_acquire) != State::kDone ||
         g_result.operation != StorageRecoveryOperation::kReceiveVerificationPlan ||
         g_result.operation_id != id || g_plan_id != id) return false;
-    *output = {g_received_plan.kind, g_received_plan.mode, g_received_plan.expected_session_id,
-        g_received_plan.journal.role, HasCandidateFor(g_received_plan)};
+    *output = {};
+    output->sessions = g_received_plan.sessions;
+    output->journal_role = g_received_plan.first.journal.role;
+    output->review_candidate_journal = HasCandidateFor(g_received_plan);
+    for (uint8_t i=0;i<output->sessions;++i) {
+        const auto& session=g_received_plan.Session(i);
+        auto& target=i==0 ? static_cast<StorageRecoveryPlanSessionSummary&>(*output) : output->remaining[i-1];
+        target={session.kind,session.mode,session.expected_session_id};
+    }
     return true;
 }
 bool SubmitStorageRecoveryVerification(uint32_t plan_id, bool confirmed, uint32_t* id)

@@ -45,7 +45,8 @@ def cases():
     result.append(Case('recovery_verification', 'R-08: one read-only admitted original, cloud history and final source recheck round',
                        'runtime', ('test_recovery_verification.py',)))
     for mutation in ('duplicate-receipts', 'skip-source-recheck', 'ignore-receipt-time', 'ignore-retained-candidate',
-                     'use-policy-version-as-ordering', 'allow-unconfirmed-candidate-acks', 'skip-candidate-spool-recheck'):
+                     'use-policy-version-as-ordering', 'allow-unconfirmed-candidate-acks', 'skip-candidate-spool-recheck',
+                     'skip-batch-original-recheck', 'skip-batch-ack-coverage'):
         result.append(Case(f'recovery-verification-{mutation}', 'R-08: unchanged source, unique receipts and exact semantic binding',
                            'controls', ('test_recovery_verification.py', '--mutation', mutation), r'^FAIL verification ',
                            r'Recovery verification: \d+ cases, \d+ checks, [1-9]\d* failures \(host ports; NOT HIL\)'))

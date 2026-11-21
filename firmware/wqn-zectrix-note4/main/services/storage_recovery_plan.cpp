@@ -132,10 +132,15 @@ esp_err_t Write(std::string_view line, const Budget& budget)
 } // namespace
 
 esp_err_t ReceiveStorageRecoveryPlanOnOwner(const StorageRecoveryExportResult& exported,
-    bool (*cancelled)(void*), void* context, int64_t deadline, StorageRecoveryVerificationRequest* output)
+    bool (*cancelled)(void*), void* context, int64_t deadline, StorageRecoveryVerificationPlan* output)
 {
     if (!output) return ESP_ERR_INVALID_ARG;
     *output = {};
+    struct ClearOnFailure {
+        StorageRecoveryVerificationPlan& plan;
+        bool complete=false;
+        ~ClearOnFailure() { if (!complete) plan={}; }
+    } clear{*output};
     if (!IsStorageServiceTask() || !exported.logical_manifest_verified || !exported.identity_available ||
         !exported.source_complete || !exported.commit_acknowledged || exported.error != ESP_OK ||
         exported.source_error != ESP_OK || exported.transfer_error != ESP_OK)
@@ -173,6 +178,7 @@ esp_err_t ReceiveStorageRecoveryPlanOnOwner(const StorageRecoveryExportResult& e
     if (error != ESP_OK) return error;
 
     used=0;
+    uint8_t announced=0;
     for (size_t consumed=0; consumed<kMaxInput;) {
         error=budget.Check();
         if (error != ESP_OK) return error;
@@ -189,21 +195,47 @@ esp_err_t ReceiveStorageRecoveryPlanOnOwner(const StorageRecoveryExportResult& e
         std::string_view line(text,used);
         used=0;
         if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-        constexpr auto prefix = "WQVP1 P "sv;
+        constexpr auto prefix = "WQVP1 "sv;
         if (line.substr(0,prefix.size()) != prefix) continue;
         line.remove_prefix(prefix.size());
-        if (line.size() <= challenge.size() || line[challenge.size()] != ' ' ||
-            line.substr(0,challenge.size()) != std::string_view(challenge.data(),challenge.size())) continue;
-        line.remove_prefix(challenge.size()+1);
-        StorageRecoveryVerificationRequest request;
-        if (!Decode(line,&request)) return ESP_ERR_INVALID_RESPONSE;
-        request.capture_id=exported.capture_id;
-        request.manifest_sha256=exported.manifest_sha256;
+        if (line.size()<2+challenge.size() || line[1]!=' ' ||
+            line.substr(2,challenge.size())!=std::string_view(challenge.data(),challenge.size()) ||
+            (line.size()>2+challenge.size() && line[2+challenge.size()]!=' ')) continue;
+        const char role=line.front();
+        line.remove_prefix(2+challenge.size());
+        if (role=='E') {
+            if (!line.empty() || announced==0 || output->sessions!=announced) return ESP_ERR_INVALID_RESPONSE;
+        } else {
+            if (line.empty()) return ESP_ERR_INVALID_RESPONSE;
+            line.remove_prefix(1);
+            if (role=='B') {
+                if (announced!=0 || output->sessions!=0 || line.size()!=66 || line[1]!=' ' ||
+                    line[0]<'2' || line[0]>'0'+runtime::kRecoveryCandidateReviewSessions)
+                    return ESP_ERR_INVALID_RESPONSE;
+                announced=static_cast<uint8_t>(line[0]-'0');
+                for (size_t i=0;i<output->candidate_manifest_sha256.size();++i) {
+                    const int high=Nibble(line[2+i*2]),low=Nibble(line[3+i*2]);
+                    if (high<0 || low<0) return ESP_ERR_INVALID_RESPONSE;
+                    output->candidate_manifest_sha256[i]=static_cast<uint8_t>(16*high+low);
+                }
+                if (std::none_of(output->candidate_manifest_sha256.begin(),output->candidate_manifest_sha256.end(),
+                        [](uint8_t byte){return byte!=0;})) return ESP_ERR_INVALID_RESPONSE;
+                continue;
+            }
+            if (role!='P' || (announced!=0 && output->sessions>=announced)) return ESP_ERR_INVALID_RESPONSE;
+            StorageRecoveryVerificationRequest request;
+            if (!Decode(line,&request)) return ESP_ERR_INVALID_RESPONSE;
+            if (announced!=0 && request.kind==RecoveryVerificationKind::kNote) return ESP_ERR_INVALID_RESPONSE;
+            request.capture_id=exported.capture_id;
+            request.manifest_sha256=exported.manifest_sha256;
+            if (!output->Add(request)) return ESP_ERR_INVALID_RESPONSE;
+            if (announced!=0) continue;
+        }
         append("WQVP1 A "sv); append({challenge.data(),challenge.size()}); append("\n"sv);
         error=Write({text,used},budget);
         if (error != ESP_OK) return error;
         if ((error=budget.Check()) != ESP_OK) return error;
-        *output=request;
+        clear.complete=true;
         return ESP_OK;
     }
     return ESP_ERR_INVALID_SIZE;
