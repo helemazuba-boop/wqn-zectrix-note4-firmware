@@ -730,6 +730,9 @@ def main():
         if command in ('verify-plan', 'candidate', 'verify-candidate'):
             item.add_argument('--plan', type=Path, required=True)
             item.add_argument('--plan-sha256', required=True)
+        if command in ('candidate', 'verify-candidate'):
+            item.add_argument('--rebuild-damaged', action='store_true',
+                              help='rebuild from intact frames when every published copy is damaged')
         if command == 'verify-candidate':
             item.add_argument('--candidate', type=Path, required=True)
             item.add_argument('--candidate-manifest-sha256', required=True)
@@ -755,9 +758,10 @@ def main():
             common = (sys.modules[__name__], args.source_bundle, args.source_manifest_sha256,
                 args.evidence, args.evidence_manifest_sha256, args.plan, args.plan_sha256)
             if args.command == 'candidate':
-                result = native_candidate.generate(*common, args.output, **nvs_options)
+                result = native_candidate.generate(*common, args.output, rebuild_damaged=args.rebuild_damaged, **nvs_options)
             else:
-                result = native_candidate.verify(*common, args.candidate, args.candidate_manifest_sha256, **nvs_options)
+                result = native_candidate.verify(*common, args.candidate, args.candidate_manifest_sha256,
+                    rebuild_damaged=args.rebuild_damaged, **nvs_options)
         else:
             plan = review_plan(args.source_bundle, args.source_manifest_sha256, args.evidence, args.evidence_manifest_sha256,
                 **nvs_options, output=args.output if args.command == 'plan' else None)

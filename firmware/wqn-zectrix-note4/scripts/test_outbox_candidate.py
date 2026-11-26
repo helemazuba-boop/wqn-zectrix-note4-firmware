@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Native candidate production replay + raw evidence tests. NOT HIL."""
 import argparse
+import base64
 import json
 from pathlib import Path
 import struct
@@ -31,10 +32,18 @@ class CandidateTests(unittest.TestCase):
     def tearDownClass(cls):
         fixtures.ReconcileTests.tearDownClass()
 
-    def context(self, domain='word', names=None):
+    def context(self, domain='word', names=None, receipt_state=None):
         case = fixtures.ReconcileTests(); self.addCleanup(case.doCleanups)
         case.source(domain=domain, names=names)
-        evidence, pin, _ = case.collect()
+        def transport(endpoint, token, body, allow, timeout):
+            reply=case.reply(json.loads(body))
+            for item in reply['data']['receipts']:
+                state=receipt_state.get(item['request_id'])
+                if state:
+                    item.update(state=state, observation=None)
+            return {'http_status': 200, 'raw': base64.b64encode(api.encoded(reply)).decode(), 'error': None}
+
+        evidence, pin, _ = case.collect(transport if receipt_state else None)
         plan = api.review_plan(case.bundle, case.pin, evidence, pin)
         plan_dir = case.root/'review'; api.start_output(plan_dir)
         plan_pin = api.finish_output(plan_dir, 'plan.json', plan)
@@ -91,7 +100,7 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(state['next_sequence'],10)
         self.assertEqual(self.verify()['status'],'native_candidate_verified')
 
-    def multi_word_context(self):
+    def multi_word_context(self, damaged=False):
         session=bytearray((self.native/'word/checkpoint-session.bin').read_bytes())
         other_sid='11111111-1111-1111-1111-111111111112'
         original_sid=b'11111111-1111-1111-1111-111111111111'
@@ -103,8 +112,11 @@ class CandidateTests(unittest.TestCase):
             journal[offset+24]=ord('a')
             if journal[offset+6]==1: journal[offset+89:offset+125]=other_sid.encode()
             struct.pack_into('<I',journal,offset+196,f.journal_crc(journal[offset:offset+196]))
-        self.context(names={'wout.v1':(self.native/'word/healthy.bin').read_bytes()+journal,
-            'wsq.v1':'checkpoint-session.bin','wsr.v1':bytes(session)})
+        primary = (self.native/'word/healthy.bin').read_bytes() + journal
+        sources = {'wout.v1': bytes(primary), 'wsq.v1': 'checkpoint-session.bin', 'wsr.v1': bytes(session)}
+        if damaged:
+            sources['wout.v1'] += b'torn'
+        self.context(names=sources)
 
     def test_every_word_mode_uses_the_same_complete_candidate_journal(self):
         self.multi_word_context()
@@ -205,6 +217,135 @@ class CandidateTests(unittest.TestCase):
         self.context();self.generate();(self.output/'extra').write_bytes(b'unknown')
         with self.assertRaisesRegex(api.EvidenceError,'NATIVE_CANDIDATE_FILE_INVENTORY_MISMATCH'):self.verify()
 
+    def damaged_context(self, domain='word', receipt_state=None, conflicting=False, extra=None):
+        prefix = f.LAYOUTS[domain].prefix
+        size = f.LAYOUTS[domain].record.size
+        clean = (self.native/domain/'healthy.bin').read_bytes()
+        primary = bytearray(clean)
+        primary[2*size-1] ^= 1
+        backup = bytearray(clean)
+        backup[size-1] ^= 1
+        if conflicting:
+            at = 4*size
+            backup[at+9] ^= 1
+            struct.pack_into('<I', backup, at+size-4, f.journal_crc(backup[at:at+size-4]))
+        names = {prefix+'.v1': bytes(primary)+b'torn', prefix+'.bak': bytes(backup),
+                 ('wsq.v1' if domain == 'word' else 'nses.v1'): 'checkpoint-session.bin', **(extra or {})}
+        return self.context(domain, names, receipt_state)
+
+    def test_damaged_candidate_replays_word_and_note_with_suspended_rows(self):
+        for domain in ('word', 'note'):
+            with self.subTest(domain=domain):
+                plan = self.damaged_context(domain)
+                before = {p.name: p.read_bytes() for p in self.case.bundle.iterdir()}
+                self.assertEqual(plan['proposed_operations'], [])
+                result = M.generate(*self.common, self.output, rebuild_damaged=True)
+                self.assertEqual(result['status'], 'damaged_native_candidate_prepared')
+                self.assertEqual(result['proposed_operations'], 2)
+                manifest = json.loads((self.output/'manifest.json').read_bytes())
+                self.assertEqual(manifest['format'], 'wqn-outbox-damaged-native-candidate-v1')
+                self.assertFalse(manifest['installation_ready'])
+                self.assertFalse(manifest['repair_authorized'])
+                counts = f.analyze(self.output/'journal.v1', domain)['prefix_counts']
+                self.assertEqual((counts['acknowledged'], counts['pending'], counts['suspended']), (2, 0, 1))
+                proof = json.loads((self.output/'source-provenance.json').read_bytes())
+                self.assertEqual(len(proof['facts']), 3)
+                self.assertEqual(len(proof['facts'][-1]['sources']), 2)
+                self.assertEqual(sum(row['reason'] == 'damaged' for row in proof['unresolved_ranges']), 2)
+                self.assertTrue(any(row['reason']=='partial-tail' for row in proof['unresolved_ranges']))
+                self.assertEqual(before, {p.name: p.read_bytes() for p in self.case.bundle.iterdir()})
+                self.assertEqual(M.verify(*self.common, self.output, result['candidate_manifest_sha256'],
+                    rebuild_damaged=True)['status'], 'native_candidate_verified')
+
+    def test_damaged_candidate_keeps_not_found_pending_and_holds_old_ack(self):
+        missing = {'request-one-00001': 'not_found', 'request-two-00002': 'not_found',
+                   'request-three-003': 'not_found'}
+        self.damaged_context(receipt_state=missing)
+        result = M.generate(*self.common, self.output, rebuild_damaged=True)
+        self.assertEqual(result['proposed_operations'], 0)
+        proof = json.loads((self.output/'source-provenance.json').read_bytes())
+        states = {fact['request_id']: fact['disposition'] for fact in proof['facts']}
+        self.assertEqual(states, {'request-two-00002': 'suspended', 'request-three-003': 'pending'})
+        self.assertTrue(any(row['reason']=='held_receipt' for row in proof['unresolved_ranges']))
+        counts = f.analyze(self.output/'journal.v1', 'word')['prefix_counts']
+        self.assertEqual((counts['acknowledged'], counts['pending'], counts['suspended']), (0, 1, 1))
+
+    def test_damaged_candidate_holds_conflicting_variants_and_detects_provenance_change(self):
+        self.damaged_context(conflicting=True)
+        result = M.generate(*self.common, self.output, rebuild_damaged=True)
+        path = self.output/'source-provenance.json'
+        proof = json.loads(path.read_bytes())
+        self.assertEqual(result['proposed_operations'], 1)
+        self.assertEqual(sum(row['reason']=='held_identity_conflict' for row in proof['unresolved_ranges']), 2)
+        proof['unresolved_ranges'].pop()
+        path.write_bytes(api.encoded(proof))
+        with self.assertRaisesRegex(api.EvidenceError, 'NATIVE_CANDIDATE_DIFFERS_FROM_RECOMPUTED_BYTES'):
+            M.verify(*self.common, self.output, result['candidate_manifest_sha256'], rebuild_damaged=True)
+
+    def test_damaged_candidate_refuses_corrupt_rejection_evidence(self):
+        self.damaged_context(extra={'wrej.v1': b'torn-reject'})
+        with self.assertRaisesRegex(api.EvidenceError, 'DAMAGED_DISPOSITION_INPUT_UNCERTAIN'):
+            M.generate(*self.common, self.output, rebuild_damaged=True)
+        self.assertFalse(self.output.exists())
+
+    def damaged_pages(self, domain, count):
+        layout = f.LAYOUTS[domain]
+        size = layout.record.size
+        clean = (self.native/domain/'healthy.bin').read_bytes()
+        first, second = bytearray(clean[size:2*size]), bytearray(clean[:size])
+        first[-1] ^= 1
+        second[-1] ^= 1
+        for index in range(count):
+            row = bytearray(clean[4*size:5*size])
+            if domain == 'word':
+                struct.pack_into('<Q', row, 12, index+9)
+            else:
+                struct.pack_into('<QQ', row, 10, index+9, index+10)
+            request = f'damaged-recovery-{index:04d}'.encode()
+            at = layout.request_offset
+            row[at:at+65] = request+b'\0'*(65-len(request))
+            struct.pack_into('<I', row, size-4, f.journal_crc(row[:-4]))
+            # Interleave the copies so frame order is reconstructed by the
+            # retained session sequence, including records across pages.
+            (first if index%2==0 else second).extend(row)
+        stem = 'wsq' if domain == 'word' else 'nses'
+        self.context(domain, {layout.prefix+'.v1': bytes(first), layout.prefix+'.rec': bytes(second),
+                              stem+'.v1': 'checkpoint-session.bin'})
+
+    def test_damaged_candidate_replays_more_than_a_recovery_page(self):
+        self.damaged_pages('word', 36)
+        result = M.generate(*self.common, self.output, rebuild_damaged=True)
+        self.assertEqual(result['proposed_operations'], 36)
+        manifest = json.loads((self.output/'manifest.json').read_bytes())
+        self.assertEqual(manifest['recovered_facts'], 36)
+        proof = json.loads((self.output/'source-provenance.json').read_bytes())
+        self.assertEqual([fact['sequence'] for fact in proof['facts']], list(range(9,45)))
+        state = checkpoint.decode_session((self.output/'checkpoint-00.v1').read_bytes(), 'word')['value']
+        self.assertEqual(state['next_sequence'], 45)
+
+    def test_damaged_prefix_can_exceed_note_live_queue_before_authenticated_acks(self):
+        self.damaged_pages('note', 1001)
+        result = M.generate(*self.common, self.output, rebuild_damaged=True)
+        self.assertEqual(result['proposed_operations'], 1001)
+        report = f.analyze(self.output/'journal.v1', 'note')
+        self.assertEqual(report['native_error_code'], 0)
+        self.assertEqual((report['prefix_counts']['acknowledged'], report['prefix_counts']['pending']), (1001, 0))
+
+    def test_damaged_candidate_replays_two_word_modes_in_one_journal(self):
+        self.multi_word_context(damaged=True)
+        result = M.generate(*self.common, self.output, rebuild_damaged=True)
+        self.assertEqual(result['proposed_operations'], 4)
+        proof = json.loads((self.output/'proof.json').read_bytes())
+        self.assertEqual(len(proof['sessions']), 2)
+        self.assertEqual([data['native']['matching_proposals'] for data in proof['sessions']], [2, 2])
+        self.assertEqual([data['native']['checkpoint_next_sequence'] for data in proof['sessions']], [10, 10])
+
+    def test_damaged_cli_requires_opt_in_for_generate_and_verify(self):
+        self.damaged_context()
+        with self.assertRaisesRegex(api.EvidenceError, 'NATIVE_NO_ACK_PROPOSALS'):
+            M.generate(*self.common, self.output)
+        self.check_candidate_cli('--rebuild-damaged')
+
     def test_native_failure_preserves_incomplete_state(self):
         self.context()
         with patch.object(M,'Driver',side_effect=M.NativeError('NATIVE_BUILD_FAILED',b'synthetic compiler diagnosis')):
@@ -251,7 +392,10 @@ class CandidateTests(unittest.TestCase):
 
     def test_cli_native_generation_and_offline_verification(self):
         self.context()
-        common=['--source-bundle',str(self.common[1]),'--source-manifest-sha256',self.common[2],
+        self.check_candidate_cli()
+
+    def check_candidate_cli(self, *options):
+        common=[*options,'--source-bundle',str(self.common[1]),'--source-manifest-sha256',self.common[2],
             '--evidence',str(self.common[3]),'--evidence-manifest-sha256',self.common[4],
             '--plan',str(self.common[5]),'--plan-sha256',self.common[6]]
         base=[sys.executable,str(ROOT/'scripts/outbox_reconcile.py')]
@@ -276,6 +420,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mutation',choices=('trust-candidate','normalize-unknown-session',
                                             'skip-final-receipts','skip-final-plan-pin'))
+    parser.add_argument('--scope', choices=('all', 'intact', 'damaged'), default='all')
     args=parser.parse_args()
     global M
     if args.mutation:
@@ -299,7 +444,9 @@ def main():
             old='SessionBytes(original) != original_session'
             if template.count(old)!=1:raise ValueError('native roundtrip mutation boundary drift')
             M.native_template=lambda:template.replace(old,'false')
-    suite=unittest.defaultTestLoader.loadTestsFromTestCase(CandidateTests)
+    names = unittest.defaultTestLoader.getTestCaseNames(CandidateTests)
+    suite = unittest.TestSuite(CandidateTests(name) for name in names if args.scope == 'all' or
+        name.startswith('test_damaged_') == (args.scope == 'damaged'))
     result=unittest.TextTestRunner(verbosity=2,resultclass=SemanticResult if args.mutation else unittest.TextTestResult).run(suite)
     print(f'Native outbox candidate: {result.testsRun} scenarios, {len(result.failures)} failures, {len(result.errors)} errors (NOT HIL)',flush=True)
     return 0 if result.wasSuccessful() else 1

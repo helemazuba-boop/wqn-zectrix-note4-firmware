@@ -340,7 +340,7 @@ def cases():
         ('outbox_forensics', 'R-08 ongoing: offline raw preservation and native journal/SDK CRC parity', ()),
         ('outbox_reconcile', 'R-08 ongoing: pinned raw evidence, authenticated receipts and non-authorizing review plans', ()),
         ('outbox_checkpoint', 'R-08 ongoing: native codec parity and local candidate checkpoint validation', ()),
-        ('outbox_candidate', 'R-08 ongoing: native combined replay, append-only candidates and independent verification', ()),
+        ('outbox_candidate', 'R-08: native combined replay, append-only candidates and independent verification', ('--scope','intact')),
         ('problem_outbox_recovery', 'R-09: actual SDK JSON/CRC, read proof and durable raw preservation before lossy repair', ()),
         ('problem_empty_cache', 'Problem owner query cache and preservation failure propagation through libc transactions', ()),
         ('storage_maintenance', 'R-08 ongoing: owner-only raw NVS evidence and no stale cursor fallback', ()),
@@ -423,9 +423,11 @@ def cases():
         result.append(Case(f'checkpoint-{mutation}', 'R-08 ongoing: representable checkpoint and unverified NVS context', 'controls',
                            ('test_outbox_checkpoint.py', '--mutation', mutation), r'^FAIL checkpoint:',
                            r'Outbox checkpoint: \d+ scenarios, [1-9]\d* failures, 0 errors \(NOT HIL\)'))
+    result.append(Case('outbox_damaged_candidate', 'R-08: reconstruct intact frames, keep unknown ranges and verify native Word/Note replay',
+                       'runtime', ('test_outbox_candidate.py', '--scope', 'damaged')))
     for mutation in ('trust-candidate', 'normalize-unknown-session', 'skip-final-receipts', 'skip-final-plan-pin'):
         result.append(Case(f'native-candidate-{mutation}', 'R-08 ongoing: independent native recomputation and exact retained bytes', 'controls',
-                           ('test_outbox_candidate.py', '--mutation', mutation), r'^FAIL native-candidate:',
+                           ('test_outbox_candidate.py', '--scope', 'intact', '--mutation', mutation), r'^FAIL native-candidate:',
                            r'Native outbox candidate: \d+ scenarios, [1-9]\d* failures, 0 errors \(NOT HIL\)'))
     result.append(Case('word_offline_dispatch-force-network', 'Offline words: reject network demand for cached controls', 'controls',
                        ('test_word_offline_dispatch.py', '--mutation', 'force-network'), r'^FAIL:',

@@ -108,6 +108,11 @@ bool Expand(const Session& retained,const wqn::LocalWordSessionDescriptor& descr
 #endif
 
 int main(int argc, char** argv) {
+    const bool recovered = argc > 1 && std::strcmp(argv[1], "--recovered-source") == 0;
+    if (recovered) {
+        ++argv;
+        --argc;
+    }
     if (argc < 6 || argc > 8) return Fail("NATIVE_ARGUMENTS");
     const bool pause_override = argc>=7 && std::strcmp(argv[6], "-")!=0;
 #if WORD
@@ -121,16 +126,35 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> original_session;
     if (!Read(argv[1], &original_session) || SessionBytes(original) != original_session)
         return Fail("NATIVE_SESSION_ROUNDTRIP_NOT_EXACT");
+    std::vector<uint8_t> journal;
+    if (!Read(argv[2], &journal)) return Fail("NATIVE_SOURCE_READ");
+    const size_t original_size = journal.size();
     OutboxScan source;
-    if (ScanOutboxFile(argv[2], &source) != ESP_OK || source.partial_tail) return Fail("NATIVE_SOURCE_INVALID");
+    const auto source_result = ScanOutboxFile(argv[2], &source);
+#if WORD
+    constexpr size_t live_capacity = wqn::kWordObservationOutboxCapacity;
+#else
+    constexpr size_t live_capacity = wqn::kNoteObservationOutboxCapacity;
+#endif
+    // The private reconstructed prefix contains observations whose verified
+    // ACKs have not been encoded yet. The native scanner fills the complete
+    // result before returning its final live-queue capacity check.
+    const bool temporary_capacity_exceeded = recovered && source_result == ESP_ERR_INVALID_SIZE &&
+        original_size % sizeof(OutboxRecord) == 0 &&
+        source.total_records == original_size / sizeof(OutboxRecord) &&
+        source.pending.size() + source.suspended.size() > live_capacity;
+    if (source.partial_tail || (source_result != ESP_OK && !temporary_capacity_exceeded))
+        return Fail("NATIVE_SOURCE_INVALID");
     std::vector<uint8_t> query;
     if (!Read(argv[3], &query)) return Fail("NATIVE_REQUEST_LIST");
+    const size_t max_ids = recovered ? source.pending.size() : 8192;
     std::vector<std::string> ids;
     std::string current;
     for (uint8_t ch : query) {
         if (ch == '\n') {
             if (current.size() < 16 || current.size() > 64 ||
-                std::find(ids.begin(), ids.end(), current) != ids.end() || ids.size() >= 8192)
+                std::find(ids.begin(), ids.end(), current) != ids.end() ||
+                ids.size() >= max_ids)
                 return Fail("NATIVE_REQUEST_LIST");
             ids.push_back(current); current.clear();
         } else {
@@ -140,10 +164,7 @@ int main(int argc, char** argv) {
             current.push_back(static_cast<char>(ch));
         }
     }
-    if (!current.empty() || ids.empty()) return Fail("NATIVE_REQUEST_LIST");
-    std::vector<uint8_t> journal;
-    if (!Read(argv[2], &journal)) return Fail("NATIVE_SOURCE_READ");
-    const size_t original_size = journal.size();
+    if (!current.empty() || (!recovered && ids.empty())) return Fail("NATIVE_REQUEST_LIST");
     size_t matching = 0;
     for (const auto& id : ids) {
         const auto found = std::find_if(source.pending.begin(), source.pending.end(),
@@ -159,7 +180,7 @@ int main(int argc, char** argv) {
         const auto* raw = reinterpret_cast<const uint8_t*>(&marker);
         journal.insert(journal.end(), raw, raw + sizeof(marker));
     }
-    if (!matching) return Fail("NATIVE_SESSION_HAS_NO_PROPOSALS");
+    if (!matching && !recovered) return Fail("NATIVE_SESSION_HAS_NO_PROPOSALS");
     if (!Put(argv[5], journal)) return Fail("NATIVE_OUTPUT_WRITE");
     OutboxScan candidate;
     if (ScanOutboxFile(argv[5], &candidate) != ESP_OK || candidate.partial_tail ||
@@ -190,9 +211,9 @@ int main(int argc, char** argv) {
     if (bytes.empty() || bytes != SessionBytes(expected)) return Fail("NATIVE_REPLAY_CHANGED_BY_ACK_PARTITION");
 #if WORD
     if (!SessionCoversRecords(candidate.acknowledged, result)) return Fail("NATIVE_CHECKPOINT_INCOMPLETE");
+    if ((has_descriptor || recovered) && (!SessionCoversRecords(candidate.pending,result) ||
+        !SessionCoversRecords(candidate.suspended,result))) return Fail("NATIVE_CHECKPOINT_INCOMPLETE");
     if (has_descriptor) {
-        if (!SessionCoversRecords(candidate.pending,result) || !SessionCoversRecords(candidate.suspended,result))
-            return Fail("NATIVE_CHECKPOINT_INCOMPLETE");
         wqn::runtime::RecoveryWordWindow window;
         Session persisted;
         if (!wqn::runtime::ResolveRecoveryWordWindow(original.remote.items.front().ordinal,
@@ -203,10 +224,14 @@ int main(int argc, char** argv) {
         if (bytes.empty()) return Fail("NATIVE_WINDOW_ENCODE");
     }
 #else
-    for (const auto& record : candidate.acknowledged) {
-        if (result.remote.session_id == record.session_id && record.sequence >= result.remote.next_sequence)
-            return Fail("NATIVE_CHECKPOINT_INCOMPLETE");
-    }
+    const auto covered = [&](const auto& records) {
+        return std::none_of(records.begin(), records.end(), [&](const auto& record) {
+            return result.remote.session_id == record.session_id && record.sequence >= result.remote.next_sequence;
+        });
+    };
+    if (!covered(candidate.acknowledged) ||
+        (recovered && (!covered(candidate.pending) || !covered(candidate.suspended))))
+        return Fail("NATIVE_CHECKPOINT_INCOMPLETE");
 #endif
     if (!Put(argv[4], bytes)) return Fail("NATIVE_OUTPUT_WRITE");
     Session reloaded;

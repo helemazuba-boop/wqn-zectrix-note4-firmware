@@ -16,6 +16,7 @@ import tempfile
 
 import outbox_checkpoint as checkpoint
 import outbox_forensics as f
+import outbox_damaged_candidate as damaged
 
 ROOT = Path(__file__).resolve().parents[1]
 FORMAT = 'wqn-outbox-native-candidate-v1'
@@ -157,14 +158,16 @@ inline void heap_caps_free(void* p){std::free(p);}
             'generated_unit_sha256': f.sha256(unit.encode()),
             'scope_generation_check': 'not_attested; native file decode only'}
 
-    def run(self, session, journal, ids, job, pause_override=None, descriptor=None):
+    def run(self, session, journal, ids, job, pause_override=None, descriptor=None, *, recovered=False):
         job.mkdir(mode=0o700)
         for name, raw in [('source-session', session), ('source-journal', journal),
-                          ('request-ids', ('\n'.join(ids)+'\n').encode())]:
+                          ('request-ids', ''.join(key+'\n' for key in ids).encode())]:
             f.write_private(job/name, raw)
         try:
             command = [str(self.binary), str(job/'source-session'), str(job/'source-journal'),
                 str(job/'request-ids'), str(job/'candidate-session'), str(job/'candidate-journal')]
+            if recovered:
+                command.insert(1, '--recovered-source')
             if pause_override is not None:
                 if self.domain != 'word' or type(pause_override) is not bool:
                     raise NativeError('NATIVE_PAUSE_OVERRIDE_INVALID')
@@ -193,7 +196,7 @@ inline void heap_caps_free(void* p){std::free(p);}
 
 
 def generate(api, source, source_pin, evidence, evidence_pin, plan_dir, plan_pin, output, *,
-             nvs_inputs=None, nvs_inputs_pin=None, sensitive_confirmed=False):
+             nvs_inputs=None, nvs_inputs_pin=None, sensitive_confirmed=False, rebuild_damaged=False):
     api.check_pin(plan_pin)
     if plan_dir.is_symlink() or set(p.name for p in plan_dir.iterdir()) != {'plan.json'}:
         api.fail('PLAN_INCOMPLETE')
@@ -208,31 +211,44 @@ def generate(api, source, source_pin, evidence, evidence_pin, plan_dir, plan_pin
     if any(output.resolve().is_relative_to(p.resolve()) for p in (source, evidence, plan_dir)):
         api.fail('OUTPUT_INSIDE_EVIDENCE')
     proposals = plan['proposed_operations']
-    if not proposals or not plan['native_source']:
-        api.fail('NATIVE_NO_ACK_PROPOSALS')
     original = api.source_manifest(source, source_pin)
     domain = original['domain']
-    info = original['files'][plan['native_source']]
-    limit = f.STORAGE_PROFILES[original.get('storage_profile', f.LEGACY_PROFILE)]['analysis_records'] * f.LAYOUTS[domain].record.size
-    if info['bytes'] + len(proposals)*f.LAYOUTS[domain].record.size > limit:
-        api.fail('NATIVE_CANDIDATE_EXCEEDS_CAPTURE_BUDGET')
-    groups = defaultdict(list)
-    ids = []
-    for op in proposals:
-        if op['request_id'] in ids:
-            api.fail('NATIVE_DUPLICATE_PROPOSAL')
-        ids.append(op['request_id'])
-        groups[op['checkpoint_session_source']['file']].append(op)
+    stride = f.LAYOUTS[domain].record.size
+    limit = f.STORAGE_PROFILES[original.get('storage_profile', f.LEGACY_PROFILE)]['analysis_records'] * stride
+
     def pinned(name, maximum):
         value = bounded(source/name, maximum)
         if len(value) != original['files'][name]['bytes'] or f.sha256(value) != original['files'][name]['sha256']:
             api.fail('SOURCE_CHANGED')
         return value
-    journal = pinned(plan['native_source'], limit)
+
+    origin = plan['native_source']
+    provenance = None
+    if rebuild_damaged:
+        review = plan.get('damaged_journal_review')
+        if proposals or not review:
+            api.fail('DAMAGED_REBUILD_REQUIRES_UNUSABLE_PUBLISHED_COPIES')
+        journal, ids, groups, provenance = damaged.project(
+            api, source, source_pin, evidence, evidence_pin, review, options)
+        origin = None
+    else:
+        if not proposals or not origin:
+            api.fail('NATIVE_NO_ACK_PROPOSALS')
+        journal = pinned(origin, limit)
+        groups = defaultdict(list)
+        ids = []
+        for op in proposals:
+            if op['request_id'] in ids:
+                api.fail('NATIVE_DUPLICATE_PROPOSAL')
+            ids.append(op['request_id'])
+            groups[op['checkpoint_session_source']['file']].append(op)
+    if len(journal) + len(ids)*stride > limit:
+        api.fail('NATIVE_CANDIDATE_EXCEEDS_CAPTURE_BUDGET')
     api.start_output(output)
     files, proofs = {}, []
+    bound = damaged.MAX_PACKAGE if rebuild_damaged else MAX_PACKAGE
     def write(name, value):
-        if sum(item['bytes'] for item in files.values()) + len(value) > MAX_PACKAGE:
+        if sum(item['bytes'] for item in files.values()) + len(value) > bound:
             api.fail('NATIVE_PACKAGE_SIZE_LIMIT')
         f.write_private(output/name, value)
         files[name] = {'bytes': len(value), 'sha256': f.sha256(value)}
@@ -270,11 +286,14 @@ def generate(api, source, source_pin, evidence, evidence_pin, plan_dir, plan_pin
                         proof_pins['source_' + role + '_sha256'] = expected['sha256']
                         if role == 'descriptor':
                             options_for_driver['descriptor'] = raw
+                expected_ids = [op['request_id'] for op in ops if op.get('append_ack', True)]
+                if rebuild_damaged:
+                    options_for_driver['recovered'] = True
                 candidate, candidate_journal, proof = driver.run(
                     session, journal, ids, temp/f'job-{index}', **options_for_driver)
                 if not candidate_journal.startswith(journal) or \
                         len(candidate_journal) != len(journal)+len(ids)*f.LAYOUTS[domain].record.size or \
-                        proof['matching_proposals'] != len(ops) or \
+                        proof['matching_proposals'] != len(expected_ids) or \
                         proof['session_id'] != ops[0]['session_id'] or not proof['native_reload_verified'] or \
                         not proof['replay_partition_invariant']:
                     api.fail('NATIVE_PROOF_BINDING_MISMATCH')
@@ -289,13 +308,15 @@ def generate(api, source, source_pin, evidence, evidence_pin, plan_dir, plan_pin
                 candidate_name = f'checkpoint-{index:02d}.v1'
                 write(candidate_name, candidate)
                 proofs.append({'source_session': name, 'source_session_sha256': f.sha256(session),
-                    'candidate_session': candidate_name, 'request_ids': [op['request_id'] for op in ops],
+                    'candidate_session': candidate_name, 'request_ids': expected_ids,
                     'native': proof, **proof_pins})
                 if 'nvs_context' in plan:
                     proofs[-1]['nvs_session_context'] = observed
             write('journal.v1', final_journal)
             write('proof.json', api.encoded({'native_build': native_receipt, 'sessions': proofs,
-                'source_journal': plan['native_source'], 'source_journal_sha256': f.sha256(journal)}))
+                'source_journal': origin, 'source_journal_sha256': f.sha256(journal)}))
+            if rebuild_damaged:
+                write('source-provenance.json', api.encoded(provenance))
     except NativeError as error:
         # Retain bounded compiler/sanitizer evidence privately. A failed
         # candidate keeps .incomplete and never gains a success manifest.
@@ -311,6 +332,11 @@ def generate(api, source, source_pin, evidence, evidence_pin, plan_dir, plan_pin
     if api.review_plan(source, source_pin, evidence, evidence_pin, **options) != plan:
         api.fail('NVS_PLAN_CHANGED_DURING_NATIVE_EXECUTION' if options else
                  'PLAN_CHANGED_DURING_NATIVE_EXECUTION')
+    if rebuild_damaged:
+        rebuilt, rechecked_ids, _, rechecked = damaged.project(
+            api, source, source_pin, evidence, evidence_pin, review, options)
+        if (rebuilt, rechecked_ids, rechecked) != (journal, ids, provenance):
+            api.fail('DAMAGED_PROVENANCE_CHANGED_DURING_NATIVE_EXECUTION')
     if plan_dir.is_symlink() or set(p.name for p in plan_dir.iterdir()) != {'plan.json'}:
         api.fail('PLAN_CHANGED_DURING_NATIVE_EXECUTION')
     current_saved, current_raw = api.read_json(plan_dir/'plan.json')
@@ -319,20 +345,26 @@ def generate(api, source, source_pin, evidence, evidence_pin, plan_dir, plan_pin
     result = {'format': FORMAT, 'source_manifest_sha256': source_pin, 'evidence_manifest_sha256': evidence_pin,
         'plan_sha256': plan_pin, 'domain': domain, 'files': files,
         'scope': 'append ACK markers and checkpoint every proposed session using all native record groups',
-        'native_build': native_receipt, 'proposed_operations': len(proposals),
+        'native_build': native_receipt, 'proposed_operations': len(ids),
         'blocking_preconditions': [p for p in plan['blocking_preconditions'] if p != 'combined_native_candidate_not_validated'] +
             ['target_firmware_native_build_not_attested'],
         'installation_ready': False, 'repair_authorized': False, 'source_bytes_retained': True}
     if 'nvs_context' in plan:
         result['format'] = NVS_FORMAT
         result['nvs_context'] = plan['nvs_context']
+    if rebuild_damaged:
+        result.update(format=damaged.FORMAT, scope='rebuild from intact source frames and native replay',
+                      recovered_facts=len(provenance['facts']), unresolved_ranges=len(provenance['unresolved_ranges']),
+                      reconstruction_tool_sha256=f.sha256(Path(damaged.__file__).read_bytes()))
+        result['blocking_preconditions'] += ['complete_device_provenance_and_disposition_revalidation_required']
     pin = api.finish_output(output, 'manifest.json', result)
-    return {'status': 'native_candidate_prepared', 'candidate_manifest_sha256': pin,
-            'proposed_operations': len(proposals), 'installation_ready': False, 'repair_authorized': False}
+    return {'status': 'damaged_native_candidate_prepared' if rebuild_damaged else 'native_candidate_prepared',
+            'candidate_manifest_sha256': pin, 'proposed_operations': len(ids),
+            'installation_ready': False, 'repair_authorized': False}
 
 
 def verify(api, source, source_pin, evidence, evidence_pin, plan_dir, plan_pin, candidate, candidate_pin, *,
-           nvs_inputs=None, nvs_inputs_pin=None, sensitive_confirmed=False):
+           nvs_inputs=None, nvs_inputs_pin=None, sensitive_confirmed=False, rebuild_damaged=False):
     api.check_pin(candidate_pin)
     if candidate.is_symlink() or (candidate/'.incomplete').exists() or (candidate/'.incomplete').is_symlink():
         api.fail('NATIVE_CANDIDATE_INCOMPLETE')
@@ -342,13 +374,15 @@ def verify(api, source, source_pin, evidence, evidence_pin, plan_dir, plan_pin, 
     with tempfile.TemporaryDirectory(prefix='wqn-native-verify-') as temp:
         rebuilt = Path(temp)/'candidate'
         generate(api, source, source_pin, evidence, evidence_pin, plan_dir, plan_pin, rebuilt,
-            nvs_inputs=nvs_inputs, nvs_inputs_pin=nvs_inputs_pin, sensitive_confirmed=sensitive_confirmed)
+            nvs_inputs=nvs_inputs, nvs_inputs_pin=nvs_inputs_pin, sensitive_confirmed=sensitive_confirmed,
+            rebuild_damaged=rebuild_damaged)
+        bound = damaged.MAX_PACKAGE if rebuild_damaged else MAX_PACKAGE
         wanted = {p.name for p in rebuilt.iterdir()}
         if {p.name for p in candidate.iterdir()} != wanted:
             api.fail('NATIVE_CANDIDATE_FILE_INVENTORY_MISMATCH')
         for name in wanted:
-            expected = bounded(rebuilt/name, MAX_PACKAGE)
-            actual = bounded(candidate/name, MAX_PACKAGE)
+            expected = bounded(rebuilt/name, bound)
+            actual = bounded(candidate/name, bound)
             if actual != expected:
                 api.fail('NATIVE_CANDIDATE_DIFFERS_FROM_RECOMPUTED_BYTES')
     return {'status': 'native_candidate_verified', 'installation_ready': False, 'repair_authorized': False}
