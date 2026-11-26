@@ -16,9 +16,9 @@ constexpr size_t kRecoveryCandidateTrailerBytes = 36;
 constexpr size_t kRecoveryCandidateMinWireBytes = kRecoveryCandidateHeaderBytes +
     4*(kRecoveryCandidateFileHeaderBytes+1) + kRecoveryCandidateTrailerBytes;
 constexpr size_t kRecoveryCandidateMaxWireBytes = kRecoveryCandidateMaxTotalBytes + kRecoveryCandidateHeaderBytes +
-    (3+kRecoveryCandidateMaxCheckpoints)*kRecoveryCandidateFileHeaderBytes + kRecoveryCandidateTrailerBytes;
+    (4+kRecoveryCandidateMaxCheckpoints)*kRecoveryCandidateFileHeaderBytes + kRecoveryCandidateTrailerBytes;
 enum class RecoveryCandidateDomain : uint8_t { kWord = 1, kNote = 2 };
-enum class RecoveryCandidateRole : uint8_t { kManifest = 1, kProof = 2, kJournal = 3, kCheckpoint = 4 };
+enum class RecoveryCandidateRole : uint8_t { kManifest = 1, kProof = 2, kJournal = 3, kCheckpoint = 4, kSources = 5 };
 
 struct RecoveryCandidateIdentity {
     // The coordinator supplies a fresh device nonce, actual station MAC and
@@ -57,6 +57,7 @@ struct RecoveryCandidateResult {
     uint16_t files = 0;
     uint64_t bytes = 0;
     bool transport_complete = false; // Never installation/repair permission.
+    bool reconstructed = false;
 };
 
 // WQC1 binary stream: identity header, ordered role/size/SHA file headers and
@@ -66,7 +67,9 @@ struct RecoveryCandidateResult {
 // total_payload_bytes8, manifest_SHA32. File header (49): WQCF4, ordinal2,
 // role1, checkpoint2, payload_bytes8, SHA32. Trailer (36): WQCE4, SHA32
 // over every preceding header/payload byte. Order: manifest, proof, journal,
-// checkpoint[0..N). Limits match native candidate files, total <=32 MiB.
+// checkpoint[0..N). WQC2 inserts an exact source index after proof for the
+// all-copies-damaged path. The header size and challenge binding are unchanged.
+// Limits match native candidate files, total <=32 MiB.
 // Fixed scratch space <1 KiB, no dynamic allocation or storage/USB side effects.
 // One coordinator owns this object. Reentrant callbacks cannot reset/consume it.
 // Feed accepts fragmented bytes; Finish explicitly closes the framed input.

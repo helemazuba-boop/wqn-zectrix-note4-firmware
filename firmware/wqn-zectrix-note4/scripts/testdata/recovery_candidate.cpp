@@ -30,18 +30,21 @@ struct Input {
     Bytes bytes;
     std::vector<size_t> headers;
     std::vector<Bytes> files;
+    bool reconstructed = false;
 };
 void Assemble(Input& in) {
     in.identity.manifest_sha256=Hash(in.files.front());
     auto& out = in.bytes;
     out.clear();
     in.headers.clear();
-    Append(out,"WQC1"); Append(out,in.identity.nonce); Append(out,in.identity.mac); Append(out,in.identity.firmware_elf_sha256);
+    Append(out,in.reconstructed?"WQC2":"WQC1"); Append(out,in.identity.nonce); Append(out,in.identity.mac); Append(out,in.identity.firmware_elf_sha256);
     Append(out,static_cast<uint8_t>(in.identity.domain),1); Append(out,in.files.size(),2);
     uint64_t total=0; for (const auto& file:in.files) total+=file.size(); Append(out,total,8); Append(out,in.identity.manifest_sha256);
     for (size_t i=0; i<in.files.size(); ++i) {
-        in.headers.push_back(out.size()); Append(out,"WQCF"); Append(out,i,2); Append(out,i<3?i+1:4,1);
-        Append(out,i<3?0:i-3,2); Append(out,in.files[i].size(),8); Append(out,Hash(in.files[i]));
+        const size_t journal=in.reconstructed?3:2;
+        const unsigned role=i>=journal?(i==journal?3:4):i==2?5:i+1;
+        in.headers.push_back(out.size()); Append(out,"WQCF"); Append(out,i,2); Append(out,role,1);
+        Append(out,i<=journal?0:i-journal-1,2); Append(out,in.files[i].size(),8); Append(out,Hash(in.files[i]));
         out.insert(out.end(),in.files[i].begin(),in.files[i].end());
     }
     auto sha=Hash(out); Append(out,"WQCE"); Append(out,sha);

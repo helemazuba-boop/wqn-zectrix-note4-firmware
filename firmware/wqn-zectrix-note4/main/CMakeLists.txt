@@ -41,6 +41,7 @@ idf_component_register(
         "runtime/bounded_word_eligibility.cpp"
         "runtime/recovery_journal.cpp"
         "runtime/recovery_journal_source.cpp"
+        "runtime/recovery_reconstructed_candidate.cpp"
         "runtime/recovery_native_state.cpp"
         "runtime/recovery_material_policy.cpp"
         "runtime/recovery_pack_source.cpp"

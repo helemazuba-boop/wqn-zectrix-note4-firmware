@@ -1,4 +1,5 @@
 #include "runtime/recovery_candidate.h"
+#include "runtime/recovery_reconstructed_sources.h"
 #include <algorithm>
 #include <cstring>
 #include "esp_timer.h"
@@ -61,7 +62,8 @@ esp_err_t RecoveryCandidateReceiver::Begin(const RecoveryCandidateIdentity& iden
 }
 esp_err_t RecoveryCandidateReceiver::Header() {
     const uint8_t* p = scratch_.data();
-    if (std::memcmp(p, "WQC1", 4) != 0 ||
+    result_.reconstructed = std::memcmp(p,"WQC2",4)==0;
+    if ((!result_.reconstructed && std::memcmp(p, "WQC1", 4) != 0) ||
         std::memcmp(p+4, expected_.nonce.data(), 16) != 0 ||
         std::memcmp(p+20, expected_.mac.data(), 6) != 0 ||
         std::memcmp(p+26, expected_.firmware_elf_sha256.data(), 32) != 0 ||
@@ -69,7 +71,8 @@ esp_err_t RecoveryCandidateReceiver::Header() {
         std::memcmp(p+69, expected_.manifest_sha256.data(), 32) != 0)
         return Fail(ESP_ERR_INVALID_RESPONSE);
     declared_files_ = U16(p+59); declared_bytes_ = U64(p+61);
-    if (declared_files_ < 4 || declared_files_ > 3+kRecoveryCandidateMaxCheckpoints ||
+    const uint16_t fixed_files = result_.reconstructed ? 4 : 3;
+    if (declared_files_ <= fixed_files || declared_files_ > fixed_files+kRecoveryCandidateMaxCheckpoints ||
         declared_bytes_ < declared_files_ || declared_bytes_ > kRecoveryCandidateMaxTotalBytes)
         return Fail(ESP_ERR_INVALID_SIZE);
     phase_ = Phase::kFile; return ESP_OK;
@@ -77,13 +80,17 @@ esp_err_t RecoveryCandidateReceiver::Header() {
 esp_err_t RecoveryCandidateReceiver::File() {
     const uint8_t* p = scratch_.data();
     const uint16_t index = result_.files;
-    const RecoveryCandidateRole role = index < 3 ? static_cast<RecoveryCandidateRole>(index+1) : RecoveryCandidateRole::kCheckpoint;
-    const uint16_t slot = index < 3 ? 0 : index-3;
+    const uint16_t journal = result_.reconstructed ? 3 : 2;
+    const uint16_t slot = index <= journal ? 0 : index-journal-1;
+    const auto role = index >= journal
+        ? (index == journal ? RecoveryCandidateRole::kJournal : RecoveryCandidateRole::kCheckpoint)
+        : (index == 2 ? RecoveryCandidateRole::kSources : static_cast<RecoveryCandidateRole>(index+1));
     if (std::memcmp(p, "WQCF", 4) != 0 || U16(p+4) != index || p[6] != static_cast<uint8_t>(role) || U16(p+7) != slot)
         return Fail(ESP_ERR_INVALID_RESPONSE);
     file_ = {}; file_.role = role; file_.checkpoint = slot; file_.bytes = U64(p+9);
     std::copy(p+17, p+49, file_.sha256.begin()); file_received_ = 0;
     uint64_t maximum = kRecoveryCandidateMaxFileBytes;
+    if (role == RecoveryCandidateRole::kSources) maximum = kRecoveryReconstructedSourcesMaxBytes;
     if (role == RecoveryCandidateRole::kJournal) maximum = 4U*1024U*1024U;
     if (role == RecoveryCandidateRole::kCheckpoint)
         maximum = (expected_.domain == RecoveryCandidateDomain::kWord ? 96U : 128U)*1024U+16U;

@@ -11,6 +11,7 @@ struct StorageRecoveryCandidateSummary {
     uint16_t files = 0;
     bool staged = false;
     bool status_sent = false;
+    uint16_t source_observations = 0;
 };
 
 // Run on StorageService after a freshly presented device confirmation. The

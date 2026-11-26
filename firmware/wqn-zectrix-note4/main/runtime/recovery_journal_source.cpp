@@ -1,4 +1,5 @@
 #include "runtime/recovery_journal_source.h"
+#include "runtime/recovery_reconstructed_sources.h"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -167,6 +168,16 @@ RecoveryJournalCopyState Classify(const RecoverySessionSourceObservation& seen,b
 }
 
 namespace values=protocol::outbox::values;
+constexpr const char* kRejectedPaths[][3]={{"/storage/wrej.v1","/storage/wrej.bak","/storage/wrej.tmp"},
+                                          {"/storage/nrej.v1","/storage/nrej.bak","/storage/nrej.tmp"}};
+static_assert(kRecoveryJournalCopies+3==kRecoveryReconstructedSourceCount);
+static_assert(kRecoveryReconstructedSourcesMaxBytes==kRecoveryReconstructedSourceHeaderBytes+
+    kRecoveryJournalMaxRecords*kRecoveryReconstructedLocationBytes);
+
+const char* CensusPath(RecoveryJournalDomain domain,size_t index) {
+    if (index<kRecoveryJournalCopies) return RecoveryJournalCopyPath(domain,static_cast<RecoveryJournalCopyRole>(index));
+    return kRejectedPaths[domain==RecoveryJournalDomain::kWord?0:1][index-kRecoveryJournalCopies];
+}
 struct DamagedSelection {
     RecoveryJournalDomain domain;
     std::array<char,37> session;
@@ -216,6 +227,184 @@ esp_err_t VisitDamaged(const RecoveryJournalRecord& row,uint32_t offset,void* co
     }
     return ESP_OK;
 }
+
+struct FreeCensus {
+    void operator()(void* p) const { heap_caps_free(p); }
+};
+
+bool ValidObservation(RecoveryJournalDomain domain,const RecoveryJournalRecord& row)
+{
+    return values::RequestId(row.request_id(domain)) && values::Uuid(row.session_id(domain)) &&
+        values::Uuid(row.item_id(domain)) && values::Timestamp(row.occurred_at(domain)) &&
+        row.sequence(domain)<protocol::v3::kMaxSafeJsonInteger;
+}
+
+int ObservationPosition(RecoveryJournalDomain domain,const RecoveryJournalRecord& a,const RecoveryJournalRecord& b)
+{
+    const char* left=a.session_id(domain);
+    const char* right=b.session_id(domain);
+    const auto fold=[](char c) { return c>='A' && c<='F'?c-'A'+'a':int(c); };
+    for (unsigned i=0;i<36;++i) {
+        const int difference=fold(left[i])-fold(right[i]);
+        if (difference) return difference;
+    }
+    const auto x=a.sequence(domain),y=b.sequence(domain);
+    return x<y?-1:x>y?1:0;
+}
+
+struct Census {
+    struct Claim {
+        RecoveryJournalGroup group=RecoveryJournalGroup::kPending;
+        bool found=false;
+        bool suspension_found=false;
+        uint16_t reason=0;
+    };
+
+    const RecoveryJournal& journal;
+    const uint8_t* locations;
+    const RecoveryJournalRecord* first;
+    const size_t count;
+    const RecoveryJournalDomain domain=journal.domain();
+    const size_t stride=journal.record_bytes();
+    std::unique_ptr<Claim[],FreeCensus> claims;
+    std::unique_ptr<uint16_t[],FreeCensus> by_id,by_position;
+    size_t role=0;
+
+    esp_err_t Index(const RecoverySessionSourceBudget& budget) {
+        claims.reset(static_cast<Claim*>(heap_caps_malloc(count*sizeof(Claim),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)));
+        by_id.reset(static_cast<uint16_t*>(heap_caps_malloc(count*sizeof(uint16_t),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)));
+        by_position.reset(static_cast<uint16_t*>(heap_caps_malloc(count*sizeof(uint16_t),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)));
+        if (!claims || !by_id || !by_position) return ESP_ERR_NO_MEM;
+        for (size_t i=0;i<count;++i) {
+            if ((i&63)==0) {
+                const auto error=Check(budget);
+                if (error!=ESP_OK) return error;
+            }
+            const auto* location=locations+i*kRecoveryReconstructedLocationBytes;
+            const uint16_t frame=location[1]|uint16_t(location[2])<<8;
+            if (location[0]>=static_cast<uint8_t>(RecoveryJournalCopyRole::kTemporary) ||
+                frame>=kRecoveryJournalMaxRecords || !ValidObservation(domain,first[i]))
+                return ESP_ERR_INVALID_RESPONSE;
+            new (claims.get()+i) Claim;
+            by_id[i]=by_position[i]=i;
+        }
+        const auto& totals=journal.summary();
+        for (size_t i=0;i<totals.acknowledged;++i)
+            claims[journal.record(RecoveryJournalGroup::kAcknowledged,i)-first].group=RecoveryJournalGroup::kAcknowledged;
+        for (size_t i=0;i<totals.suspended;++i) {
+            auto& claim=claims[journal.record(RecoveryJournalGroup::kSuspended,i)-first];
+            claim.group=RecoveryJournalGroup::kSuspended;
+            claim.reason=journal.suspend_reason(i);
+        }
+        const auto id_less=[&](uint16_t a,uint16_t b) {
+            return std::strcmp(first[a].request_id(domain),first[b].request_id(domain))<0;
+        };
+        const auto position_less=[&](uint16_t a,uint16_t b) {
+            return ObservationPosition(domain,first[a],first[b])<0;
+        };
+        std::sort(by_id.get(),by_id.get()+count,id_less);
+        std::sort(by_position.get(),by_position.get()+count,position_less);
+        for (size_t i=1;i<count;++i)
+            if (!id_less(by_id[i-1],by_id[i]) || !position_less(by_position[i-1],by_position[i]))
+                return ESP_ERR_INVALID_RESPONSE;
+        return Check(budget);
+    }
+
+    esp_err_t Compare(const RecoveryJournalRecord& raw,uint32_t offset) {
+        const bool observation=raw.kind()==1;
+        const bool published=role<static_cast<size_t>(RecoveryJournalCopyRole::kTemporary);
+        const bool rejected=role>=kRecoveryJournalCopies;
+        const char* id=raw.request_id(domain);
+        const bool identity=values::RequestId(id) && (!observation ||
+            (values::Uuid(raw.session_id(domain)) && values::Uuid(raw.item_id(domain)) &&
+             *raw.occurred_at(domain) && raw.sequence(domain)<=protocol::v3::kMaxSafeJsonInteger));
+        if (!identity && !published) return ESP_ERR_INVALID_RESPONSE;
+        const auto id_end=by_id.get()+count;
+        const auto* match=std::lower_bound(by_id.get(),id_end,id,[&](uint16_t index,const char* key) {
+            return std::strcmp(first[index].request_id(domain),key)<0;
+        });
+        const bool exact_id=match!=id_end && std::strcmp(first[*match].request_id(domain),id)==0;
+        if (observation && values::Uuid(raw.session_id(domain))) {
+            const auto pos_end=by_position.get()+count;
+            const auto* same=std::lower_bound(by_position.get(),pos_end,&raw,[&](uint16_t index,const auto* key) {
+                return ObservationPosition(domain,first[index],*key)<0;
+            });
+            if (same!=pos_end && ObservationPosition(domain,first[*same],raw)==0 &&
+                (!exact_id || *same!=*match)) return ESP_ERR_INVALID_RESPONSE;
+        }
+        if (!exact_id) return ESP_OK;
+        if (rejected || !identity) return ESP_ERR_INVALID_RESPONSE;
+        auto& claim=claims[*match];
+        if (observation) {
+            if (std::memcmp(first[*match].raw.data(),raw.raw.data(),stride)!=0) return ESP_ERR_INVALID_CRC;
+            const auto* location=locations+size_t(*match)*kRecoveryReconstructedLocationBytes;
+            const size_t frame=location[1]|uint16_t(location[2])<<8;
+            if (published && location[0]==role && frame*stride==offset) claim.found=true;
+        } else if (raw.kind()==2) {
+            if (claim.group==RecoveryJournalGroup::kPending) return ESP_ERR_INVALID_RESPONSE;
+        } else {
+            if (claim.group!=RecoveryJournalGroup::kSuspended || claim.reason!=raw.reason(domain))
+                return ESP_ERR_INVALID_RESPONSE;
+            if (published) claim.suspension_found=true;
+        }
+        return ESP_OK;
+    }
+};
+
+} // namespace
+
+esp_err_t VerifyRecoveryReconstructedSourcesOnOwner(const RecoveryJournal& candidate,
+    const std::array<RecoveryReconstructedSourcePin,kRecoveryReconstructedSourceCount>& pins,
+    const uint8_t* locations,size_t observations,const RecoverySessionSourceBudget& input)
+{
+    if (!locations || !observations || observations!=candidate.source_observation_count() ||
+        !RecoveryJournalCopyPath(candidate.domain(),RecoveryJournalCopyRole::kPrimary))
+        return ESP_ERR_INVALID_ARG;
+    if (!services::IsStorageServiceTask() || g_reading.test_and_set(std::memory_order_acquire))
+        return ESP_ERR_INVALID_STATE;
+    Release release;
+    const auto budget=input;
+    StorageEvidenceBootContext boot;
+    if (ReadStorageEvidenceBootContextOnOwner(&boot)!=ESP_OK || boot.preservation_only ||
+        boot.observed_generation!=kStorageSchemaGeneration || !SourceIdle())
+        return ESP_ERR_INVALID_STATE;
+    Census census{candidate,locations,candidate.source_observation(0),observations,
+                  candidate.domain(),candidate.record_bytes(),{},{},{},0};
+    auto error=census.Index(budget);
+    if (error!=ESP_OK) return error;
+    const FrameVisitor visitor{[](const RecoveryJournalRecord& raw,uint32_t where,void* ctx) {
+        return static_cast<Census*>(ctx)->Compare(raw,where);
+    },&census};
+    bool saw_damage=false;
+    for (size_t i=0;i<pins.size();++i) {
+        census.role=i;
+        RecoverySessionSourceObservation file;
+        RecoveryJournalFrameScan scan;
+        error=Read(CensusPath(census.domain,i),census.domain,budget,nullptr,&file,
+            ReadMode::kConflictScan,&scan,&visitor);
+        const auto& pin=pins[i];
+        const bool absent=error==ESP_ERR_NOT_FOUND && file.absent;
+        if (absent) {
+            if (pin.bytes!=UINT32_MAX || std::any_of(pin.sha256.begin(),pin.sha256.end(),[](auto b){return b!=0;}))
+                return ESP_ERR_INVALID_CRC;
+            continue;
+        }
+        if (error!=ESP_OK) return error;
+        if (!scan.complete || scan.unsupported) return ESP_ERR_INVALID_STATE;
+        if (pin.bytes!=file.size || pin.sha256!=file.sha256) return ESP_ERR_INVALID_CRC;
+        const bool damaged=scan.damaged || scan.tail_bytes;
+        if (IsPublishedRecoveryJournalCopy(static_cast<RecoveryJournalCopyRole>(i))) {
+            if (!damaged) return ESP_ERR_INVALID_STATE;
+            saw_damage=true;
+        } else if (damaged) return ESP_ERR_INVALID_STATE;
+    }
+    if (!saw_damage) return ESP_ERR_INVALID_STATE;
+    for (size_t i=0;i<observations;++i) {
+        const auto& claim=census.claims[i];
+        if (!claim.found || (claim.group==RecoveryJournalGroup::kSuspended && !claim.suspension_found))
+            return ESP_ERR_NOT_FOUND;
+    }
+    return Check(budget);
 }
 
 esp_err_t ReadRecoveryDamagedJournalOnOwner(RecoveryJournalDomain domain,
@@ -247,8 +436,6 @@ esp_err_t ReadRecoveryDamagedJournalOnOwner(RecoveryJournalDomain domain,
                (earlier.role==pin.role&&earlier.offset==pin.offset))return ESP_ERR_INVALID_ARG;
         }
     }
-    const char* rejected[][3]={{"/storage/wrej.v1","/storage/wrej.bak","/storage/wrej.tmp"},
-                               {"/storage/nrej.v1","/storage/nrej.bak","/storage/nrej.tmp"}};
     const FrameVisitor visitor{VisitDamaged,review.get()};
     Hash fingerprint;
     if(mbedtls_sha256_starts(&fingerprint.context,0)!=0)return ESP_FAIL;
@@ -257,7 +444,7 @@ esp_err_t ReadRecoveryDamagedJournalOnOwner(RecoveryJournalDomain domain,
         review->role=i;
         const auto role=static_cast<RecoveryJournalCopyRole>(i);
         const bool published=IsPublishedRecoveryJournalCopy(role);
-        const char* path=i<kRecoveryJournalCopies?RecoveryJournalCopyPath(domain,role):rejected[word?0:1][i-kRecoveryJournalCopies];
+        const char* path=CensusPath(domain,i);
         RecoverySessionSourceObservation file;
         RecoveryJournalFrameScan scan;
         const auto status=Read(path,domain,budget,nullptr,&file,published?ReadMode::kInspect:ReadMode::kConflictScan,&scan,&visitor);

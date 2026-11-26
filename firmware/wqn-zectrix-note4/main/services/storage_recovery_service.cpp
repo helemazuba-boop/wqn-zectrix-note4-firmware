@@ -69,7 +69,8 @@ bool HasCandidateFor(const StorageRecoveryVerificationPlan& plan) {
     if(plan.damaged.count)return false;
     const auto domain = plan.first.kind == RecoveryVerificationKind::kNote ?
         runtime::RecoveryCandidateDomain::kNote : runtime::RecoveryCandidateDomain::kWord;
-    return g_staged_candidate.staged && g_staged_candidate.candidate.domain == domain &&
+    return g_staged_candidate.staged && !g_staged_candidate.transfer.reconstructed &&
+        g_staged_candidate.candidate.domain == domain &&
         g_staged_candidate.source.capture_id == plan.first.capture_id &&
         g_staged_candidate.source_manifest_sha256 == plan.first.manifest_sha256 &&
         (plan.sessions==1 || (g_staged_candidate.candidate.manifest_sha256==plan.candidate_manifest_sha256 &&

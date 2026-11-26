@@ -210,7 +210,10 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
     } else if (model.page() == Page::kCandidateResult) {
         const auto& candidate = model.candidate();
         if (candidate.staged) {
-            line("候选已暂存，等待独立核验。");
+            if (candidate.source_observations) {
+                std::snprintf(text,sizeof(text),"已核对 %u 条来源，待核验回执。",unsigned(candidate.source_observations));
+                line(text,wqn::UiTextStyle::kWrappedBody);
+            } else line("候选已暂存，等待独立核验。");
             std::snprintf(text, sizeof(text), "%u 个文件，共 %lu B", unsigned(candidate.files),
                 static_cast<unsigned long>(candidate.wire_bytes));
             line(text);

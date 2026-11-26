@@ -19,6 +19,9 @@ FILE = struct.Struct('<4sHBHQ32s')
 MAX_TOTAL = 32 * 1024 * 1024
 MAX_FILE = 8 * 1024 * 1024
 MAX_CHECKPOINTS = 512
+DAMAGED_FORMAT = 'wqn-outbox-damaged-native-candidate-v1'
+MAX_SOURCE_PINS = 8 + 7*36 + 16448*3
+MAX_PROVENANCE = 48 * 1024 * 1024
 
 
 class BundleCommitUncertain(OSError):
@@ -63,30 +66,44 @@ def inventory(directory, manifest_pin, domain):
         raise ValueError('MANIFEST_PIN_MISMATCH')
     manifest = json.loads(raw, object_pairs_hook=strict_pairs,
                           parse_constant=lambda _: (_ for _ in ()).throw(ValueError('NON_JSON_NUMBER')))
-    if not isinstance(manifest, dict) or manifest.get('format') not in ('wqn-outbox-native-candidate-v1', 'wqn-outbox-native-candidate-v2') or \
+    if not isinstance(manifest, dict) or manifest.get('format') not in ('wqn-outbox-native-candidate-v1', 'wqn-outbox-native-candidate-v2', DAMAGED_FORMAT) or \
             manifest.get('domain') != domain or manifest.get('installation_ready') is not False or \
             manifest.get('repair_authorized') is not False or manifest.get('source_bytes_retained') is not True:
         raise ValueError('CANDIDATE_SCOPE_OR_AUTHORITY')
     files = manifest.get('files')
-    if not isinstance(files, dict) or not 3 <= len(files) <= 2+MAX_CHECKPOINTS:
+    reconstructed = manifest['format'] == DAMAGED_FORMAT
+    auxiliary = 4 if reconstructed else 2
+    if not isinstance(files, dict) or not auxiliary+1 <= len(files) <= auxiliary+MAX_CHECKPOINTS:
         raise ValueError('FILE_INVENTORY')
-    checkpoints = len(files)-2
-    roles = [(1, 0, 'manifest.json', MAX_FILE), (2, 0, 'proof.json', MAX_FILE),
-             (3, 0, 'journal.v1', 4*1024*1024)] + [
-        (4, slot, f'checkpoint-{slot:02d}.v1', (96 if domain == 'word' else 128)*1024+16)
-        for slot in range(checkpoints)]
-    if set(os.listdir(directory)) != {r[2] for r in roles} or set(files) != {r[2] for r in roles[1:]}:
+    checkpoints = len(files)-auxiliary
+    roles = [(1, 0, 'manifest.json', MAX_FILE), (2, 0, 'proof.json', MAX_FILE)]
+    if reconstructed:
+        roles.append((5, 0, 'source-pins.v1', MAX_SOURCE_PINS))
+    roles.append((3, 0, 'journal.v1', 4*1024*1024))
+    roles.extend((4, slot, f'checkpoint-{slot:02d}.v1', (96 if domain == 'word' else 128)*1024+16)
+                 for slot in range(checkpoints))
+    extras = {'source-provenance.json'} if reconstructed else set()
+    if set(os.listdir(directory)) != {r[2] for r in roles} | extras or \
+            set(files) != {r[2] for r in roles[1:]} | extras:
         raise ValueError('FILE_INVENTORY')
+
+    def check(name, value):
+        digest = hashlib.sha256(value).digest()
+        entry = files[name]
+        if not isinstance(entry, dict) or set(entry) != {'bytes', 'sha256'} or \
+                type(entry['bytes']) is not int or entry['bytes'] != len(value) or \
+                pin(entry['sha256'], 32) != digest:
+            raise ValueError('FILE_PIN_MISMATCH')
+        return digest
+
+    if reconstructed:
+        # Full unresolved-range evidence is verified and stays with the host
+        # archive. The device receives the compact exact source/offset index.
+        check('source-provenance.json', read_file(directory, 'source-provenance.json', MAX_PROVENANCE))
     result = []
     for role, slot, name, maximum in roles:
         value = raw if name == 'manifest.json' else read_file(directory, name, maximum)
-        digest = hashlib.sha256(value).digest()
-        if name != 'manifest.json':
-            entry = files[name]
-            if not isinstance(entry, dict) or set(entry) != {'bytes', 'sha256'} or \
-                    type(entry['bytes']) is not int or entry['bytes'] != len(value) or \
-                    pin(entry['sha256'], 32) != digest:
-                raise ValueError('FILE_PIN_MISMATCH')
+        digest = manifest_pin if name == 'manifest.json' else check(name, value)
         result.append((role, slot, name, len(value), digest, maximum))
     if sum(row[3] for row in result) > MAX_TOTAL:
         raise ValueError('TOTAL_SIZE')
@@ -117,7 +134,7 @@ def bundle(candidate, manifest_sha256, nonce, mac, firmware_elf_sha256, domain, 
                 stream.write(value)
                 digest.update(value)
 
-            write(HEADER.pack(b'WQC1', challenge, address, firmware, 1 if domain == 'word' else 2,
+            write(HEADER.pack(b'WQC2' if rows[2][0] == 5 else b'WQC1', challenge, address, firmware, 1 if domain == 'word' else 2,
                               len(rows), sum(row[3] for row in rows), manifest_pin))
             for index, (role, slot, name, size, sha, maximum) in enumerate(rows):
                 raw = read_file(directory, name, maximum)

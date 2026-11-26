@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 from capture_recovery_evidence import ProcessLines
+from outbox_candidate import generate
 from send_recovery_candidate import exchange, verify_export
 from test_outbox_candidate import CandidateTests
 from test_recovery_candidate import ROOT, SHA
@@ -17,6 +18,12 @@ from test_storage_recovery import RTOS
 from test_storage_schema import SLEEP
 
 MUTATIONS = {
+    "ignore-reconstructed-copy-pin": ("recovery_journal_source.cpp",
+        "pin.bytes!=file.size || pin.sha256!=file.sha256",
+        "pin.bytes!=file.size"),
+    "ignore-reconstructed-location": ("recovery_journal_source.cpp",
+        "if (!claim.found || (claim.group==RecoveryJournalGroup::kSuspended && !claim.suspension_found))",
+        "if (claim.group==RecoveryJournalGroup::kSuspended && !claim.suspension_found)"),
     "skip-target-readback": ("recovery_install_material.cpp",
         "if ((error=ReadTarget(target,budget,state))!=ESP_OK) return error;\n    return state&desired?ESP_OK:ESP_ERR_INVALID_STATE;",
         "return ESP_OK;"),
@@ -73,6 +80,7 @@ def build(directory, mutation, sdk):
     sources = {name: runtime / name for name in (
         "recovery_candidate_stage.cpp", "recovery_candidate_journal.cpp", "recovery_candidate_checkpoint.cpp",
         "recovery_candidate_metadata.cpp", "recovery_install_material.cpp", "recovery_install_evidence.cpp",
+        "recovery_journal_source.cpp", "recovery_reconstructed_candidate.cpp",
     )}
     if mutation:
         filename, old, new = MUTATIONS[mutation]
@@ -157,10 +165,29 @@ def main():
                     assert result["status"] == "candidate_staged" and result["installation_ready"] is False, result
                 finally:
                     host.doCleanups()
+            for domain, count in (('word', 36), ('note', 3)):
+                host = CandidateTests()
+                try:
+                    if domain == 'word':
+                        host.damaged_pages(domain, count)
+                    else:
+                        host.damaged_context(domain)
+                    prepared = generate(*host.common,host.output,rebuild_damaged=True)
+                    args = [str(binary),manifest,'--reconstructed',str(host.case.bundle),domain,str(count)]
+                    proc = subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                                            stderr=None,bufsize=0,env=env)
+                    io = ProcessLines(proc)
+                    try:
+                        result = exchange(io,expected,host.output,prepared['candidate_manifest_sha256'],domain,20)
+                    finally:
+                        io.close()
+                    assert proc.returncode == 0 and result['status'] == 'candidate_staged', (domain, result)
+                finally:
+                    host.doCleanups()
         finally:
             CandidateTests.tearDownClass()
     print("Host candidate exchange: Word/Note, two-session Word and sequential/shuffle cross-window Word producers, "
-          "USB staging and device checkpoint review")
+          "USB staging, device checkpoint review, and damaged Word/Note source census")
     return 0
 
 

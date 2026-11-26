@@ -657,6 +657,7 @@ esp_err_t DecodeRecoveryInstallPlan(const RecoveryInstallPlan& plan,RecoveryInst
 esp_err_t PreserveRecoveryInstallMaterialOnOwner(const RecoveryInstallPlan& plan,
     const RecoveryCandidateStage& stage,const RecoveryInstallEvidence& proof,const RecoveryCandidateBudget& budget)
 {
+    if (stage.transfer.reconstructed) return ESP_ERR_NOT_SUPPORTED;
     auto error=Admit(budget);
     if (error!=ESP_OK) return error;
     StorageRecoverySnapshot snapshot;

@@ -317,6 +317,7 @@ def generate(api, source, source_pin, evidence, evidence_pin, plan_dir, plan_pin
                 'source_journal': origin, 'source_journal_sha256': f.sha256(journal)}))
             if rebuild_damaged:
                 write('source-provenance.json', api.encoded(provenance))
+                write('source-pins.v1', damaged.source_pins(domain, provenance))
     except NativeError as error:
         # Retain bounded compiler/sanitizer evidence privately. A failed
         # candidate keeps .incomplete and never gains a success manifest.

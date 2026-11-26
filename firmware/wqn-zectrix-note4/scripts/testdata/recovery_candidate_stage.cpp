@@ -16,6 +16,7 @@
 #include "runtime/storage_repair_intent.h"
 #include "runtime/storage_schema.h"
 #include "runtime/recovery_install_material.h"
+#include "runtime/recovery_reconstructed_sources.h"
 #include "services/storage_recovery_candidate.h"
 #include "services/storage_recovery_export.h"
 
@@ -49,6 +50,7 @@ bool record_persists_on_interrupt = false;
 unsigned lease_depth = 0;
 
 bool cancelled = false, interactive = false;
+unsigned export_recheck_count = 0;
 unsigned created = 0, reserved = 0, fsyncs = 0, writes = 0;
 std::string receiving, sent;
 size_t from_usb = 0;
@@ -92,6 +94,7 @@ void Prepare(Fault next = Fault::kNone)
     receiving.clear();
     sent.clear();
     from_usb = 0;
+    export_recheck_count=0;
     created = reserved = fsyncs = writes = 0;
     hash_calls = hash_fault = 0;
     record_calls = record_interrupt = 0;
@@ -1110,6 +1113,145 @@ void BatchMaterialCase(Input word)
         ExecuteRecoveryInstallOnOwner(plan.sha256,RecoveryInstallAction::kFinish,Budget())==ESP_OK &&
         files==retained && handles.empty(),"Word rollback restores original journal and both absent checkpoints");
 }
+std::array<std::string,kRecoveryReconstructedSourceCount> ReconstructedPaths(bool note)
+{
+    std::array<std::string,kRecoveryReconstructedSourceCount> paths;
+    const auto domain=note?RecoveryJournalDomain::kNote:RecoveryJournalDomain::kWord;
+    for (size_t i=0;i<kRecoveryJournalCopies;++i)
+        paths[i]=RecoveryJournalCopyPath(domain,static_cast<RecoveryJournalCopyRole>(i));
+    const auto reject=note?"/storage/nrej":"/storage/wrej";
+    paths[4]=std::string(reject)+".v1";
+    paths[5]=std::string(reject)+".bak";
+    paths[6]=std::string(reject)+".tmp";
+    return paths;
+}
+
+void ReconstructedCases(bool note)
+{
+    Prepare();
+    auto data=Make(note);
+    data.reconstructed=true;
+    data.files.insert(data.files.begin()+2,Bytes{});
+    const auto paths=ReconstructedPaths(note);
+    for (const auto& path:paths) files.erase(path);
+    const uint8_t domain=note?2:1;
+    const size_t stride=note?kRecoveryNoteRecordBytes:kRecoveryWordRecordBytes;
+    constexpr unsigned count=36;
+    auto damaged=NativeRow(note,99,1);
+    damaged.back()^=1;
+    files[paths[0]]=damaged;
+    files[paths[1]]=damaged;
+    auto& journal=data.files[3];
+    journal.clear();
+    Bytes locations;
+    const auto append=[](Bytes& out,const Bytes& row) {out.insert(out.end(),row.begin(),row.end());};
+    for (unsigned id=2; id<count+2; ++id) {
+        const auto role=id%2;
+        const auto row=NativeRow(note,id,1);
+        Append(locations,role,1);
+        Append(locations,files[paths[role]].size()/stride,2);
+        append(files[paths[role]],row);
+        append(journal,row);
+        if (id==6) {
+            const auto marker=NativeRow(note,id,3);
+            append(files[paths[role]],marker);
+            append(journal,marker);
+        }
+    }
+    append(journal,NativeRow(note,3,2));
+    const auto index=[&]() {
+        Bytes pins;
+        Append(pins,"WQDS1"); Append(pins,domain,1); Append(pins,count,2);
+        for (const auto& path:paths) {
+            const auto file=files.find(path);
+            Append(pins,file==files.end()?UINT32_MAX:file->second.size(),4);
+            Append(pins,file==files.end()?std::array<uint8_t,32>{}:Hash(file->second));
+        }
+        append(pins,locations);
+        return pins;
+    };
+    data.files[2]=index();
+    Assemble(data);
+    const auto original=files;
+    const auto stage=[&](Input input,esp_err_t expected,bool callback=true,bool late_drift=false) {
+        Prepare();
+        const auto before=files;
+        const auto old=accepted;
+        InputPort port{input};
+        auto in=port.Source(input.bytes.size());
+        if (callback) in.recheck_sources=late_drift?+[](void*){return ESP_ERR_INVALID_STATE;}: +[](void*){return ESP_OK;};
+        const auto result=StageRecoveryCandidateOnOwner(source,source_manifest,input.identity,in,Budget(),&accepted);
+        if (result!=expected) std::printf("WQC2 result %d expected %d\n",result,expected);
+        Check(result==expected,"reconstructed stage admission");
+        if (expected==ESP_OK) {
+            Check(accepted.transfer.reconstructed && accepted.source_observations==count,
+                "physical source index covers all 36 observations across copies");
+            RecoveryInstallPlan plan;
+            RecoveryInstallEvidence evidence;
+            Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,evidence,Budget())==ESP_ERR_NOT_SUPPORTED,
+                "legacy repair publication refuses the reconstructed wire format");
+            auto wrong=accepted;
+            wrong.transfer.reconstructed=false;
+            Check(RecheckRecoveryCandidateStageOnOwner(wrong,Budget())==ESP_ERR_INVALID_STATE,
+                "cannot re-label a rebuilt stage as an intact file candidate");
+        } else Check(old.wire_sha256==accepted.wire_sha256 && before==files,
+            "refused reconstruction retains original bytes and previous stage");
+        Check(handles.empty(),"all fixed-source and stage handles closed");
+    };
+    stage(data,ESP_OK);
+    stage(data,ESP_ERR_INVALID_ARG,false);
+    stage(data,ESP_ERR_INVALID_STATE,true,true);
+    auto wrong=data;
+    wrong.files[2][kRecoveryReconstructedSourceHeaderBytes+1]=0; // Corrupt first original frame.
+    Assemble(wrong);
+    stage(wrong,ESP_ERR_NOT_FOUND);
+    wrong=data;
+    wrong.files[2][8+4]^=1; // Full primary pin, including omitted bad bytes.
+    Assemble(wrong);
+    stage(wrong,ESP_ERR_INVALID_CRC);
+    wrong=data;
+    append(wrong.files[3],NativeRow(note,99,2)); // Native orphan handling must not bless a new ACK.
+    Assemble(wrong);
+    stage(wrong,ESP_ERR_INVALID_RESPONSE);
+    const auto changed_source=[&](const std::string& path,const Bytes& addition,esp_err_t expected) {
+        files.erase(path);
+        if (const auto file=original.find(path);file!=original.end()) files[path]=file->second;
+        append(files[path],addition);
+        auto changed=data;
+        changed.files[2]=index();
+        Assemble(changed);
+        stage(changed,expected);
+        files.erase(path);
+        if (const auto file=original.find(path);file!=original.end()) files[path]=file->second;
+    };
+    changed_source(paths[3],NativeRow(note,2,2),ESP_ERR_INVALID_RESPONSE);
+    changed_source(paths[3],NativeRow(note,4,3),ESP_ERR_INVALID_RESPONSE);
+    changed_source(paths[4],NativeRow(note,3,1),ESP_ERR_INVALID_RESPONSE);
+    changed_source(paths[1],NativeRow(note,4,1,true),ESP_ERR_INVALID_CRC);
+    changed_source(paths[2],NativeRow(note,91,1),ESP_ERR_INVALID_STATE);
+
+    // Keep the held originals in place when a competing request claims one
+    // selected session/sequence in a different published source.
+    auto competitor=NativeRow(note,35,1);
+    const auto id=Id(90);
+    const size_t offset=note?30:24;
+    std::memcpy(competitor.data()+offset,id.data(),id.size());
+    const uint32_t crc=esp_rom_crc32_le(UINT32_MAX,competitor.data(),competitor.size()-4)^UINT32_MAX;
+    std::memcpy(competitor.data()+competitor.size()-4,&crc,4);
+    changed_source(paths[0],competitor,ESP_ERR_INVALID_RESPONSE);
+
+    files[paths[0]][stride-1]^=2; // A different corrupt frame still cannot satisfy the whole original SHA.
+    stage(data,ESP_ERR_INVALID_CRC);
+}
+
+bool IsCensusPath(std::string_view path)
+{
+    for (bool note:{false,true})
+        for (const auto& source:ReconstructedPaths(note))
+            if (path==source) return true;
+    return false;
+}
+
 bool IsInstallTargetPath(std::string_view path)
 {
     return path==kTarget || path==kMissingTarget || path==kWordTarget ||
@@ -1121,7 +1263,8 @@ extern "C" int __wrap_open(const char* name,int flags, ...)
 {
     const bool writable = (flags & O_WRONLY) != 0;
     if (std::strcmp(name,kA) && std::strcmp(name,kB) && std::strcmp(name,kRepair) &&
-        std::strcmp(name,kRepairDraft) && std::strcmp(name,kInstallDraft) && !IsInstallTargetPath(name))
+        std::strcmp(name,kRepairDraft) && std::strcmp(name,kInstallDraft) &&
+        !IsInstallTargetPath(name) && !IsCensusPath(name))
         std::abort();
     if (writable && std::strcmp(name,kA) && std::strcmp(name,kB) && std::strcmp(name,kRepairDraft) && std::strcmp(name,kInstallDraft)) std::abort();
     if (writable) {
@@ -1255,6 +1398,7 @@ void HostReleaseLease() { --lease_depth; }
 namespace wqn::runtime {
 bool HasActiveStorageTempFileLease() { return fault == Fault::kLease; }
 bool HasActivePackStreamPath() { return false; }
+bool IsStorageEvidenceBootModeActive() { return true; }
 esp_err_t ReadStorageEvidenceBootContextOnOwner(StorageEvidenceBootContext* boot) {
     if (fault == Fault::kBoot) return ESP_ERR_INVALID_STATE;
     boot->preservation_only = fault == Fault::kRaw;
@@ -1305,6 +1449,7 @@ namespace wqn::services {
 bool IsStorageServiceTask() { return fault != Fault::kOwner; }
 esp_err_t RecheckStorageRecoveryExportOnOwner(const StorageRecoveryExportResult& exported,
     bool (*)(void*),void*,int64_t) {
+    ++export_recheck_count;
     return exported.logical_manifest_verified && fault != Fault::kArchiveDrift ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 } // namespace wqn::services
@@ -1348,8 +1493,25 @@ int main(int argc,char** argv)
         if (manifest.size() != 64) return 3;
         for (size_t i = 0; i < 32; ++i)
             source_manifest[i] = std::stoul(manifest.substr(2*i,2),nullptr,16);
+        const bool reconstructed=argc==6 && std::strcmp(argv[2],"--reconstructed")==0;
+        if (reconstructed) {
+            for (const auto& path:ReconstructedPaths(std::strcmp(argv[4],"note")==0)) {
+                files.erase(path);
+                std::ifstream in(std::string(argv[3])+path.substr(8),std::ios::binary);
+                if (in) files[path]=Bytes(std::istreambuf_iterator<char>(in),{});
+            }
+        }
+        const auto before=files;
         StorageRecoveryCandidateSummary summary;
         const auto error = ReceiveStorageRecoveryCandidateOnOwner(Export(),Cancelled,nullptr,kDeadline,&accepted,&summary);
+        if (reconstructed) {
+            auto retained=files;
+            retained.erase(kA);
+            retained.erase(kB);
+            return error==ESP_OK && summary.staged && summary.status_sent && accepted.transfer.reconstructed &&
+                summary.source_observations==std::stoul(argv[5]) && retained==before &&
+                export_recheck_count==2 && RecheckRecoveryCandidateStageOnOwner(accepted,Budget())==ESP_OK ? 0 : 1;
+        }
         return error == ESP_OK && summary.staged && summary.status_sent && files.at(kOriginal) == originals &&
             RecheckRecoveryCandidateStageOnOwner(accepted,Budget()) == ESP_OK &&
             (argc == 2 || (argc == 4 && ReviewHostCandidate(argv[2],argv[3])) ||
@@ -1420,6 +1582,8 @@ int main(int argc,char** argv)
     CandidateCheckpointCases(true,false,true);
     MaterialCases(note);
     BatchMaterialCase(word);
+    ReconstructedCases(false);
+    ReconstructedCases(true);
     std::printf("Recovery candidate staging: %d checks, %d failures (production USB and storage owner, host VFS ports; NOT HIL)\n",checks,failures);
     return failures != 0;
 }

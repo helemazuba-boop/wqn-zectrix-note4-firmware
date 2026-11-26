@@ -1,12 +1,37 @@
 """Project native journal bytes from a fully inventoried damaged export."""
 
 from collections import defaultdict
+import struct
 
 import outbox_checkpoint as checkpoint
 import outbox_forensics as forensics
 
 FORMAT = 'wqn-outbox-damaged-native-candidate-v1'
 MAX_PACKAGE = 48 * 1024 * 1024
+
+
+def source_pins(domain, provenance):
+    layout = forensics.LAYOUTS[domain]
+    prefix = layout.prefix
+    rejected = 'wrej' if domain == 'word' else 'nrej'
+    names = [prefix+suffix for suffix in ('.v1', '.rec', '.bak', '.tmp')] + [
+        rejected+suffix for suffix in ('.v1', '.bak', '.tmp')]
+    facts = provenance['facts']
+    if not 0 < len(facts) <= forensics.MAX_RECORDS:
+        raise ValueError('DAMAGED_SOURCE_INDEX_BOUND')
+    body = bytearray(struct.pack('<5sBH', b'WQDS1', 1 if domain == 'word' else 2, len(facts)))
+    for name in names:
+        copy = provenance['copies'].get(name)
+        body.extend(struct.pack('<I32s', copy['bytes'], bytes.fromhex(copy['sha256'])) if copy
+                    else struct.pack('<I32s', 0xffffffff, b''))
+    for fact in facts:
+        origin = fact['sources'][0]
+        role = names.index(origin['file'])
+        frame, remainder = divmod(origin['offset'], layout.record.size)
+        if remainder or role >= 3 or not 0 <= frame < forensics.MAX_RECORDS:
+            raise ValueError('DAMAGED_SOURCE_INDEX_LOCATION')
+        body.extend(struct.pack('<BH', role, frame))
+    return bytes(body)
 
 
 def project(api, source, source_pin, evidence, evidence_pin, review, options):
@@ -99,7 +124,10 @@ def project(api, source, source_pin, evidence, evidence_pin, review, options):
                 reason = 'held_sequence'
             else:
                 try:
-                    api.instant(row['occurred_at'])
+                    stamp = row['occurred_at']
+                    if stamp[10:11] != 'T' or stamp.endswith('z'):
+                        api.fail('UNREPRESENTABLE_DEVICE_TIMESTAMP')
+                    api.instant(stamp)
                 except api.EvidenceError:
                     reason = 'held_timestamp'
             if reason in ('held_sequence', 'held_timestamp'):

@@ -63,6 +63,7 @@ struct Transfer {
     size_t used = 0, available = 0;
     char line[512];
     uint8_t block[kBlockBytes];
+    const StorageRecoveryExportResult* exported;
 
     esp_err_t Check(int64_t deadline) const {
         if (budget.cancelled && budget.cancelled(budget.context)) return ESP_ERR_INVALID_STATE;
@@ -186,7 +187,7 @@ esp_err_t ReceiveStorageRecoveryCandidateOnOwner(const StorageRecoveryExportResu
     esp_fill_random(identity.nonce.data(), identity.nonce.size());
     identity.mac = source.mac;
     identity.firmware_elf_sha256 = source.firmware_elf_sha256;
-    Transfer transfer{{deadline,cancelled,context},Hex(identity.nonce),0,0,0,0,{},{}};
+    Transfer transfer{{deadline,cancelled,context},Hex(identity.nonce),0,0,0,0,{},{},&exported};
     char reply[224];
     std::snprintf(reply,sizeof(reply),"\nWQCS1 O %s %s %s %s %s\n",transfer.challenge.data(),
         Hex(source.capture_id).data(),Hex(source.mac).data(),Hex(source.firmware_elf_sha256).data(),
@@ -198,7 +199,12 @@ esp_err_t ReceiveStorageRecoveryCandidateOnOwner(const StorageRecoveryExportResu
             [](uint8_t* bytes,size_t limit,size_t* count,void* ctx) {
                 return static_cast<Transfer*>(ctx)->Read(bytes,limit,count);
             },
-            [](void* ctx) { return static_cast<Transfer*>(ctx)->Finish(); }, &transfer};
+            [](void* ctx) { return static_cast<Transfer*>(ctx)->Finish(); }, &transfer,
+            [](void* ctx) {
+                const auto& current=*static_cast<const Transfer*>(ctx);
+                return RecheckStorageRecoveryExportOnOwner(*current.exported,
+                    current.budget.cancelled,current.budget.context,current.budget.deadline_us);
+            }};
         error = runtime::StageRecoveryCandidateOnOwner(source,exported.manifest_sha256,identity,
             input,transfer.budget,staged);
     }
@@ -210,6 +216,7 @@ esp_err_t ReceiveStorageRecoveryCandidateOnOwner(const StorageRecoveryExportResu
     summary->wire_bytes = staged->wire_bytes;
     summary->files = staged->transfer.files;
     summary->staged = true;
+    summary->source_observations = staged->source_observations;
     std::snprintf(reply,sizeof(reply),"WQCS1 S %s %s\n",transfer.challenge.data(),Hex(staged->wire_sha256).data());
     summary->status_sent = transfer.Write(reply) == ESP_OK;
     return ESP_OK;

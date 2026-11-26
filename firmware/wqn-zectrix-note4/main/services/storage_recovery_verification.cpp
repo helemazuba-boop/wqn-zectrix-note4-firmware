@@ -548,6 +548,7 @@ esp_err_t VerifySession(const StorageRecoveryVerificationRequest& input,
     const auto exported=evidence;
     *result={};
     const auto fail=[&](esp_err_t error){return result->error=error;};
+    if(candidate && candidate->transfer.reconstructed)return fail(ESP_ERR_NOT_SUPPORTED);
     if(IsStorageServiceTask()||!IsStorageEvidenceBootModeActive())return fail(ESP_ERR_INVALID_STATE);
     if((request.kind!=RecoveryVerificationKind::kLocalWord&&request.kind!=RecoveryVerificationKind::kServerWord&&
         request.kind!=RecoveryVerificationKind::kNote)||!values::Uuid(View(request.user_id))||!values::Uuid(View(request.device_id))||

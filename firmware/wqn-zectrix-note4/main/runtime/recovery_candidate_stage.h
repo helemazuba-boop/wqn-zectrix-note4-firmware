@@ -12,6 +12,9 @@ struct RecoveryCandidateInput {
     esp_err_t (*read)(uint8_t*, size_t capacity, size_t* received, void*) = nullptr;
     esp_err_t (*finish)(void*) = nullptr;
     void* context = nullptr;
+    // Recheck the complete logical export after WQC2 source verification,
+    // before installing the new staging receipt over the previous one.
+    esp_err_t (*recheck_sources)(void*) = nullptr;
 };
 
 struct RecoveryCandidateStage {
@@ -24,6 +27,7 @@ struct RecoveryCandidateStage {
     // This receipt is valid only in the current recovery boot and for the
     // current spool. It authorizes a byte recheck, never installation.
     bool staged = false;
+    uint16_t source_observations = 0;
 };
 
 esp_err_t StageRecoveryCandidateOnOwner(const StorageEvidenceIdentity&,

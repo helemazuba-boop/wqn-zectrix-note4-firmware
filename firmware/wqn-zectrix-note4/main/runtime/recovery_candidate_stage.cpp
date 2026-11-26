@@ -10,6 +10,7 @@
 #include "esp_spiffs.h"
 #include "esp_timer.h"
 #include "runtime/pack_stream_path_lease.h"
+#include "runtime/recovery_reconstructed_candidate.h"
 #include "runtime/storage_schema.h"
 #include "runtime/storage_temp_file_lease.h"
 #include "services/storage_service.h"
@@ -232,6 +233,7 @@ esp_err_t StageRecoveryCandidateOnOwner(const StorageEvidenceIdentity& source_in
     error = receiver.Feed(buffer, offset);
     if (error != ESP_OK) return error;
     if (receiver.expected_wire_bytes() != input.wire_bytes) return ESP_ERR_INVALID_SIZE;
+    if (receiver.result().reconstructed && !input.recheck_sources) return ESP_ERR_INVALID_ARG;
 
     Scratch scratch{kPaths[slot], {}};
     if ((error = Check(budget)) != ESP_OK) return error;
@@ -255,8 +257,23 @@ esp_err_t StageRecoveryCandidateOnOwner(const StorageEvidenceIdentity& source_in
     if ((error = receiver.Finish()) != ESP_OK) return error;
     if (fsync(scratch.file.fd) != 0 || !scratch.file.Close()) return ESP_FAIL;
     if (mbedtls_sha256_finish(&hash.context, staged.wire_sha256.data()) != 0) return ESP_FAIL;
-    error = CheckSpool(scratch.path, staged.wire_bytes, staged.wire_sha256, budget);
-    if (error != ESP_OK) return error;
+    if (receiver.result().reconstructed) {
+        {
+            RecoveryReconstructedCandidateReader local(staged.candidate.domain,budget);
+            const auto sink=local.Sink();
+            RecoveryCandidateReceiver decoded;
+            if ((error=decoded.Begin(staged.candidate,sink,budget))!=ESP_OK ||
+                (error=CheckSpool(scratch.path,staged.wire_bytes,staged.wire_sha256,budget,&decoded))!=ESP_OK ||
+                (error=decoded.Finish())!=ESP_OK || !decoded.result().reconstructed)
+                return error==ESP_OK?ESP_ERR_INVALID_RESPONSE:error;
+            staged.source_observations=local.observations();
+        }
+        if ((error=input.recheck_sources(input.context))!=ESP_OK ||
+            (error=Check(budget))!=ESP_OK) return error;
+    } else {
+        error = CheckSpool(scratch.path, staged.wire_bytes, staged.wire_sha256, budget);
+        if (error != ESP_OK) return error;
+    }
 
     const uint8_t previous = active_slot;
     staged.transfer = receiver.result();
@@ -294,7 +311,9 @@ static esp_err_t Recheck(const RecoveryCandidateStage& requested,
         requested.wire_sha256 != active_stage.wire_sha256 ||
         requested.transfer.error != ESP_OK || !requested.transfer.transport_complete ||
         requested.transfer.bytes != active_stage.transfer.bytes ||
-        requested.transfer.files != active_stage.transfer.files) return ESP_ERR_INVALID_STATE;
+        requested.transfer.files != active_stage.transfer.files ||
+        requested.transfer.reconstructed != active_stage.transfer.reconstructed ||
+        requested.source_observations != active_stage.source_observations) return ESP_ERR_INVALID_STATE;
     const char* path = kPaths[active_slot];
     if (!scratch_reader) return CheckSpool(path, active_stage.wire_bytes, active_stage.wire_sha256, budget,
         nullptr, copy, context);

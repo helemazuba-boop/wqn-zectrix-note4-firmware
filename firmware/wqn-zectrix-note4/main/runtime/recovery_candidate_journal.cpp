@@ -120,6 +120,8 @@ struct Reader {
                 result.checkpoint_error=Buffer(file.bytes,maximum);
             }
             return Check();
+        case RecoveryCandidateRole::kSources:
+            return ESP_ERR_NOT_SUPPORTED;
         case RecoveryCandidateRole::kJournal:
             result.journal_file=file;
             break;
@@ -280,6 +282,7 @@ esp_err_t ReviewRecoveryCandidateJournalOnOwner(const RecoveryCandidateStage& st
     const RecoveryNativeState& original,const RecoveryNativeStateProof& proof,const RecoveryCandidateBudget& budget,
     RecoveryCandidateJournalReview* output,RecoveryCandidateReviewSlot slot)
 {
+    if (stage.transfer.reconstructed) return ESP_ERR_NOT_SUPPORTED;
     if (!output || !slot.Valid()) return ESP_ERR_INVALID_ARG;
     if (!services::IsStorageServiceTask() || proof.error!=ESP_OK || !proof.native_state_complete ||
         !proof.contexts_rechecked || !proof.content_source_complete || !original.journal.complete() ||
