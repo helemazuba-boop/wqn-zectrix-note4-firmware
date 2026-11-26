@@ -152,6 +152,7 @@ struct SyncJournal {
 };
 
 esp_err_t InitStorage();
+esp_err_t MountStorageForPendingRepairOnOwner();
 bool ReadStorageCapacitySnapshot(StorageCapacitySnapshot* snapshot);
 // Reclaims only disposable files (stale temps and the shared note/problem
 // image cache), runs bounded SPIFFS GC, then requires `required_bytes` plus a

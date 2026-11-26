@@ -14,8 +14,12 @@ from test_recovery_candidate import ROOT, SHA
 from test_recovery_plan import bundle
 from test_recovery_session_source import session_codecs
 from test_storage_recovery import RTOS
+from test_storage_schema import SLEEP
 
 MUTATIONS = {
+    "skip-target-readback": ("recovery_install_material.cpp",
+        "if ((error=ReadTarget(target,budget,state))!=ESP_OK) return error;\n    return state&desired?ESP_OK:ESP_ERR_INVALID_STATE;",
+        "return ESP_OK;"),
     "skip-install-readback": ("recovery_install_material.cpp",
         "return VerifyRetainedRecoveryInstallMaterialOnOwner(plan.sha256,budget);", "return ESP_OK;"),
     "skip-install-ack-match": ("recovery_install_material.cpp",
@@ -51,6 +55,8 @@ def build(directory, mutation, sdk):
                            "inline void* heap_caps_malloc(size_t n,unsigned){return std::malloc(n);}\n"
                            "inline void heap_caps_free(void* p){std::free(p);}\n",
         "freertos/FreeRTOS.h": RTOS,
+        "runtime/sleep_coordinator.h": SLEEP.replace('#include "schema_ports.h"',
+            "bool HostAcquireLease();\nvoid HostReleaseLease();"),
         "freertos/task.h": '#pragma once\n#include "freertos/FreeRTOS.h"\n',
         "esp_spiffs.h": '#pragma once\n#include <cstddef>\n#include "esp_err.h"\n'
                         "bool esp_spiffs_mounted(const char*);\n"

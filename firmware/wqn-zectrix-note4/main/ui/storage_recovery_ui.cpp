@@ -1,6 +1,7 @@
 #include "ui/storage_recovery_ui.h"
 
 #include <cstdio>
+#include <cstring>
 #include <optional>
 
 #include "button_input.h"
@@ -39,6 +40,13 @@ const char* VerificationPhase(wqn::services::RecoveryVerificationPhase phase)
         case Phase::kComplete: return "结果交付";
     }
     return "核验";
+}
+
+const char* InstallOperationName(Action action,Repair phase)
+{
+    if (action==Action::kRollbackInstall) return phase==Repair::kRollingBack?"继续回滚":"回滚维修";
+    if (action==Action::kFinishInstall) return "结束维修";
+    return phase==Repair::kNone?"安装维修候选":"继续安装";
 }
 
 const char* OutboxCopyDescription(wqn::runtime::RecoveryJournalCopyState state)
@@ -311,12 +319,54 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
         Hex16(digest.data()+16,hex); line(hex);
         line("按住确认满 2 秒，再松开。上键取消。");
     } else if (model.page()==Page::kMaterialResult) {
-        if (model.error()==ESP_OK) line("维修材料已保全并读回。");
-        else {
+        if (model.error()==ESP_OK) {
+            line("维修材料已保全并读回。");
+            line("短按确认查看安装计划，上键返回。");
+        } else {
             line("维修材料待复查。",wqn::UiTextStyle::kWarning);
             std::snprintf(text,sizeof(text),"状态：%s",esp_err_to_name(model.error())); line(text);
+            line("确认返回导出结果。");
         }
-        line("确认返回导出结果。");
+    } else if (model.page()==Page::kReviewInstall || model.page()==Page::kConfirmInstall) {
+        const bool confirming=model.page()==Page::kConfirmInstall;
+        const auto& plan=model.install();
+        const auto action=model.install_action();
+        line(InstallOperationName(action,plan.status.phase),wqn::UiTextStyle::kSelected);
+        char hex[33];
+        Hex16(plan.sha256.data(),hex); line(hex);
+        Hex16(plan.sha256.data()+16,hex); line(hex);
+        if (confirming) {
+            if (action==Action::kFinishInstall) line("核验文件后结束维修，允许重启。");
+            else if (action==Action::kRollbackInstall) line("从保全材料恢复原主文件状态。");
+            else line("将候选写入学习主文件。",wqn::UiTextStyle::kWarning);
+            line("按住确认满 2 秒，再松开。上键取消。");
+        } else {
+            std::snprintf(text,sizeof(text),"目标 %u 项 · 已写 %u · 已恢复 %u",
+                unsigned(plan.status.targets),unsigned(plan.status.published),unsigned(plan.status.restored));
+            line(text);
+            for (uint8_t i=0;i<plan.status.targets;i+=2) {
+                const auto& a=plan.targets[i];
+                const auto* b=i+1<plan.status.targets?&plan.targets[i+1]:nullptr;
+                std::snprintf(text,sizeof(text),"%s%s%s%s%s",std::strrchr(a.path,'/')+1,
+                    a.original_present?" 保全":" 原缺",b?"  ":"",b?std::strrchr(b->path,'/')+1:"",
+                    b?(b->original_present?" 保全":" 原缺"):"");
+                line(text);
+            }
+            line(model.has_install_choice()?"下键切换操作，确认继续。":"短按确认继续，上键返回。");
+        }
+    } else if (model.page()==Page::kInstallResult) {
+        if (model.install_finalized()) {
+            line("已核验文件并结束维修。");
+            line("短按确认重启。");
+        } else {
+            const auto phase=model.snapshot().repair.phase;
+            if (model.error()!=ESP_OK) {
+                std::snprintf(text,sizeof(text),"维修待复查 · %s",esp_err_to_name(model.error()));
+                line(text,wqn::UiTextStyle::kWrappedBody);
+            } else line(phase==Repair::kRestored?"已恢复原主文件。":"已写入并核验候选。");
+            line(model.HasPendingInstall() || model.material_preserved()?
+                "确认复查维修，上键返回。":"上键返回。");
+        }
     } else if (model.page() == Page::kDiagnostics) {
         std::snprintf(text, sizeof(text), "读取结果：%s", esp_err_to_name(model.error())); line(text);
         std::snprintf(text, sizeof(text), "数据版本：%lu / 固件支持：%lu",
@@ -343,7 +393,11 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
                 model.operation() == Action::kPreserveMaterial ? "正在保全维修材料…" :
                 model.operation() == Action::kReceiveCandidate ? "等待电脑发送候选或正在暂存…" : "正在只读核验…");
             line("上键可停止。");
-        } else line(model.operation() == Action::kInspect ? "正在读取诊断状态…" : "正在保存重置请求…");
+        } else if (model.operation()==Action::kPreviewInstall) line("正在复查维修材料和主文件…");
+        else if (model.operation()==Action::kPublishInstall) line("正在写入并核验主文件…");
+        else if (model.operation()==Action::kRollbackInstall) line("正在恢复并核验原主文件…");
+        else if (model.operation()==Action::kFinishInstall) line("正在核验维修结果…");
+        else line(model.operation() == Action::kInspect ? "正在读取诊断状态…" : "正在保存重置请求…");
         line("请等待处理结果。");
     } else if (model.page() == Page::kRecorded) {
         line("重置请求已保存。", wqn::UiTextStyle::kWarning);
@@ -390,6 +444,14 @@ void SubmitAction(Model* model, Action action, TaskHandle_t ui)
     else if (action == Action::kPreserveMaterial)
         accepted = wqn::services::SubmitStorageRecoveryMaterialPreserve(model->verification_id(),
             model->verification().install_plan_sha256,true,&id);
+    else if (action==Action::kPreviewInstall)
+        accepted=wqn::services::SubmitStorageRecoveryInstallPreview(&id);
+    else if (action==Action::kPublishInstall || action==Action::kRollbackInstall || action==Action::kFinishInstall) {
+        using Install=wqn::runtime::RecoveryInstallAction;
+        const auto step=action==Action::kPublishInstall?Install::kPublish:
+            action==Action::kRollbackInstall?Install::kRollback:Install::kFinish;
+        accepted=wqn::services::SubmitStorageRecoveryInstall(model->install_id(),step,true,&id);
+    }
     if (accepted) model->Begin(action, id);
     else model->SubmissionFailed(ESP_ERR_INVALID_STATE);
 }
@@ -436,6 +498,12 @@ esp_err_t RunStorageRecoveryUi(esp_err_t boot_error, bool preservation_only)
                 applied = model.CandidateFinished(storage_result.operation_id, storage_result.candidate, storage_result.error);
             } else if (storage_result.operation==wqn::services::StorageRecoveryOperation::kPreserveInstallMaterial) {
                 applied = model.MaterialFinished(storage_result.operation_id,storage_result.error);
+            } else if (storage_result.operation==wqn::services::StorageRecoveryOperation::kPreviewInstall ||
+                storage_result.operation==wqn::services::StorageRecoveryOperation::kPublishInstall ||
+                storage_result.operation==wqn::services::StorageRecoveryOperation::kRollbackInstall ||
+                storage_result.operation==wqn::services::StorageRecoveryOperation::kFinishInstall) {
+                applied=model.InstallFinished(storage_result.operation_id,storage_result.snapshot,
+                    storage_result.install,storage_result.error);
             } else applied = model.ExportFinished(storage_result.operation_id, storage_result.exported, storage_result.error);
             if (applied) wqn::services::AcknowledgeStorageRecoveryResult(storage_result.operation_id);
         }

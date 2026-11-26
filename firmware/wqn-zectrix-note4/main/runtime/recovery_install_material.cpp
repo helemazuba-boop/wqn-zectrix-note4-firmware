@@ -16,6 +16,7 @@
 #include "note_store.h"
 #include "runtime/pack_stream_path_lease.h"
 #include "runtime/recovery_journal.h"
+#include "runtime/sleep_coordinator.h"
 #include "runtime/storage_schema.h"
 #include "runtime/storage_temp_file_lease.h"
 #include "services/storage_service.h"
@@ -25,6 +26,7 @@ namespace wqn::runtime {
 namespace {
 constexpr char kBundle[] = "/storage/r08repair-v2.txn";
 constexpr char kScratch[] = "/storage/r08repair-v2.tmp";
+constexpr char kInstallScratch[] = "/storage/r08install.tmp";
 constexpr uint8_t kBundleTag[]{'W','Q','N','R','0','8','T',2};
 constexpr std::string_view kMount = "/storage/";
 
@@ -154,7 +156,7 @@ esp_err_t Read(int fd,uint8_t* bytes,size_t size,const RecoveryCandidateBudget& 
     return ESP_OK;
 }
 
-esp_err_t Section(int fd,uint32_t size,const std::array<uint8_t,32>& expected,
+esp_err_t DigestSection(int fd,uint32_t size,std::array<uint8_t,32>& digest,
     const RecoveryCandidateBudget& budget,int copy=-1)
 {
     Hash sha;
@@ -168,8 +170,15 @@ esp_err_t Section(int fd,uint32_t size,const std::array<uint8_t,32>& expected,
         if (copy>=0 && (error=Write(copy,buffer,count,budget))!=ESP_OK) return error;
         offset+=count;
     }
+    return mbedtls_sha256_finish(&sha.context,digest.data())==0?ESP_OK:ESP_FAIL;
+}
+
+esp_err_t Section(int fd,uint32_t size,const std::array<uint8_t,32>& expected,
+    const RecoveryCandidateBudget& budget,int copy=-1)
+{
     std::array<uint8_t,32> digest;
-    if (mbedtls_sha256_finish(&sha.context,digest.data())!=0) return ESP_FAIL;
+    const auto error=DigestSection(fd,size,digest,budget,copy);
+    if (error!=ESP_OK) return error;
     return digest==expected?ESP_OK:ESP_ERR_INVALID_CRC;
 }
 
@@ -209,40 +218,49 @@ bool Seek(int fd,off_t offset)
     return lseek(fd,offset,SEEK_SET)==offset;
 }
 
-esp_err_t LocateCandidateJournal(int fd,off_t wire_start,const RecoveryInstallPlanView& view,
-    const RecoveryCandidateBudget& budget,off_t* journal_start)
+struct InstallMaterial {
+    RecoveryInstallPlanView plan;
+    std::array<off_t,kRecoveryInstallTargets> candidate{};
+    std::array<off_t,kRecoveryInstallTargets> original{};
+};
+
+esp_err_t LocateCandidateFiles(int fd,off_t wire_start,const RecoveryInstallPlanView& plan,
+    const RecoveryCandidateBudget& budget,std::array<off_t,kRecoveryInstallTargets>& offsets)
 {
-    // The complete WQC wire already matched the approved plan SHA. Locate
-    // and bound the journal payload before using its native record bytes.
+    // The complete wire is pinned. The individual native targets must also
+    // agree with its ordered file table before any archived bytes are used.
     uint8_t header[kRecoveryCandidateFileHeaderBytes];
     uint64_t at=kRecoveryCandidateHeaderBytes;
-    for (uint8_t ordinal=0;ordinal<3;++ordinal) {
-        if (at+sizeof(header)>view.candidate_wire_bytes || !Seek(fd,wire_start+at)) return ESP_ERR_INVALID_SIZE;
+    const uint64_t end=plan.candidate_wire_bytes-kRecoveryCandidateTrailerBytes;
+    for (uint8_t ordinal=0;ordinal<plan.count+2;++ordinal) {
+        if (at+sizeof(header)>end || !Seek(fd,wire_start+at)) return ESP_ERR_INVALID_SIZE;
         const auto error=Read(fd,header,sizeof(header),budget);
         if (error!=ESP_OK) return error;
+        const uint8_t role=std::min(ordinal+1,4);
+        const uint16_t slot=ordinal<3?0:ordinal-3;
         if (std::memcmp(header,"WQCF",4)!=0 || Little16(header+4)!=ordinal ||
-            header[6]!=ordinal+1 || Little16(header+7)!=0) return ESP_ERR_INVALID_RESPONSE;
+            header[6]!=role || Little16(header+7)!=slot) return ESP_ERR_INVALID_RESPONSE;
         uint64_t size=0;
         for (unsigned i=0;i<8;++i) size|=uint64_t(header[9+i])<<(8*i);
         at+=sizeof(header);
-        if (!size || size>view.candidate_wire_bytes-at) return ESP_ERR_INVALID_SIZE;
-        if (ordinal==2) {
-            if (size!=view.targets[0].candidate_bytes ||
-                !std::equal(view.targets[0].candidate_sha256.begin(),view.targets[0].candidate_sha256.end(),header+17))
+        if (!size || size>end-at) return ESP_ERR_INVALID_SIZE;
+        if (ordinal>=2) {
+            const auto& target=plan.targets[ordinal-2];
+            if (size!=target.candidate_bytes ||
+                !std::equal(target.candidate_sha256.begin(),target.candidate_sha256.end(),header+17))
                 return ESP_ERR_INVALID_CRC;
-            *journal_start=wire_start+at;
-            return ESP_OK;
+            offsets[ordinal-2]=wire_start+at;
         }
         at+=size;
     }
-    return ESP_ERR_INVALID_RESPONSE;
+    return at==end?ESP_OK:ESP_ERR_INVALID_SIZE;
 }
 
 struct AckPointersDeleter {
     void operator()(const RecoveryJournalRecord** pointers) const { heap_caps_free(pointers); }
 };
 
-esp_err_t VerifyDispositions(int fd,off_t wire_start,off_t proof_start,
+esp_err_t VerifyDispositions(int fd,off_t journal_start,off_t proof_start,
     const RecoveryInstallPlanView& view,const RecoveryCandidateBudget& budget)
 {
     const uint8_t sessions=view.count-1;
@@ -260,9 +278,6 @@ esp_err_t VerifyDispositions(int fd,off_t wire_start,off_t proof_start,
     }
     if (rows>records || !ExactSize(fd,proof_start+head_bytes+rows*kRecoveryInstallEvidenceRowBytes))
         return ESP_ERR_INVALID_SIZE;
-    off_t journal_start=0;
-    error=LocateCandidateJournal(fd,wire_start,view,budget,&journal_start);
-    if (error!=ESP_OK) return error;
     const bool word=view.domain==RecoveryCandidateDomain::kWord;
     const auto domain=word?RecoveryJournalDomain::kWord:RecoveryJournalDomain::kNote;
     const size_t stride=word?kRecoveryWordRecordBytes:kRecoveryNoteRecordBytes;
@@ -366,9 +381,9 @@ esp_err_t VerifyDispositions(int fd,off_t wire_start,off_t proof_start,
     return Check(budget);
 }
 
-esp_err_t ReadBundle(const char* path,const std::array<uint8_t,32>& plan_sha256,const RecoveryCandidateBudget& budget)
+esp_err_t ReadBundle(const char* path,const std::array<uint8_t,32>& plan_sha256,
+    const RecoveryCandidateBudget& budget,File& file,InstallMaterial& material)
 {
-    File file;
     file.fd=open(path,O_RDONLY);
     if (file.fd<0) return errno==ENOENT?ESP_ERR_NOT_FOUND:ESP_FAIL;
     uint8_t head[sizeof(kBundleTag)+2];
@@ -381,12 +396,15 @@ esp_err_t ReadBundle(const char* path,const std::array<uint8_t,32>& plan_sha256,
     if (!plan.bytes || plan.bytes>plan.wire.size()) return ESP_ERR_INVALID_SIZE;
     error=Read(file.fd,plan.wire.data(),plan.bytes,budget);
     if (error!=ESP_OK) return error;
-    RecoveryInstallPlanView view;
+    auto& view=material.plan;
     error=DecodeRecoveryInstallPlan(plan,&view);
     if (error!=ESP_OK) return error;
     const off_t wire_start=sizeof(head)+plan.bytes;
     off_t proof_start=wire_start+view.candidate_wire_bytes;
-    for (uint8_t i=0;i<view.count;++i) proof_start+=view.targets[i].original.bytes;
+    for (uint8_t i=0;i<view.count;++i) {
+        material.original[i]=proof_start;
+        proof_start+=view.targets[i].original.bytes;
+    }
     error=Section(file.fd,view.candidate_wire_bytes,view.candidate_wire_sha256,budget);
     if (error!=ESP_OK) return error;
     for (uint8_t i=0;i<view.count;++i) {
@@ -394,10 +412,191 @@ esp_err_t ReadBundle(const char* path,const std::array<uint8_t,32>& plan_sha256,
         if (pin.presence==StorageEvidenceFilePresence::kPresent &&
             (error=Section(file.fd,pin.bytes,pin.sha256,budget))!=ESP_OK) return error;
     }
-    error=VerifyDispositions(file.fd,wire_start,proof_start,view,budget);
+    error=LocateCandidateFiles(file.fd,wire_start,view,budget,material.candidate);
+    if (error!=ESP_OK) return error;
+    if (!Seek(file.fd,proof_start)) return ESP_FAIL;
+    return VerifyDispositions(file.fd,material.candidate[0],proof_start,view,budget);
+}
+
+esp_err_t ReadBundle(const char* path,const std::array<uint8_t,32>& plan_sha256,
+    const RecoveryCandidateBudget& budget)
+{
+    File file;
+    InstallMaterial material;
+    auto error=ReadBundle(path,plan_sha256,budget,file,material);
     if (error!=ESP_OK) return error;
     return file.Close()?Check(budget):ESP_FAIL;
 }
+bool g_install_active = false; // StorageService task only.
+struct InstallGuard {
+    InstallGuard() { g_install_active=true; }
+    ~InstallGuard() { g_install_active=false; }
+};
+
+constexpr uint8_t kOriginal = 1;
+constexpr uint8_t kCandidate = 2;
+constexpr uint8_t kAbsent = 4;
+
+esp_err_t ReadTarget(const RecoveryInstallTarget& target,const RecoveryCandidateBudget& budget,uint8_t& state)
+{
+    state=0;
+    auto error=Check(budget);
+    if (error!=ESP_OK) return error;
+    const auto& original=target.original;
+    File file;
+    file.fd=open(target.path,O_RDONLY);
+    if (file.fd<0) {
+        if (errno!=ENOENT) return ESP_FAIL;
+        state=kAbsent;
+        if (original.presence==StorageEvidenceFilePresence::kAbsent) state|=kOriginal;
+        return ESP_OK;
+    }
+    struct stat st{};
+    if (fstat(file.fd,&st)!=0 || !S_ISREG(st.st_mode)) return ESP_FAIL;
+    if (st.st_size<0) return ESP_ERR_INVALID_SIZE;
+    const auto size=static_cast<uint64_t>(st.st_size);
+    const bool old_size=original.presence==StorageEvidenceFilePresence::kPresent && size==original.bytes;
+    const bool new_size=size==target.candidate_bytes;
+    if (!old_size && !new_size) return ESP_ERR_INVALID_SIZE;
+    std::array<uint8_t,32> digest;
+    error=DigestSection(file.fd,st.st_size,digest,budget);
+    if (error!=ESP_OK) return error;
+    if (!ExactSize(file.fd,st.st_size) || !file.Close()) return ESP_FAIL;
+    if (old_size && digest==original.sha256) state|=kOriginal;
+    if (new_size && digest==target.candidate_sha256) state|=kCandidate;
+    return state?ESP_OK:ESP_ERR_INVALID_CRC;
+}
+
+uint8_t ExpectedTarget(const StorageRepairStatus& status,uint8_t index)
+{
+    const auto phase=status.phase;
+    if (phase==StorageRepairPhase::kAuthorized || phase==StorageRepairPhase::kRestored) return kOriginal;
+    if (phase==StorageRepairPhase::kRollingBack) {
+        const int frontier=status.targets-1-status.restored;
+        if (index>frontier) return kOriginal;
+        if (index==frontier && index<=status.published) return kOriginal|kCandidate|kAbsent;
+    }
+    if (index<status.published) return kCandidate;
+    if (index==status.published) return kOriginal|kCandidate|kAbsent;
+    return kOriginal;
+}
+
+esp_err_t VerifyTargets(const RecoveryInstallPlanView& plan,const StorageRepairStatus& status,
+    const RecoveryCandidateBudget& budget)
+{
+    for (uint8_t i=0;i<plan.count;++i) {
+        uint8_t state;
+        const auto error=ReadTarget(plan.targets[i],budget,state);
+        if (error!=ESP_OK) return error;
+        if (!(state&ExpectedTarget(status,i))) return ESP_ERR_INVALID_STATE;
+    }
+    return Check(budget);
+}
+
+esp_err_t ReadbackDigest(const RecoveryInstallPlanView& plan,const StorageRepairIntent& intent,
+    std::array<uint8_t,32>& digest)
+{
+    const auto& status=intent.status;
+    digest={};
+    if (!status.restored && !status.published) return ESP_OK;
+    constexpr uint8_t tag[]="WQN-R08-TARGET-READBACK-1";
+    Hash hash;
+    auto* sha=&hash.context;
+    const uint8_t counts[]{status.published,status.restored};
+    if (mbedtls_sha256_starts(sha,0)!=0 || mbedtls_sha256_update(sha,tag,sizeof(tag)-1)!=0 ||
+        mbedtls_sha256_update(sha,intent.install_plan_sha256.data(),intent.install_plan_sha256.size())!=0 ||
+        mbedtls_sha256_update(sha,counts,sizeof(counts))!=0) return ESP_FAIL;
+    for (uint8_t i=0;i<status.published;++i) {
+        const auto& pin=plan.targets[i].candidate_sha256;
+        if (mbedtls_sha256_update(sha,pin.data(),pin.size())!=0) return ESP_FAIL;
+    }
+    for (uint8_t i=0;i<status.restored;++i) {
+        const auto& pin=plan.targets[plan.count-1-i].original.sha256;
+        if (mbedtls_sha256_update(sha,pin.data(),pin.size())!=0) return ESP_FAIL;
+    }
+    return mbedtls_sha256_finish(sha,digest.data())==0?ESP_OK:ESP_FAIL;
+}
+
+esp_err_t LoadPendingInstall(const std::array<uint8_t,32>& plan_sha256,const StorageRecoverySnapshot& snapshot,
+    const RecoveryCandidateBudget& budget,File& bundle,InstallMaterial& material,StorageRepairIntent& intent)
+{
+    auto error=ReadStorageRepairIntent(&intent);
+    if (error!=ESP_OK) return error;
+    const auto phase=intent.status.phase;
+    if (phase==StorageRepairPhase::kUnreadable) return ESP_ERR_INVALID_STATE;
+    const bool pending=phase!=StorageRepairPhase::kNone;
+    if (pending) {
+        if (intent.install_plan_sha256!=plan_sha256 || intent.storage_reset_id!=snapshot.reset_id)
+            return ESP_ERR_INVALID_STATE;
+    } else if (snapshot.reset_policy!=StorageRecoveryResetPolicy::kAllowed || !Nonzero(plan_sha256)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if ((error=ReadBundle(kBundle,plan_sha256,budget,bundle,material))!=ESP_OK) return error;
+    if (!pending) {
+        intent.status.targets=material.plan.count;
+        return VerifyTargets(material.plan,{StorageRepairPhase::kAuthorized,material.plan.count,0,0},budget);
+    }
+    if (intent.status.targets!=material.plan.count || intent.repair_id!=material.plan.source.capture_id ||
+        intent.source_manifest_sha256!=material.plan.source_manifest_sha256) return ESP_ERR_INVALID_STATE;
+    std::array<uint8_t,32> digest;
+    if ((error=ReadbackDigest(material.plan,intent,digest))!=ESP_OK) return error;
+    if (digest!=intent.readback_sha256) return ESP_ERR_INVALID_CRC;
+    return VerifyTargets(material.plan,intent.status,budget);
+}
+
+esp_err_t CheckInstallScratch(bool remove_existing)
+{
+    struct stat st{};
+    if (stat(kInstallScratch,&st)!=0) return errno==ENOENT?ESP_OK:ESP_FAIL;
+    if (!remove_existing || !S_ISREG(st.st_mode)) return ESP_ERR_INVALID_STATE;
+    return unlink(kInstallScratch)==0?ESP_OK:ESP_FAIL;
+}
+
+esp_err_t StageInstallFile(int bundle,off_t offset,uint32_t size,const std::array<uint8_t,32>& pin,
+    const RecoveryCandidateBudget& budget)
+{
+    auto error=CheckInstallScratch(true);
+    if (error!=ESP_OK) return error;
+    if (!Seek(bundle,offset)) return ESP_FAIL;
+    File output;
+    output.fd=open(kInstallScratch,O_CREAT|O_EXCL|O_WRONLY,0600);
+    if (output.fd<0) return errno==ENOSPC?ESP_ERR_NO_MEM:ESP_FAIL;
+    error=Section(bundle,size,pin,budget,output.fd);
+    if (error!=ESP_OK) return error;
+    if (fsync(output.fd)!=0 || !output.Close()) return ESP_FAIL;
+    output.fd=open(kInstallScratch,O_RDONLY);
+    if (output.fd<0 || !ExactSize(output.fd,size)) return ESP_FAIL;
+    error=Section(output.fd,size,pin,budget);
+    if (error!=ESP_OK) return error;
+    return output.Close()?Check(budget):ESP_FAIL;
+}
+
+esp_err_t ApplyTarget(int bundle,const InstallMaterial& material,const StorageRepairStatus& status,
+    uint8_t index,bool rollback,const RecoveryCandidateBudget& budget)
+{
+    const auto& target=material.plan.targets[index];
+    const uint8_t desired=rollback?kOriginal:kCandidate;
+    uint8_t state;
+    auto error=ReadTarget(target,budget,state);
+    if (error!=ESP_OK) return error;
+    if (!(state&ExpectedTarget(status,index))) return ESP_ERR_INVALID_STATE;
+    if (state&desired) return ESP_OK;
+
+    const bool restore_missing=rollback && target.original.presence==StorageEvidenceFilePresence::kAbsent;
+    if (!restore_missing) {
+        error=rollback?StageInstallFile(bundle,material.original[index],target.original.bytes,target.original.sha256,budget)
+                      :StageInstallFile(bundle,material.candidate[index],target.candidate_bytes,target.candidate_sha256,budget);
+        if (error!=ESP_OK) return error;
+    }
+    // SPIFFS rename refuses to replace a destination. The durable frontier
+    // already permits this exact target to be missing between unlink and rename.
+    if ((error=Check(budget))!=ESP_OK) return error;
+    if (!(state&kAbsent) && unlink(target.path)!=0) return ESP_FAIL;
+    if (!restore_missing && std::rename(kInstallScratch,target.path)!=0) return ESP_FAIL;
+    if ((error=ReadTarget(target,budget,state))!=ESP_OK) return error;
+    return state&desired?ESP_OK:ESP_ERR_INVALID_STATE;
+}
+
 } // namespace
 
 esp_err_t DecodeRecoveryInstallPlan(const RecoveryInstallPlan& plan,RecoveryInstallPlanView* output)
@@ -539,5 +738,123 @@ esp_err_t VerifyRetainedRecoveryInstallMaterialOnOwner(const std::array<uint8_t,
     if (error!=ESP_OK) return error;
     if (!Nonzero(plan_sha256)) return ESP_ERR_INVALID_ARG;
     return ReadBundle(kBundle,plan_sha256,budget);
+}
+esp_err_t AuthorizeRecoveryInstallOnOwner(const std::array<uint8_t,32>& plan_sha256,
+    const RecoveryCandidateBudget& budget)
+{
+    if (!services::IsStorageServiceTask() || g_install_active) return ESP_ERR_INVALID_STATE;
+    InstallGuard guard;
+    auto error=Admit(budget);
+    if (error!=ESP_OK) return error;
+    StorageRecoverySnapshot snapshot;
+    error=InspectStorageRecovery(&snapshot);
+    if (error!=ESP_OK) return error;
+    if (snapshot.reset_policy!=StorageRecoveryResetPolicy::kAllowed ||
+        snapshot.observed_generation!=kStorageSchemaGeneration || snapshot.reset_id_size!=16)
+        return ESP_ERR_INVALID_STATE;
+
+    File bundle;
+    InstallMaterial material;
+    if ((error=ReadBundle(kBundle,plan_sha256,budget,bundle,material))!=ESP_OK) return error;
+    StorageRepairIntent next;
+    next.status={StorageRepairPhase::kAuthorized,material.plan.count,0,0};
+    next.repair_id=material.plan.source.capture_id;
+    next.storage_reset_id=snapshot.reset_id;
+    next.source_manifest_sha256=material.plan.source_manifest_sha256;
+    next.install_plan_sha256=plan_sha256;
+    if ((error=VerifyTargets(material.plan,next.status,budget))!=ESP_OK) return error;
+    if ((error=CheckInstallScratch(false))!=ESP_OK) return error;
+    if (!bundle.Close()) return ESP_FAIL;
+    if ((error=Check(budget))!=ESP_OK) return error;
+    return RecordStorageRepairProgressOnOwner(nullptr,next);
+}
+
+esp_err_t PreviewRecoveryInstallOnOwner(const std::array<uint8_t,32>& plan_sha256,
+    const RecoveryCandidateBudget& budget,RecoveryInstallSummary* output)
+{
+    if (!output) return ESP_ERR_INVALID_ARG;
+    *output={};
+    if (!services::IsStorageServiceTask() || g_install_active) return ESP_ERR_INVALID_STATE;
+    InstallGuard guard;
+    auto error=Admit(budget);
+    if (error!=ESP_OK) return error;
+    StorageRecoverySnapshot snapshot;
+    if ((error=InspectStorageRecovery(&snapshot))!=ESP_OK) return error;
+    File bundle;
+    InstallMaterial material;
+    StorageRepairIntent intent;
+    error=LoadPendingInstall(plan_sha256,snapshot,budget,bundle,material,intent);
+    if (error!=ESP_OK) return error;
+    if (!bundle.Close()) return ESP_FAIL;
+    output->sha256=plan_sha256;
+    output->status=intent.status;
+    for (uint8_t i=0;i<material.plan.count;++i) {
+        const auto& target=material.plan.targets[i];
+        output->targets[i]={target.path,target.original.presence==StorageEvidenceFilePresence::kPresent};
+    }
+    return Check(budget);
+}
+
+esp_err_t ExecuteRecoveryInstallOnOwner(const std::array<uint8_t,32>& plan_sha256,
+    RecoveryInstallAction action,const RecoveryCandidateBudget& budget)
+{
+    if (!services::IsStorageServiceTask() || g_install_active) return ESP_ERR_INVALID_STATE;
+    InstallGuard guard;
+    auto error=Admit(budget);
+    if (error!=ESP_OK) return error;
+    auto lease=SleepLease::TryAcquire(SleepBlocker::kStorage,"recovery-install",__FILE__,__LINE__);
+    if (!lease) return ESP_ERR_INVALID_STATE;
+    StorageRecoverySnapshot snapshot;
+    if ((error=InspectStorageRecovery(&snapshot))!=ESP_OK) return error;
+    StorageRepairIntent intent;
+    File bundle;
+    InstallMaterial material;
+    error=LoadPendingInstall(plan_sha256,snapshot,budget,bundle,material,intent);
+    if (error!=ESP_OK) return error;
+    const auto phase=intent.status.phase;
+    if (phase==StorageRepairPhase::kNone) return ESP_ERR_INVALID_STATE;
+    if (action==RecoveryInstallAction::kFinish) {
+        if (phase!=StorageRepairPhase::kPublished && phase!=StorageRepairPhase::kRestored)
+            return ESP_ERR_INVALID_STATE;
+        if (!bundle.Close()) return ESP_FAIL;
+        if ((error=CheckInstallScratch(false))!=ESP_OK || (error=Check(budget))!=ESP_OK) return error;
+        return ClearVerifiedStorageRepairOnOwner(intent);
+    }
+    const bool rollback=action==RecoveryInstallAction::kRollback;
+    if (!rollback && (action!=RecoveryInstallAction::kPublish ||
+        phase==StorageRepairPhase::kRollingBack || phase==StorageRepairPhase::kRestored))
+        return ESP_ERR_INVALID_STATE;
+
+    const auto active=rollback?StorageRepairPhase::kRollingBack:StorageRepairPhase::kPublishing;
+    const auto terminal=rollback?StorageRepairPhase::kRestored:StorageRepairPhase::kPublished;
+    if (phase==terminal) return bundle.Close()?Check(budget):ESP_FAIL;
+
+    const auto checkpoint=[&](const StorageRepairIntent& next) {
+        auto result=Check(budget);
+        if (result!=ESP_OK) return result;
+        result=RecordStorageRepairProgressOnOwner(&intent,next);
+        if (result==ESP_OK) intent=next;
+        return result;
+    };
+    if (phase!=active) {
+        auto next=intent;
+        next.status.phase=active;
+        if ((error=checkpoint(next))!=ESP_OK) return error;
+    }
+    for (uint8_t done=rollback?intent.status.restored:intent.status.published;done<material.plan.count;++done) {
+        const auto index=rollback?material.plan.count-1-done:done;
+        if ((error=ApplyTarget(bundle.fd,material,intent.status,index,rollback,budget))!=ESP_OK) return error;
+        auto next=intent;
+        if (rollback) ++next.status.restored;
+        else ++next.status.published;
+        if ((error=ReadbackDigest(material.plan,next,next.readback_sha256))!=ESP_OK ||
+            (error=checkpoint(next))!=ESP_OK) return error;
+    }
+    auto next=intent;
+    next.status.phase=terminal;
+    if ((error=VerifyTargets(material.plan,next.status,budget))!=ESP_OK) return error;
+    if (!bundle.Close()) return ESP_FAIL;
+    if ((error=CheckInstallScratch(true))!=ESP_OK) return error;
+    return checkpoint(next);
 }
 } // namespace wqn::runtime

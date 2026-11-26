@@ -40,9 +40,16 @@ void* ui = reinterpret_cast<void*>(1);
 StorageRecoverySnapshot returned_snapshot;
 StorageRecoverySnapshot observed_expected;
 StorageRecoveryResetResult returned_reset;
+StorageRepairIntent install_intent;
+unsigned install_mounts=0, install_writes=0;
 int64_t esp_timer_get_time() { return service_now.load(); }
 void HostLog(const char*, const char*, ...) {}
 namespace wqn {
+esp_err_t MountStorageForPendingRepairOnOwner() {
+    CHECK(storage_owner && install_intent.status.phase!=StorageRepairPhase::kNone);
+    ++install_mounts;
+    return ESP_OK;
+}
 StackType_t* AllocTaskStack(size_t bytes, const char*, bool*) {
     if (fail_alloc) return nullptr;
     CHECK(bytes == 8192); ++allocations;
@@ -198,6 +205,34 @@ esp_err_t PreserveRecoveryInstallMaterialOnOwner(const RecoveryInstallPlan& plan
     CHECK(storage_owner && plan.bytes==1 && plan.sha256[31]==0xab && candidate.staged);
     CHECK(budget.deadline_us==91000000LL && !budget.cancelled(budget.context));
     CHECK(proof.Complete(1) && proof.count(0)==1);
+    return ESP_OK;
+}
+esp_err_t ReadStorageRepairIntent(StorageRepairIntent* intent) {
+    CHECK(storage_owner);
+    *intent=install_intent;
+    return ESP_OK;
+}
+esp_err_t PreviewRecoveryInstallOnOwner(const std::array<uint8_t,32>& sha,const RecoveryCandidateBudget& budget,
+    RecoveryInstallSummary* summary) {
+    CHECK(storage_owner && sha[31]==0xab && budget.deadline_us==esp_timer_get_time()+90000000);
+    summary->sha256=sha;
+    summary->status=install_intent.status;
+    summary->status.targets=2;
+    return ESP_OK;
+}
+esp_err_t AuthorizeRecoveryInstallOnOwner(const std::array<uint8_t,32>& sha,const RecoveryCandidateBudget&) {
+    CHECK(storage_owner && sha[31]==0xab && install_intent.status.phase==StorageRepairPhase::kNone);
+    install_intent.install_plan_sha256=sha;
+    install_intent.status={StorageRepairPhase::kAuthorized,2,0,0};
+    return ESP_OK;
+}
+esp_err_t ExecuteRecoveryInstallOnOwner(const std::array<uint8_t,32>& sha,RecoveryInstallAction action,
+    const RecoveryCandidateBudget&) {
+    CHECK(storage_owner && sha==install_intent.install_plan_sha256 && !preservation_only);
+    ++install_writes;
+    if (action==RecoveryInstallAction::kPublish) install_intent.status={StorageRepairPhase::kPublished,2,2,0};
+    if (action==RecoveryInstallAction::kFinish) install_intent={};
+    returned_snapshot.repair=install_intent.status;
     return ESP_OK;
 }
 esp_err_t ReadStorageEvidenceBootContextOnOwner(StorageEvidenceBootContext* out) {
@@ -420,6 +455,34 @@ int main() {
             CHECK(AcknowledgeStorageRecoveryResult(id));
         }
     }
+    const auto preview=[&](uint32_t& review) {
+        CHECK(SubmitStorageRecoveryInstallPreview(&review));
+        CHECK(Wait([&] { return ReadStorageRecoveryResult(&result); }));
+        CHECK(result.operation_id==review && result.error==ESP_OK && result.install.sha256[31]==0xab);
+    };
+    uint32_t review=0;
+    preview(review);
+    CHECK(result.install.status.phase==StorageRepairPhase::kNone && install_mounts==0);
+    CHECK(!SubmitStorageRecoveryInstall(review,RecoveryInstallAction::kPublish,true,&id)); // ACK required.
+    CHECK(AcknowledgeStorageRecoveryResult(review));
+    CHECK(!SubmitStorageRecoveryInstall(review,RecoveryInstallAction::kPublish,false,&id));
+    CHECK(!SubmitStorageRecoveryInstall(review+1,RecoveryInstallAction::kPublish,true,&id));
+    service_now.fetch_add(120000000);
+    CHECK(!SubmitStorageRecoveryInstall(review,RecoveryInstallAction::kPublish,true,&id));
+    preview(review);
+    CHECK(AcknowledgeStorageRecoveryResult(review));
+    CHECK(SubmitStorageRecoveryInstall(review,RecoveryInstallAction::kPublish,true,&id));
+    CHECK(Wait([&] { return ReadStorageRecoveryResult(&result); }));
+    CHECK(result.error==ESP_OK && result.snapshot.repair.phase==StorageRepairPhase::kPublished && install_writes==1);
+    CHECK(AcknowledgeStorageRecoveryResult(id));
+    CHECK(!SubmitStorageRecoveryInstall(review,RecoveryInstallAction::kFinish,true,&id));
+    preview(review);
+    CHECK(result.install.status.phase==StorageRepairPhase::kPublished && install_mounts==1);
+    CHECK(AcknowledgeStorageRecoveryResult(review));
+    CHECK(SubmitStorageRecoveryInstall(review,RecoveryInstallAction::kFinish,true,&id));
+    CHECK(Wait([&] { return ReadStorageRecoveryResult(&result); }));
+    CHECK(result.error==ESP_OK && result.snapshot.repair.phase==StorageRepairPhase::kNone && install_writes==2);
+    CHECK(AcknowledgeStorageRecoveryResult(id));
     { std::lock_guard<std::mutex> lock(task.mutex); task.stop = true; task.cv.notify_all(); }
     task.thread.join(); heap_caps_free(allocation);
     CHECK(allocations == frees);

@@ -33,14 +33,21 @@ constexpr char kTarget[] = "/storage/nout.v1";
 constexpr char kMissingTarget[] = "/storage/nses.v1";
 constexpr char kRepair[] = "/storage/r08repair-v2.txn";
 constexpr char kRepairDraft[] = "/storage/r08repair-v2.tmp";
+constexpr char kInstallDraft[] = "/storage/r08install.tmp";
 constexpr char kPriorFormat[] = "/storage/r08repair.txn";
 constexpr char kWordTarget[] = "/storage/wout.v1";
 constexpr int64_t kDeadline = 100000000;
 enum class Fault { kNone, kCapacity, kCapacityQuery, kWrite, kNoSpace, kZeroWrite, kInterrupt, kFlush,
     kWriterClose, kReaderClose, kVerifyBytes, kReadbackShort, kReadbackStat, kAbortCleanup,
     kOwner, kBoot, kRaw, kLease, kMount, kCancel, kExpired, kInputTruncate, kEnd, kLateCancel, kReenter,
-    kArchiveDrift, kUsbAck, kRepairPending, kRepairUnreadable, kRename, kPublishedDamage };
+    kArchiveDrift, kUsbAck, kRepairPending, kRepairUnreadable, kRename, kPublishedDamage,
+    kRenameCommitted, kInstallTargetDamage };
 Fault fault;
+StorageRepairIntent durable;
+unsigned record_calls = 0, record_interrupt = 0;
+bool record_persists_on_interrupt = false;
+unsigned lease_depth = 0;
+
 bool cancelled = false, interactive = false;
 unsigned created = 0, reserved = 0, fsyncs = 0, writes = 0;
 std::string receiving, sent;
@@ -87,6 +94,8 @@ void Prepare(Fault next = Fault::kNone)
     from_usb = 0;
     created = reserved = fsyncs = writes = 0;
     hash_calls = hash_fault = 0;
+    record_calls = record_interrupt = 0;
+    record_persists_on_interrupt = false;
 }
 
 struct InputPort {
@@ -761,6 +770,149 @@ RecoveryInstallPlan MaterialPlan(const Input& candidate,const std::array<uint8_t
     return plan;
 }
 
+void InstallCases(const RecoveryInstallPlan& plan,const Input& candidate)
+{
+    const auto start=files;
+    auto installed=start;
+    installed[kTarget]=candidate.files[2];
+    installed[kMissingTarget]=candidate.files[3];
+    const auto authorize=[&] { return AuthorizeRecoveryInstallOnOwner(plan.sha256,Budget()); };
+    const auto publish=[&] { return ExecuteRecoveryInstallOnOwner(plan.sha256,RecoveryInstallAction::kPublish,Budget()); };
+    const auto rollback=[&] { return ExecuteRecoveryInstallOnOwner(plan.sha256,RecoveryInstallAction::kRollback,Budget()); };
+    const auto finish=[&] { return ExecuteRecoveryInstallOnOwner(plan.sha256,RecoveryInstallAction::kFinish,Budget()); };
+    const auto reset=[&] { Prepare(); durable={}; files=start; };
+
+    reset();
+    Check(publish()==ESP_ERR_INVALID_STATE && files==start && record_calls==0,"no installation without durable consent");
+    files[kTarget].front()^=1;
+    const auto alien=files;
+    Check(authorize()==ESP_ERR_INVALID_CRC && files==alien && record_calls==0,"live original drift prevents authorization");
+    reset();
+    files[kInstallDraft]={0x44};
+    Check(authorize()==ESP_ERR_INVALID_STATE && files.at(kInstallDraft)==Bytes{0x44},
+        "foreign scratch is preserved before authorization");
+    reset();
+    Check(authorize()==ESP_OK && files==start && durable.status.phase==StorageRepairPhase::kAuthorized &&
+        record_calls==1,"authorization results only in durable marker");
+    Prepare();
+    RecoveryInstallSummary summary;
+    Check(PreviewRecoveryInstallOnOwner(plan.sha256,Budget(),&summary)==ESP_OK &&
+        summary.status.phase==StorageRepairPhase::kAuthorized && summary.status.targets==2 &&
+        summary.sha256==plan.sha256 && summary.targets[0].original_present &&
+        !summary.targets[1].original_present,"preview binds the durable plan and original presence");
+    Check(finish()==ESP_ERR_INVALID_STATE && files==start,"unfinished installation cannot release the boot hold");
+    auto foreign=plan.sha256;
+    foreign[0]^=1;
+    Check(ExecuteRecoveryInstallOnOwner(foreign,RecoveryInstallAction::kPublish,Budget())==ESP_ERR_INVALID_STATE && files==start,
+        "a foreign plan cannot execute authorized installation");
+    durable.storage_reset_id[0]^=1;
+    Check(publish()==ESP_ERR_INVALID_STATE && files==start,"foreign storage generation identity refuses write");
+    durable.storage_reset_id[0]^=1;
+    Check(publish()==ESP_OK && files==installed && durable.status.phase==StorageRepairPhase::kPublished &&
+        durable.status.published==2 && lease_depth==0 && handles.empty(),"install journal and checkpoint through durable progress");
+    Prepare();
+    Check(publish()==ESP_OK && record_calls==0 && files==installed && writes==0,
+        "terminal retry rechecks physical bytes without rewriting");
+    durable.readback_sha256[0]^=1;
+    Check(rollback()==ESP_ERR_INVALID_CRC && files==installed && record_calls==0,
+        "invalid checkpoint digest stops before rollback");
+    durable.readback_sha256[0]^=1;
+    Check(rollback()==ESP_OK && files==start && durable.status.phase==StorageRepairPhase::kRestored &&
+        durable.status.restored==2,"reverse rollback restores original bytes and previous absence");
+    Check(publish()==ESP_ERR_INVALID_STATE && rollback()==ESP_OK && files==start,
+        "restored terminal cannot be re-published and is verified idempotently");
+
+    for (const bool write_through : {false,true}) {
+        for (unsigned checkpoint=1;checkpoint<=4;++checkpoint) {
+            reset();
+            Check(authorize()==ESP_OK,"authorized start for checkpoint interruption");
+            Prepare();
+            record_interrupt=checkpoint;
+            record_persists_on_interrupt=write_through;
+            Check(publish()==ESP_FAIL && files.at(kRepair)==start.at(kRepair) && handles.empty(),
+                "checkpoint interruption preserves repair archive");
+            if (checkpoint==1) Check(files==start,"publishing intent must commit before any live file changes");
+            Prepare();
+            Check(publish()==ESP_OK && files==installed && durable.status.published==2,
+                "publish reconciles persisted and unpersisted checkpoint failures");
+
+            Prepare();
+            record_interrupt=checkpoint;
+            record_persists_on_interrupt=write_through;
+            Check(rollback()==ESP_FAIL && files.at(kRepair)==start.at(kRepair) && handles.empty(),
+                "rollback interruption preserves repair archive");
+            Prepare();
+            Check(rollback()==ESP_OK && files==start && durable.status.restored==2,
+                "rollback reconciles persisted and unpersisted checkpoint failures");
+        }
+    }
+
+    reset();
+    Check(authorize()==ESP_OK,"authorized start for I/O interruptions");
+    Prepare(Fault::kNoSpace);
+    Check(publish()==ESP_ERR_NO_MEM && files.at(kTarget)==start.at(kTarget) &&
+        !files.count(kMissingTarget) && durable.status.published==0,
+        "out-of-space staging preserves primary before unlink");
+    Prepare(Fault::kRename);
+    Check(publish()==ESP_FAIL && !files.count(kTarget) && files.count(kInstallDraft) &&
+        durable.status.phase==StorageRepairPhase::kPublishing && durable.status.published==0,
+        "rename failure leaves only the durable publication frontier without a primary");
+    Prepare();
+    files[kMissingTarget]=candidate.files[3];
+    const auto displaced=files;
+    Check(publish()==ESP_ERR_INVALID_STATE && files==displaced && record_calls==0,
+        "later live target cannot move before its own frontier");
+    files.erase(kMissingTarget);
+    Check(rollback()==ESP_OK && files==start,
+        "rollback after interrupted first publication restores the missing original");
+
+    reset();
+    Check(authorize()==ESP_OK,"authorized start for ambiguous rename outcome");
+    Prepare(Fault::kRenameCommitted);
+    Check(publish()==ESP_FAIL && files.at(kTarget)==installed.at(kTarget) &&
+        durable.status.published==0 && !files.count(kInstallDraft),"rename can take effect before returning an error");
+    Prepare();
+    Check(publish()==ESP_OK && files==installed && fsyncs==1,
+        "retry checkpoints already installed bytes without staging them twice");
+
+    reset();
+    Check(authorize()==ESP_OK,"authorized start for damaged publication");
+    Prepare(Fault::kInstallTargetDamage);
+    Check(publish()==ESP_ERR_INVALID_CRC && durable.status.published==0 && !files.count(kMissingTarget),
+        "post-rename damage prevents checkpoint and next target mutation");
+    const auto suspect=files;
+    Prepare();
+    Check(publish()==ESP_ERR_INVALID_CRC && rollback()==ESP_ERR_INVALID_CRC && files==suspect,
+        "neither direction overwrites unexpected bytes");
+
+    reset();
+    Check(authorize()==ESP_OK&&publish()==ESP_OK,"published start for rollback rename interruption");
+    Prepare(Fault::kRename);
+    Check(rollback()==ESP_FAIL && !files.count(kMissingTarget) && !files.count(kTarget) &&
+        durable.status.phase==StorageRepairPhase::kRollingBack && durable.status.restored==1,
+        "rollback removal of an installed file is recoverable only at its backward frontier");
+    Prepare();
+    Check(rollback()==ESP_OK && files==start,"rollback re-enters after original rename failure");
+
+    reset();
+    Check(authorize()==ESP_OK,"authorized intent before corrupt archive");
+    files.at(kRepair).pop_back();
+    const auto corrupted=files;
+    Prepare();
+    Check(publish()!=ESP_OK && rollback()!=ESP_OK && files==corrupted && record_calls==0,
+        "both directions hold suspect files if the retained bundle no longer verifies");
+    reset();
+    Check(authorize()==ESP_OK && publish()==ESP_OK,"published start for terminal verification");
+    files.at(kTarget)[0]^=1;
+    Check(finish()==ESP_ERR_INVALID_CRC && durable.status.phase==StorageRepairPhase::kPublished,
+        "a changed installed target keeps the boot hold");
+    files=installed;
+    Check(finish()==ESP_OK && durable.status.phase==StorageRepairPhase::kNone && files==installed,
+        "terminal verification releases only the marker and preserves backup material");
+
+    reset();
+}
+
 void MaterialCases(Input note)
 {
     const auto first=NativeRow(true,3,1), second=NativeRow(true,2,1), third=NativeRow(true,4,1);
@@ -864,6 +1016,7 @@ void MaterialCases(Input note)
     foreign[0]^=1;
     Check(VerifyRetainedRecoveryInstallMaterialOnOwner(foreign,Budget())==ESP_ERR_INVALID_CRC &&
         files==with_bundle,"foreign transaction identity cannot claim the retained bundle");
+    InstallCases(plan,note);
     files.at(kRepair).pop_back();
     Check(VerifyRetainedRecoveryInstallMaterialOnOwner(plan.sha256,Budget())!=ESP_OK,
         "truncated evidence is rejected after reboot");
@@ -947,6 +1100,20 @@ void BatchMaterialCase(Input word)
     accepted={};
     Check(VerifyRetainedRecoveryInstallMaterialOnOwner(plan.sha256,Budget())==ESP_OK,
         "verify retained Word session digest ordering independently after clearing stage receipt");
+    const auto retained=files;
+    Check(AuthorizeRecoveryInstallOnOwner(plan.sha256,Budget())==ESP_OK &&
+        ExecuteRecoveryInstallOnOwner(plan.sha256,RecoveryInstallAction::kPublish,Budget())==ESP_OK &&
+        durable.status.published==3,"publish one Word journal and two independently pinned checkpoints");
+    Check(files.at(kWordTarget)==word.files[2] && files.at("/storage/wsq.v1")==word.files[3] &&
+        files.at("/storage/wsr.v1")==word.files[4],"Word checkpoint slot order and bytes are preserved");
+    Check(ExecuteRecoveryInstallOnOwner(plan.sha256,RecoveryInstallAction::kRollback,Budget())==ESP_OK &&
+        ExecuteRecoveryInstallOnOwner(plan.sha256,RecoveryInstallAction::kFinish,Budget())==ESP_OK &&
+        files==retained && handles.empty(),"Word rollback restores original journal and both absent checkpoints");
+}
+bool IsInstallTargetPath(std::string_view path)
+{
+    return path==kTarget || path==kMissingTarget || path==kWordTarget ||
+        path=="/storage/wsq.v1" || path=="/storage/wsr.v1";
 }
 } // namespace
 
@@ -954,9 +1121,9 @@ extern "C" int __wrap_open(const char* name,int flags, ...)
 {
     const bool writable = (flags & O_WRONLY) != 0;
     if (std::strcmp(name,kA) && std::strcmp(name,kB) && std::strcmp(name,kRepair) &&
-        std::strcmp(name,kRepairDraft) && std::strcmp(name,kTarget) && std::strcmp(name,kMissingTarget) &&
-        std::strcmp(name,kWordTarget) && std::strcmp(name,"/storage/wsq.v1") && std::strcmp(name,"/storage/wsr.v1")) std::abort();
-    if (writable && std::strcmp(name,kA) && std::strcmp(name,kB) && std::strcmp(name,kRepairDraft)) std::abort();
+        std::strcmp(name,kRepairDraft) && std::strcmp(name,kInstallDraft) && !IsInstallTargetPath(name))
+        std::abort();
+    if (writable && std::strcmp(name,kA) && std::strcmp(name,kB) && std::strcmp(name,kRepairDraft) && std::strcmp(name,kInstallDraft)) std::abort();
     if (writable) {
         if ((flags & (O_CREAT|O_EXCL)) != (O_CREAT|O_EXCL)) std::abort();
         if (files.count(name)) { errno = EEXIST; return -1; }
@@ -1037,18 +1204,28 @@ extern "C" int __wrap_fstat(int fd,struct stat* value)
 
 extern "C" int __wrap_unlink(const char* name)
 {
-    if (std::strcmp(name,kA) && std::strcmp(name,kB) && std::strcmp(name,kRepairDraft)) std::abort();
+    const bool install_path=!std::strcmp(name,kInstallDraft) || IsInstallTargetPath(name);
+    if (install_path && durable.status.phase!=StorageRepairPhase::kPublishing &&
+        durable.status.phase!=StorageRepairPhase::kRollingBack) std::abort();
+    if (std::strcmp(name,kA) && std::strcmp(name,kB) && std::strcmp(name,kRepairDraft) &&
+        !install_path) std::abort();
     if (fault == Fault::kAbortCleanup) return -1;
     return files.erase(name) == 1 ? 0 : -1;
 }
 
 extern "C" int __wrap_rename(const char* from,const char* to)
 {
-    if (std::strcmp(from,kRepairDraft) || std::strcmp(to,kRepair) || files.count(to)) std::abort();
+    const bool bundle=!std::strcmp(from,kRepairDraft) && !std::strcmp(to,kRepair);
+    const bool install=!std::strcmp(from,kInstallDraft) && IsInstallTargetPath(to);
+    if (install && (durable.status.phase!=StorageRepairPhase::kPublishing &&
+        durable.status.phase!=StorageRepairPhase::kRollingBack)) std::abort();
+    if ((!bundle && !install) || files.count(to)) std::abort();
     if (fault==Fault::kRename) return -1;
     files[to]=std::move(files.at(from));
     files.erase(from);
-    if (fault==Fault::kPublishedDamage) {
+    if (install && fault==Fault::kRenameCommitted) return -1;
+    if (install && fault==Fault::kInstallTargetDamage) files.at(to).front()^=1;
+    if (bundle && fault==Fault::kPublishedDamage) {
         auto& bytes=files.at(to);
         bytes[bytes.size()-3*kRecoveryInstallEvidenceRowBytes+3]^=1;
     }
@@ -1073,6 +1250,8 @@ esp_err_t esp_spiffs_info(const char*,size_t* total,size_t* used)
 }
 void esp_fill_random(void* output, size_t size) { std::memset(output,0x11,size); }
 
+bool HostAcquireLease() { ++lease_depth; return true; }
+void HostReleaseLease() { --lease_depth; }
 namespace wqn::runtime {
 bool HasActiveStorageTempFileLease() { return fault == Fault::kLease; }
 bool HasActivePackStreamPath() { return false; }
@@ -1084,15 +1263,40 @@ esp_err_t ReadStorageEvidenceBootContextOnOwner(StorageEvidenceBootContext* boot
 }
 esp_err_t ReadStorageRepairIntent(StorageRepairIntent* intent) {
     if (fault == Fault::kRepairUnreadable) return ESP_FAIL;
-    *intent = {};
+    *intent = durable;
     if (fault == Fault::kRepairPending) intent->status.phase = StorageRepairPhase::kPublishing;
     return ESP_OK;
 }
 esp_err_t InspectStorageRecovery(StorageRecoverySnapshot* snapshot) {
     if (fault==Fault::kRepairUnreadable) return ESP_FAIL;
     snapshot->observed_generation=3;
-    snapshot->reset_policy=fault==Fault::kRepairPending ?
+    snapshot->reset_id_size=16;
+    snapshot->reset_id={9,8,7,6};
+    snapshot->repair=durable.status;
+    snapshot->reset_policy=fault==Fault::kRepairPending || durable.status.phase!=StorageRepairPhase::kNone ?
         StorageRecoveryResetPolicy::kUnavailable : StorageRecoveryResetPolicy::kAllowed;
+    return ESP_OK;
+}
+esp_err_t RecordStorageRepairProgressOnOwner(const StorageRepairIntent* prior,const StorageRepairIntent& next)
+{
+    ++record_calls;
+    if (prior ? prior->status.phase!=durable.status.phase || prior->status.published!=durable.status.published ||
+                 prior->status.restored!=durable.status.restored || prior->readback_sha256!=durable.readback_sha256
+              : durable.status.phase!=StorageRepairPhase::kNone || next.status.phase!=StorageRepairPhase::kAuthorized)
+        return ESP_ERR_INVALID_STATE;
+    if (prior && !lease_depth) std::abort();
+    if (record_calls==record_interrupt) {
+        if (record_persists_on_interrupt) durable=next;
+        return ESP_FAIL;
+    }
+    durable=next;
+    return ESP_OK;
+}
+esp_err_t ClearVerifiedStorageRepairOnOwner(const StorageRepairIntent& expected)
+{
+    if (!lease_depth || expected.status.phase!=durable.status.phase ||
+        expected.readback_sha256!=durable.readback_sha256) return ESP_ERR_INVALID_STATE;
+    durable={};
     return ESP_OK;
 }
 } // namespace wqn::runtime

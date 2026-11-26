@@ -995,6 +995,21 @@ bool IsValidAccessToken(const std::string& token)
     return true;
 }
 
+esp_err_t MountStorageForPendingRepairOnOwner()
+{
+    runtime::StorageEvidenceBootContext boot;
+    auto error=runtime::ReadStorageEvidenceBootContextOnOwner(&boot);
+    if (error!=ESP_OK) return error;
+    if (boot.preservation_only || boot.observed_generation!=runtime::kStorageSchemaGeneration)
+        return ESP_ERR_INVALID_STATE;
+    runtime::StorageRecoverySnapshot snapshot;
+    error=runtime::InspectStorageRecovery(&snapshot);
+    if (error!=ESP_OK) return error;
+    if (snapshot.repair.phase==runtime::StorageRepairPhase::kNone ||
+        snapshot.repair.phase==runtime::StorageRepairPhase::kUnreadable) return ESP_ERR_INVALID_STATE;
+    return InitStoragePartition();
+}
+
 esp_err_t InitStorage()
 {
     // EnsureStorageSchema() has already initialized and validated default NVS.

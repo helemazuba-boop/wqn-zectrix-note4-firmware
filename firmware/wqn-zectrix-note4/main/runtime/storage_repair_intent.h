@@ -51,4 +51,8 @@ esp_err_t ReadStorageRepairIntent(StorageRepairIntent* intent);
 esp_err_t RecordStorageRepairProgressOnOwner(
     const StorageRepairIntent* expected, const StorageRepairIntent& next);
 
+// Only after the runtime has verified every terminal file against this exact
+// intent. A stale or unfinished record must never release the startup hold.
+esp_err_t ClearVerifiedStorageRepairOnOwner(const StorageRepairIntent& expected);
+
 }  // namespace wqn::runtime

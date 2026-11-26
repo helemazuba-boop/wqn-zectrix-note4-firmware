@@ -2,6 +2,7 @@
 
 #include "button_event.h"
 #include "runtime/storage_schema.h"
+#include "runtime/recovery_install_material.h"
 #include "services/storage_recovery_plan.h"
 #include "services/storage_recovery_candidate.h"
 
@@ -14,9 +15,11 @@ public:
                       kConfirmRestart, kBusy, kRecorded, kUncertain, kError, kConfirmExport, kExportResult,
                       kExportIdentity, kExportDigest, kExportWordOutbox, kExportNoteOutbox,
                       kConfirmPlanReceive, kReviewPlan, kPlanError,
-                      kVerificationResult, kConfirmCandidate, kCandidateResult, kConfirmMaterial, kMaterialResult };
+                      kVerificationResult, kConfirmCandidate, kCandidateResult, kConfirmMaterial, kMaterialResult,
+                      kReviewInstall, kConfirmInstall, kInstallResult };
     enum class Action { kNone, kInspect, kAuthorizeReset, kRestart, kExportLogical, kExportRaw, kCancelExport,
-                        kReceivePlan, kVerifyHistory, kReceiveCandidate, kPreserveMaterial, kCancelRead };
+                        kReceivePlan, kVerifyHistory, kReceiveCandidate, kPreserveMaterial, kCancelRead,
+                        kPreviewInstall, kPublishInstall, kRollbackInstall, kFinishInstall };
     explicit StorageRecoveryModel(esp_err_t boot_error, bool preservation_only = false)
         : error_(boot_error), preservation_only_(preservation_only), export_raw_(preservation_only) {}
 
@@ -55,6 +58,32 @@ public:
             verification_.install_plan_error==ESP_OK && verification_.install_targets!=0;
     }
     const wqn::services::StorageRecoveryCandidateSummary& candidate() const { return candidate_; }
+    bool HasPendingInstall() const {
+        using Phase=wqn::runtime::StorageRepairPhase;
+        return !preservation_only_ && snapshot_.error==ESP_OK &&
+            snapshot_.repair.phase!=Phase::kNone && snapshot_.repair.phase!=Phase::kUnreadable;
+    }
+    bool material_preserved() const { return material_preserved_; }
+    const wqn::runtime::RecoveryInstallSummary& install() const { return install_; }
+    uint32_t install_id() const { return install_id_; }
+    bool install_finalized() const { return install_finalized_; }
+    Action install_action() const {
+        using Phase=wqn::runtime::StorageRepairPhase;
+        switch (install_.status.phase) {
+        case Phase::kNone: return Action::kPublishInstall;
+        case Phase::kAuthorized:
+        case Phase::kPublishing: return install_selection_?Action::kRollbackInstall:Action::kPublishInstall;
+        case Phase::kPublished: return install_selection_?Action::kRollbackInstall:Action::kFinishInstall;
+        case Phase::kRollingBack: return Action::kRollbackInstall;
+        case Phase::kRestored: return Action::kFinishInstall;
+        default: return Action::kNone;
+        }
+    }
+    bool has_install_choice() const {
+        using Phase=wqn::runtime::StorageRepairPhase;
+        return install_.status.phase==Phase::kAuthorized || install_.status.phase==Phase::kPublishing ||
+            install_.status.phase==Phase::kPublished;
+    }
     void ExportProgress(uint32_t bytes) {
         if (exporting() && exported_bytes_ != bytes) { exported_bytes_ = bytes; ++version_; }
     }
@@ -137,6 +166,7 @@ public:
         operation_=Action::kNone;
         error_=error;
         verification_id_=0;
+        if (error==ESP_OK) material_preserved_=true;
         SetPage(Page::kMaterialResult);
         return true;
     }
@@ -150,6 +180,25 @@ public:
         SetPage(Page::kCandidateResult);
         return true;
     }
+    bool InstallFinished(uint32_t id,const wqn::runtime::StorageRecoverySnapshot& snapshot,
+                         const wqn::runtime::RecoveryInstallSummary& summary,esp_err_t error) {
+        if (!id || id!=operation_id_ || (operation_!=Action::kPreviewInstall &&
+            operation_!=Action::kPublishInstall && operation_!=Action::kRollbackInstall &&
+            operation_!=Action::kFinishInstall)) return false;
+        snapshot_=snapshot;
+        error_=error;
+        const bool ready=operation_==Action::kPreviewInstall && error==ESP_OK && summary.status.targets!=0;
+        install_=summary;
+        install_id_=ready?id:0;
+        install_selection_=0;
+        install_finalized_=operation_==Action::kFinishInstall && error==ESP_OK;
+        if (install_finalized_) material_preserved_=false;
+        operation_id_=0;
+        operation_=Action::kNone;
+        SetPage(ready?Page::kReviewInstall:Page::kInstallResult);
+        return true;
+    }
+
     void SubmissionFailed(esp_err_t error) {
         if (operation_id_ != 0) return;
         error_ = error;
@@ -207,6 +256,22 @@ public:
                     event.duration_ms >= 2000) return export_raw_ ? Action::kExportRaw : Action::kExportLogical;
             }
             return Action::kNone;
+        }
+        if (page_==Page::kConfirmInstall) {
+            if (event.button==ButtonId::kUp && event.type==ButtonEventType::kPress) {
+                SetPage(Page::kReviewInstall);
+                return Action::kNone;
+            }
+            if (!presented_ || event.occurred_at_ms<=presented_at_ms_ || event.button!=ButtonId::kConfirm) {
+                held_at_ms_=0;
+                return Action::kNone;
+            }
+            if (event.type==ButtonEventType::kPress) held_at_ms_=event.occurred_at_ms;
+            if (event.type!=ButtonEventType::kRelease) return Action::kNone;
+            const auto held=held_at_ms_;
+            held_at_ms_=0;
+            return install_id_ && held>presented_at_ms_ &&
+                event.occurred_at_ms-held>=2000 && event.duration_ms>=2000?install_action():Action::kNone;
         }
         if (page_ == Page::kConfirmReset || page_ == Page::kConfirmMaterial) {
             const bool material=page_==Page::kConfirmMaterial;
@@ -266,6 +331,23 @@ public:
         const bool fresh_confirm = event.button == ButtonId::kConfirm &&
             held_at_ms_ > presented_at_ms_ && event.occurred_at_ms >= held_at_ms_ &&
             event.occurred_at_ms - held_at_ms_ <= 1000 && event.duration_ms < 650;
+        if (page_==Page::kReviewInstall) {
+            if (fresh_confirm) SetPage(Page::kConfirmInstall);
+            else if (event.button==ButtonId::kUp) SetPage(Page::kOverview);
+            else if (event.button==ButtonId::kDownPower && has_install_choice()) {
+                install_selection_=!install_selection_;
+                SetPage(Page::kReviewInstall);
+            }
+            return Action::kNone;
+        }
+        if (page_==Page::kInstallResult) {
+            if (fresh_confirm && install_finalized_) return Action::kRestart;
+            if (fresh_confirm && (HasPendingInstall() || material_preserved_)) return Action::kPreviewInstall;
+            if (event.button==ButtonId::kUp) SetPage(Page::kOverview);
+            return Action::kNone;
+        }
+        if (page_==Page::kMaterialResult && fresh_confirm && material_preserved_ && error_==ESP_OK)
+            return Action::kPreviewInstall;
         if (page_ == Page::kExportResult || page_ == Page::kExportIdentity || page_ == Page::kExportDigest ||
             page_ == Page::kExportWordOutbox || page_ == Page::kExportNoteOutbox) {
             if (event.button == ButtonId::kDownPower && exported_.identity_available) {
@@ -327,12 +409,15 @@ public:
             return Action::kNone;
         }
         if (event.button == ButtonId::kUp || event.button == ButtonId::kDownPower) {
-            selection_ = (selection_ + (event.button == ButtonId::kUp ? 3u : 1u)) % 4;
+            const unsigned items=material_preserved_ && !HasPendingInstall()?5:4;
+            selection_ = (selection_ + (event.button == ButtonId::kUp ? items-1 : 1)) % items;
             SetPage(Page::kOverview);
         } else if (event.button == ButtonId::kConfirm) {
             if (selection_ == 0) return Action::kInspect;
             if (selection_ == 1) SetPage(Page::kConfirmRestart);
             if (selection_ == 2) SetPage(Page::kPreservation);
+            if (selection_==3 && HasPendingInstall()) return Action::kPreviewInstall;
+            if (selection_==4 && material_preserved_) return Action::kPreviewInstall;
             if (selection_ == 3 && CanReset()) SetPage(Page::kConfirmReset);
         }
         return Action::kNone;
@@ -341,6 +426,7 @@ public:
 private:
     void SetPage(Page page) {
         page_ = page;
+        if (page==Page::kOverview && selection_>=4 && (!material_preserved_ || HasPendingInstall())) selection_=3;
         ++version_;
         presented_ = false;
         held_at_ms_ = 0;
@@ -363,6 +449,9 @@ private:
     uint8_t plan_index_ = 0;
     wqn::services::StorageRecoveryPlanSummary plan_;
     wqn::services::StorageRecoveryVerificationResult verification_;
+    uint32_t install_id_ = 0;
+    bool material_preserved_ = false, install_selection_ = false, install_finalized_ = false;
+    wqn::runtime::RecoveryInstallSummary install_;
     wqn::services::StorageRecoveryCandidateSummary candidate_;
 };
 

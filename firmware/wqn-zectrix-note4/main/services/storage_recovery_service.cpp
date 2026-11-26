@@ -10,6 +10,7 @@
 #include "runtime/recovery_candidate_stage.h"
 #include "runtime/recovery_install_material.h"
 #include "services/storage_service.h"
+#include "storage.h"
 
 namespace {
 using namespace wqn;
@@ -24,6 +25,8 @@ struct Request {
     StorageRecoveryOperation operation = StorageRecoveryOperation::kInspect;
     runtime::StorageRecoverySnapshot expected;
     int64_t deadline_us = 0;
+    std::array<uint8_t,32> install_sha{};
+    runtime::StorageRepairStatus reviewed;
 };
 static_assert(std::is_trivially_copyable_v<Request>);
 static_assert(std::is_trivially_copyable_v<StorageRecoveryResult>);
@@ -41,6 +44,13 @@ runtime::RecoveryInstallPlan g_install_plan;
 runtime::RecoveryInstallEvidence g_install_evidence;
 uint32_t g_material_id = 0;
 int64_t g_material_expires_us = 0;
+std::array<uint8_t,32> g_preserved_install_sha;
+struct {
+    std::array<uint8_t,32> sha;
+    runtime::StorageRepairStatus status;
+} g_reviewed_install;
+uint32_t g_install_review_id = 0;
+int64_t g_install_review_expires_us = 0;
 std::atomic<State> g_state{State::kIdle};
 std::atomic<uint32_t> g_next_id{1};
 std::atomic<uint32_t> g_active_export{0}, g_export_progress{0};
@@ -64,6 +74,48 @@ bool HasCandidateFor(const StorageRecoveryVerificationPlan& plan) {
         g_staged_candidate.source_manifest_sha256 == plan.first.manifest_sha256 &&
         (plan.sessions==1 || (g_staged_candidate.candidate.manifest_sha256==plan.candidate_manifest_sha256 &&
             g_staged_candidate.transfer.files==plan.sessions+3));
+}
+
+bool IsInstallMutation(StorageRecoveryOperation operation)
+{
+    return operation==StorageRecoveryOperation::kPublishInstall ||
+        operation==StorageRecoveryOperation::kRollbackInstall ||
+        operation==StorageRecoveryOperation::kFinishInstall;
+}
+
+esp_err_t PreviewInstallOnOwner()
+{
+    runtime::StorageRepairIntent intent;
+    auto error=runtime::ReadStorageRepairIntent(&intent);
+    if (error!=ESP_OK) return error;
+    auto sha=g_preserved_install_sha;
+    if (intent.status.phase!=runtime::StorageRepairPhase::kNone) {
+        error=MountStorageForPendingRepairOnOwner();
+        if (error!=ESP_OK) return error;
+        sha=intent.install_plan_sha256;
+    }
+    return runtime::PreviewRecoveryInstallOnOwner(sha,{g_request.deadline_us},&g_result.install);
+}
+
+esp_err_t ApplyInstallOnOwner()
+{
+    runtime::StorageRepairIntent current;
+    auto error=runtime::ReadStorageRepairIntent(&current);
+    if (error!=ESP_OK) return error;
+    const auto status=current.status;
+    const auto reviewed=g_request.reviewed;
+    if (status.phase!=reviewed.phase || status.published!=reviewed.published || status.restored!=reviewed.restored)
+        return ESP_ERR_INVALID_STATE;
+    const runtime::RecoveryCandidateBudget budget{g_request.deadline_us};
+    auto action=runtime::RecoveryInstallAction::kPublish;
+    if (g_request.operation==StorageRecoveryOperation::kRollbackInstall) action=runtime::RecoveryInstallAction::kRollback;
+    if (g_request.operation==StorageRecoveryOperation::kFinishInstall) action=runtime::RecoveryInstallAction::kFinish;
+    if (status.phase==runtime::StorageRepairPhase::kNone) {
+        if (action!=runtime::RecoveryInstallAction::kPublish) return ESP_ERR_INVALID_STATE;
+        error=runtime::AuthorizeRecoveryInstallOnOwner(g_request.install_sha,budget);
+        if (error!=ESP_OK) return error;
+    }
+    return runtime::ExecuteRecoveryInstallOnOwner(g_request.install_sha,action,budget);
 }
 
 esp_err_t RunOnStorageOwner(void*)
@@ -106,7 +158,19 @@ esp_err_t RunOnStorageOwner(void*)
             g_result.error = runtime::PreserveRecoveryInstallMaterialOnOwner(
                 g_install_plan,g_staged_candidate,g_install_evidence,
                 {g_request.deadline_us,ReadCancelled,nullptr});
+            if (g_result.error==ESP_OK) g_preserved_install_sha=g_install_plan.sha256;
         }
+    } else if (g_request.operation==StorageRecoveryOperation::kPreviewInstall || IsInstallMutation(g_request.operation)) {
+        g_result.error=g_request.operation==StorageRecoveryOperation::kPreviewInstall?
+            PreviewInstallOnOwner():ApplyInstallOnOwner();
+        const auto inspected=runtime::InspectStorageRecovery(&g_result.snapshot);
+        if (g_result.error==ESP_OK && inspected!=ESP_OK) g_result.error=inspected;
+        const auto& repair=g_result.snapshot.repair;
+        if (g_request.operation==StorageRecoveryOperation::kFinishInstall && inspected==ESP_OK &&
+            repair.phase==runtime::StorageRepairPhase::kNone) g_preserved_install_sha={};
+        ESP_LOGI(kTag,"repair operation=%u status=%s phase=%u published=%u/%u restored=%u/%u",
+            unsigned(g_request.operation),esp_err_to_name(g_result.error),unsigned(repair.phase),
+            unsigned(repair.published),unsigned(repair.targets),unsigned(repair.restored),unsigned(repair.targets));
     } else if (g_request.operation == StorageRecoveryOperation::kExportLogical ||
                g_request.operation == StorageRecoveryOperation::kExportRaw) {
         g_result.error = RunStorageRecoveryExportOnOwner(
@@ -168,6 +232,11 @@ void Coordinator(void*)
             }
             if (g_request.operation == StorageRecoveryOperation::kExportLogical)
                 g_last_logical_export = g_result.exported;
+            if (g_request.operation==StorageRecoveryOperation::kPreviewInstall && g_result.error==ESP_OK) {
+                g_reviewed_install={g_result.install.sha256,g_result.install.status};
+                g_install_review_id=g_result.operation_id;
+                g_install_review_expires_us=esp_timer_get_time()+kPlanReviewUs;
+            }
             if (g_request.operation == StorageRecoveryOperation::kReceiveCandidate ||
                 g_request.operation == StorageRecoveryOperation::kPreserveInstallMaterial)
                 g_active_read.store(0, std::memory_order_release);
@@ -212,9 +281,19 @@ bool Submit(StorageRecoveryOperation operation,
         g_state.store(State::kIdle, std::memory_order_release);
         return false;
     }
+    const bool install=IsInstallMutation(operation);
+    if (install && (!plan_id || plan_id!=g_install_review_id || now>=g_install_review_expires_us)) {
+        g_state.store(State::kIdle,std::memory_order_release);
+        return false;
+    }
     uint32_t id = g_next_id.fetch_add(1, std::memory_order_relaxed);
     if (id == 0) id = g_next_id.fetch_add(1, std::memory_order_relaxed);
-    g_request = {id, operation, snapshot, 0};
+    g_request = {id,operation,snapshot,0,{},{}};
+    if (install) {
+        g_request.install_sha=g_reviewed_install.sha;
+        g_request.reviewed=g_reviewed_install.status;
+    }
+    g_install_review_id=0;
     g_plan_id = 0;
     g_material_id = 0;
     if (!preserve) g_install_plan.bytes = 0;
@@ -227,7 +306,8 @@ bool Submit(StorageRecoveryOperation operation,
     const bool candidate_receive = operation == StorageRecoveryOperation::kReceiveCandidate;
     g_active_read.store(verify || preserve || plan_receive || candidate_receive ? id : 0, std::memory_order_release);
     if (export_operation || candidate_receive) g_request.deadline_us = now + 30LL*60*1000000;
-    if (verify || preserve) g_request.deadline_us = now + 90LL*1000000;
+    if (verify || preserve || install || operation==StorageRecoveryOperation::kPreviewInstall)
+        g_request.deadline_us = now + 90LL*1000000;
     if (plan_receive) g_request.deadline_us = now + kPlanIntakeUs;
     *operation_id = id;
     g_state.store(State::kQueued, std::memory_order_release);
@@ -334,6 +414,22 @@ bool SubmitStorageRecoveryMaterialPreserve(uint32_t verification_id,
     const std::array<uint8_t,32>& sha, bool confirmed, uint32_t* id)
 {
     return confirmed && Submit(StorageRecoveryOperation::kPreserveInstallMaterial,{},id,verification_id,&sha);
+}
+bool SubmitStorageRecoveryInstallPreview(uint32_t* id)
+{
+    return Submit(StorageRecoveryOperation::kPreviewInstall,{},id);
+}
+bool SubmitStorageRecoveryInstall(uint32_t review_id,runtime::RecoveryInstallAction action,bool confirmed,uint32_t* id)
+{
+    if (!confirmed) return false;
+    auto operation=StorageRecoveryOperation::kPublishInstall;
+    switch (action) {
+    case runtime::RecoveryInstallAction::kPublish: break;
+    case runtime::RecoveryInstallAction::kRollback: operation=StorageRecoveryOperation::kRollbackInstall; break;
+    case runtime::RecoveryInstallAction::kFinish: operation=StorageRecoveryOperation::kFinishInstall; break;
+    default: return false;
+    }
+    return Submit(operation,{},id,review_id);
 }
 bool CancelStorageRecoveryRead(uint32_t id)
 {

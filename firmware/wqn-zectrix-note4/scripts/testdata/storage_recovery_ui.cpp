@@ -38,6 +38,9 @@ uint32_t plan_id = 0;
 bool candidate_presented = false, saw_candidate = false;
 bool material_presented = false, saw_material = false, stale_material = false;
 bool material_confirm_command = false;
+bool install_review=false, install_presented=false, stale_install=false, install_hold=false;
+uint32_t install_review_id=0;
+StorageRepairPhase install_phase=StorageRepairPhase::kNone;
 unsigned export_progress_polls = 0;
 esp_err_t input_error = ESP_OK, button_task_error = ESP_OK;
 unsigned restarts = 0;
@@ -157,6 +160,41 @@ bool SubmitStorageRecoveryMaterialPreserve(uint32_t verification_id,
     operation_ready=false;
     return true;
 }
+bool SubmitStorageRecoveryInstallPreview(uint32_t* id) {
+    CHECK((scenario==10 || scenario==12) && !operation_pending);
+    operation_pending=true; operation_ready=false;
+    result={}; *id=install_review_id=++operation_count; result.operation_id=*id;
+    result.operation=StorageRecoveryOperation::kPreviewInstall; result.error=result.snapshot.error=ESP_OK;
+    result.install.sha256.fill(0xab);
+    result.snapshot.repair=result.install.status={install_phase,2,
+        uint8_t(install_phase==StorageRepairPhase::kNone?0:2),
+        uint8_t(install_phase==StorageRepairPhase::kRollingBack?1:install_phase==StorageRepairPhase::kRestored?2:0)};
+    result.install.targets[0]={"/storage/nout.v1",true};
+    result.install.targets[1]={"/storage/nses.v1",false};
+    return true;
+}
+bool SubmitStorageRecoveryInstall(uint32_t review,RecoveryInstallAction action,bool confirmed,uint32_t* id) {
+    CHECK(!operation_pending && install_presented && install_hold && confirmed && review==install_review_id &&
+        result.operation==StorageRecoveryOperation::kPreviewInstall);
+    install_hold=false;
+    operation_pending=true; operation_ready=false;
+    result={}; *id=++operation_count; result.operation_id=*id; result.error=result.snapshot.error=ESP_OK;
+    if (action==RecoveryInstallAction::kPublish) {
+        CHECK(scenario==10 && install_phase==StorageRepairPhase::kNone);
+        install_phase=StorageRepairPhase::kPublished;
+        result.operation=StorageRecoveryOperation::kPublishInstall;
+    } else if (action==RecoveryInstallAction::kRollback) {
+        CHECK(scenario==12 && install_phase==StorageRepairPhase::kRollingBack);
+        install_phase=StorageRepairPhase::kRestored;
+        result.operation=StorageRecoveryOperation::kRollbackInstall;
+    } else {
+        CHECK(install_phase==StorageRepairPhase::kPublished || install_phase==StorageRepairPhase::kRestored);
+        install_phase=StorageRepairPhase::kNone;
+        result.operation=StorageRecoveryOperation::kFinishInstall;
+    }
+    result.snapshot.repair.phase=install_phase;
+    return true;
+}
 bool SubmitStorageRecoveryCandidateReceive(bool confirmed, uint32_t* id) {
     CHECK(scenario == 11 && candidate_presented && confirmed && export_started && !operation_pending);
     operation_pending = true; operation_ready = false;
@@ -259,6 +297,11 @@ DisplaySubmission RequestEpdUiRefresh(const UiFrame& input, const std::string& s
         saw_note_outbox=true;
         CHECK(Contains("尚未与保全证据对齐") && !Contains("原件已保全"));
     }
+    if (Contains("目标 2 项")) {
+        install_review=true;
+        CHECK(Contains("abababababababababababababababab") &&
+            Contains("nout.v1 保全") && Contains("nses.v1 原缺"));
+    }
     if (Contains("联网只读核验")) {
         CHECK(Contains("Note 最近") && Contains("记录来源：nout.rec") && Contains("暂存候选的 ACK 和检查点") && frame.lines.size() == 9);
         CHECK(frame.lines[4].text + frame.lines[5].text == "11111111-1111-1111-1111-111111111111");
@@ -295,6 +338,14 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay) {
         now += 50;
         const bool plan_review = Contains("联网只读核验");
         const bool material_review = Contains("保全本次维修材料");
+        const bool confirm_install=Contains("按住确认满 2 秒") &&
+            (Contains("将候选写入学习主文件") || Contains("从保全材料恢复原主文件") || Contains("核验文件后结束维修"));
+        if (confirm_install && !stale_install) {
+            stale_install=true;
+            Event(ButtonId::kConfirm,ButtonEventType::kPress,now);
+            now+=2500;
+            Event(ButtonId::kConfirm,ButtonEventType::kRelease,now,2500);
+        }
         const bool fail_review = scenario == 10 && plan_review && !failed_review;
         if (fail_review) {
             CHECK(operation_count == 3);
@@ -320,6 +371,7 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay) {
             if (warning) warning_presented = true;
             if (plan_review) review_presented = true;
             if (material_review) material_presented=true;
+            install_presented=confirm_install;
             if (Contains("维修材料已保全并读回")) saw_material=true;
             if (Contains("接收本次导出的维修候选")) candidate_presented = true;
             if (Contains("候选已暂存")) {
@@ -369,6 +421,7 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t delay) {
     if (command == Press) Event(ButtonId::kConfirm, ButtonEventType::kPress, now);
     if (command == Hold) {
         if (Contains("保全本次维修材料")) material_confirm_command=true;
+        if (install_presented) install_hold=true;
         Event(ButtonId::kConfirm, ButtonEventType::kPress, now);
         now += 2500; Event(ButtonId::kConfirm, ButtonEventType::kRelease, now, 2500);
     }
@@ -387,6 +440,9 @@ int main() {
         candidate_presented = saw_candidate = false;
         material_presented = saw_material = stale_material = false;
         material_confirm_command = false;
+        install_review=install_presented=stale_install=install_hold=false;
+        install_review_id=0;
+        install_phase=scenario==12?StorageRepairPhase::kRollingBack:StorageRepairPhase::kNone;
         recovery = {};
         if (scenario == 0) commands = {Confirm, Confirm, Down, Confirm, Press, Confirm};
         else if (scenario == 3) commands = {Down, Down, Down, Confirm, Up, Up, Confirm, Press, Confirm};
@@ -396,10 +452,13 @@ int main() {
         else if (scenario == 8) commands = {Confirm, Hold, Down, Down, Down, Confirm, Down, Confirm, Press, Confirm};
         else if (scenario == 9) commands = {Down, Confirm, Press, Confirm};
         else if (scenario == 10) commands = {Down, Down, Confirm, Press, Confirm, Hold,
-            Down, Down, Down, Down, Up, Press, Confirm, Hold, Hold, Down, Hold, Confirm, Up, Up, Confirm, Press, Confirm};
+            Down, Down, Down, Down, Up, Press, Confirm, Hold, Hold, Down, Hold,
+            Press, Confirm, Press, Confirm, Hold, Press, Confirm, Press, Confirm, Hold, Press, Confirm};
         else if (scenario == 11) commands = {Down, Down, Confirm, Press, Confirm, Hold,
             Down, Down, Press, Confirm, Hold, Confirm, Up, Up, Confirm, Press, Confirm};
-        else if (scenario >= 12) commands = {Confirm, Confirm, Down, Down, Down, Confirm, Hold,
+        else if (scenario == 12) commands = {Confirm, Confirm, Down, Down, Down, Confirm, Press, Confirm, Hold,
+            Press, Confirm, Press, Confirm, Hold, Press, Confirm};
+        else if (scenario == 13) commands = {Confirm, Confirm, Down, Down, Down, Confirm, Hold,
             Up, Up, Confirm, Press, Confirm};
         else if (scenario == 7) commands = {Down, Down, Confirm, Press, Confirm, Hold, Confirm, Up, Confirm, Press, Confirm};
         else commands = {Down, Down, Down, Confirm, Hold, Press, Confirm};
@@ -424,6 +483,8 @@ int main() {
         CHECK(scenario != 10 || (saw_word_outbox && saw_note_outbox));
         CHECK(scenario != 5 || (startup_failed && saw_diagnostics && inspect_count == 1));
         CHECK(scenario < 12 || (saw_repair_hold && (saw_repair_progress == (scenario == 12)) && !warning_presented));
+        CHECK((scenario!=10 && scenario!=12) ||
+            (install_review && stale_install && install_phase==StorageRepairPhase::kNone));
     }
     const auto inspected = inspect_count;
     input_error = ESP_FAIL; CHECK(RunStorageRecoveryUi(ESP_FAIL) == ESP_FAIL);

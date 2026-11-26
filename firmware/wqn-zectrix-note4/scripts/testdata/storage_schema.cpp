@@ -738,6 +738,40 @@ void RepairTransitions(bool immediate) {
     CHECK(ReadStorageRepairIntent(&current) == ESP_OK && current.status.phase == StorageRepairPhase::kRestored);
     CHECK(current.status.published == 2 && current.status.restored == 2);
     CHECK(current.readback_sha256 == restored.readback_sha256);
+    CHECK(ClearVerifiedStorageRepairOnOwner(restored_last)==ESP_ERR_INVALID_ARG);
+    CHECK(ClearVerifiedStorageRepairOnOwner(published)==ESP_ERR_INVALID_STATE);
+    auto foreign=restored;
+    foreign.readback_sha256[0]^=1;
+    CHECK(ClearVerifiedStorageRepairOnOwner(foreign)==ESP_ERR_INVALID_STATE);
+    CHECK(HasIntent());
+    CHECK(ClearVerifiedStorageRepairOnOwner(restored)==ESP_OK);
+    CHECK(!HasIntent());
+    Reboot();
+    CHECK(Boot().action==StorageSchemaBootAction::kReady);
+    for (const char* fault : {"erase:reset_pending","commit:wqn_boot"}) for (bool after : {false,true}) {
+        Reset(immediate);
+        // Exercise an actual terminal wire with each ambiguous erase boundary.
+        const auto advance=[&](const StorageRepairIntent* before,const StorageRepairIntent& next) {
+            CHECK(RecordStorageRepairProgressOnOwner(before,next)==ESP_OK);
+        };
+        advance(nullptr,plan);
+        advance(&plan,publishing);
+        advance(&publishing,first);
+        advance(&first,second);
+        advance(&second,published);
+        Reboot();
+        Fail(fault,1,ESP_FAIL,after);
+        CHECK(ClearVerifiedStorageRepairOnOwner(published)==ESP_FAIL);
+        Reboot();
+        CHECK(ReadStorageRepairIntent(&current)==ESP_OK);
+        if (current.status.phase==StorageRepairPhase::kPublished) {
+            ExpectPreserved();
+            CheckRollbackHold();
+            CHECK(ClearVerifiedStorageRepairOnOwner(published)==ESP_OK);
+        } else CHECK(current.status.phase==StorageRepairPhase::kNone);
+        CHECK(Boot().action==StorageSchemaBootAction::kReady);
+        CHECK(env.leases==0 && env.handles.empty());
+    }
     for (int reason = 0; reason < 6; ++reason) {
         Reset(immediate);
         if (reason == 0) env.recovery_owner = false;

@@ -196,10 +196,10 @@ def cases():
         result.append(Case(f'word-context-{mutation}', 'R-08: incomplete, misbound, mutable or writing context reads cannot authorize a pause/generation observation',
                            'controls', ('test_recovery_word_context.py','--mutation',mutation),r'^FAIL word-context:',
                            r'Recovery Word context total: \d+ cases, \d+ checks, [1-9]\d* failures; production/SDK; NOT HIL'))
-    result.append(Case('recovery_candidate_stage', 'R-08: export-bound staging, journal prefix, checkpoint replay and source-bound candidate metadata',
+    result.append(Case('recovery_candidate_stage', 'R-08: candidate verification and interrupted publication or rollback through the storage owner',
                        'runtime', ('test_recovery_candidate_stage.py',)))
     for mutation in ('ignore-readback-digest', 'ignore-capacity', 'ignore-repair-hold', 'skip-install-readback',
-                     'skip-install-ack-match', 'ignore-candidate-journal-prefix',
+                     'skip-install-ack-match', 'skip-target-readback', 'ignore-candidate-journal-prefix',
                      'ignore-candidate-terminal-conflicts', 'skip-checkpoint-projection',
                      'ignore-manifest-file-pins', 'ignore-proof-request-order', 'ignore-relocated-source-pins'):
         result.append(Case(f'candidate-stage-{mutation}', 'R-08: bounded capacity, exact source prefix, complete readback and candidate replay required',

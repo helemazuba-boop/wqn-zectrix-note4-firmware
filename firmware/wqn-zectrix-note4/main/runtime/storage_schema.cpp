@@ -321,14 +321,14 @@ esp_err_t CommitResetIntent(const ResetId& reset_id)
     return nvs_commit(nvs.handle);
 }
 
-esp_err_t ClearResetIntent()
+esp_err_t EraseBootIntent()
 {
     NvsHandle nvs;
     ESP_RETURN_ON_ERROR(
         nvs_open(kSchemaNamespace, NVS_READWRITE, &nvs.handle),
-        kTag, "open completed reset intent");
+        kTag, "open completed storage intent");
     ESP_RETURN_ON_ERROR(
-        nvs_erase_key(nvs.handle, kBootIntentKey), kTag, "clear completed reset intent");
+        nvs_erase_key(nvs.handle, kBootIntentKey), kTag, "clear completed storage intent");
     return nvs_commit(nvs.handle);
 }
 
@@ -478,7 +478,7 @@ esp_err_t PerformAuthorizedLocalReset(const ResetId& reset_id)
         "validate formatted storage SPIFFS partition");
 
     ESP_RETURN_ON_ERROR(CommitSchemaMarker(reset_id), kTag, "commit final storage marker");
-    return ClearResetIntent();
+    return EraseBootIntent();
 }
 
 }  // namespace
@@ -546,6 +546,32 @@ esp_err_t RecordStorageRepairProgressOnOwner(
     if (error != ESP_OK) return error;
     return !current.legacy_repair && EncodeRepairIntent(current.repair) == desired ?
         ESP_OK : ESP_ERR_INVALID_STATE;
+}
+
+esp_err_t ClearVerifiedStorageRepairOnOwner(const StorageRepairIntent& expected)
+{
+    const auto phase=expected.status.phase;
+    if (!ValidRepairIntent(expected) ||
+        (phase!=StorageRepairPhase::kPublished && phase!=StorageRepairPhase::kRestored))
+        return ESP_ERR_INVALID_ARG;
+    StorageEvidenceBootContext boot;
+    auto error=ReadStorageEvidenceBootContextOnOwner(&boot);
+    if (error!=ESP_OK) return error;
+    if (boot.preservation_only || boot.observed_generation!=kStorageSchemaGeneration)
+        return ESP_ERR_INVALID_STATE;
+    auto lease=SleepLease::TryAcquire(SleepBlocker::kStorage,"storage-repair-finish",__FILE__,__LINE__);
+    if (!lease) return ESP_ERR_INVALID_STATE;
+    StorageRecoverySnapshot snapshot;
+    if ((error=InspectStorageRecovery(&snapshot))!=ESP_OK) return error;
+    StorageBootIntent current;
+    if ((error=ReadStorageBootIntent(&current))!=ESP_OK) return error;
+    if (snapshot.reset_id!=expected.storage_reset_id || current.reset_pending ||
+        current.legacy_repair || EncodeRepairIntent(current.repair)!=EncodeRepairIntent(expected))
+        return ESP_ERR_INVALID_STATE;
+    if ((error=EraseBootIntent())!=ESP_OK) return error;
+    if ((error=ReadStorageBootIntent(&current))!=ESP_OK) return error;
+    return !current.reset_pending && current.repair.status.phase==StorageRepairPhase::kNone?
+        ESP_OK:ESP_ERR_INVALID_STATE;
 }
 
 StorageSchemaBootResult EnsureStorageSchema()
