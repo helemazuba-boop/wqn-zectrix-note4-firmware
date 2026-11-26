@@ -94,6 +94,18 @@ def project(api, source, source_pin, evidence, evidence_pin, review, options):
                                 len({mark for _, mark in parked}) == 1)
         append_ack = reason == 'requires_device_recheck'
         preserve_pending = reason == 'held_receipt' and fact['receipt_state'] == 'not_found' and request not in ack
+        if append_ack or preserve_pending or preserve_suspend:
+            if row['sequence'] >= 2**53 - 1:
+                reason = 'held_sequence'
+            else:
+                try:
+                    api.instant(row['occurred_at'])
+                except api.EvidenceError:
+                    reason = 'held_timestamp'
+            if reason in ('held_sequence', 'held_timestamp'):
+                for ref in locators:
+                    unresolved[ref['file'], ref['offset']]['reason'] = reason
+                continue
         if preserve_pending or preserve_suspend:
             check = material.validate(row)
         if not (append_ack or preserve_pending or preserve_suspend) or not check or check['state'] == 'held':

@@ -282,6 +282,31 @@ class CandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(api.EvidenceError, 'NATIVE_CANDIDATE_DIFFERS_FROM_RECOMPUTED_BYTES'):
             M.verify(*self.common, self.output, result['candidate_manifest_sha256'], rebuild_damaged=True)
 
+    def test_damaged_candidate_holds_bad_time_and_unincrementable_sequence(self):
+        size = f.LAYOUTS['word'].record.size
+        clean = (self.native/'word/healthy.bin').read_bytes()
+        raw = bytearray(clean)
+        raw[2*size-1] ^= 1
+        missing = {'request-three-003': 'not_found'}
+        at = 4*size
+        invalid_time = b'not-a-timestamp'
+        raw[at+163:at+196] = invalid_time+b'\0'*(33-len(invalid_time))
+        struct.pack_into('<I', raw, at+size-4, f.journal_crc(raw[at:at+size-4]))
+        max_sequence = bytearray(clean[at:at+size])
+        max_request = b'damaged-max-sequence'
+        max_sequence[24:89] = max_request+b'\0'*(65-len(max_request))
+        struct.pack_into('<Q', max_sequence, 12, 2**53 - 1)
+        struct.pack_into('<I', max_sequence, size-4, f.journal_crc(max_sequence[:-4]))
+        raw.extend(max_sequence)
+        missing[max_request.decode()] = 'not_found'
+        self.context(names={'wout.v1': bytes(raw), 'wsq.v1': 'checkpoint-session.bin'}, receipt_state=missing)
+        M.generate(*self.common, self.output, rebuild_damaged=True)
+        proof = json.loads((self.output/'source-provenance.json').read_bytes())
+        self.assertEqual({fact['request_id'] for fact in proof['facts']}, {'request-one-00001', 'request-two-00002'})
+        unresolved = {(row['offset'], row['reason']) for row in proof['unresolved_ranges']}
+        self.assertIn((at, 'held_timestamp'), unresolved)
+        self.assertIn((5*size, 'held_sequence'), unresolved)
+
     def test_damaged_candidate_refuses_corrupt_rejection_evidence(self):
         self.damaged_context(extra={'wrej.v1': b'torn-reject'})
         with self.assertRaisesRegex(api.EvidenceError, 'DAMAGED_DISPOSITION_INPUT_UNCERTAIN'):
