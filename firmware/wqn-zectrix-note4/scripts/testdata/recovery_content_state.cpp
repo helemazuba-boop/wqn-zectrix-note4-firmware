@@ -181,8 +181,13 @@ void ContentMatrix(bool quick){
  CapacityBackupCase();
  for(unsigned mode=0;mode<(word?7:2);++mode){label="valid-mode-"+std::to_string(mode);ContentInit(mode);ContentRun(ESP_OK);}
  label="stable-identity";ContentInit();ContentRun(ESP_OK);const auto stable=np.fingerprint;ContentInit();ContentRun(ESP_OK);C(stable==np.fingerprint,"same source/context/content yields same fingerprint");
- label="selected-alias-in-identity";ContentInit();const auto path=PackPath(pack_fixtures[0]);const auto alias=std::string(word?"/storage/wp_a_":"/storage/np_a_")+Hex(Digest(files[path])).substr(0,12)+(word?".wqwp":".wqnp");files[alias]=files[path];ContentRun(ESP_OK);C(stable!=np.fingerprint,"actual selected content name participates in fingerprint");
- const auto aliased=np.fingerprint;ContentInit();files[alias]=files[PackPath(pack_fixtures[0])];content_stage="reverse";ContentRun(ESP_OK);C(aliased==np.fingerprint,"directory enumeration order does not change selected identity");
+ label="selected-alias-in-identity";ContentInit();const auto path=PackPath(pack_fixtures[0]);
+ const auto alias=std::string(word?"/storage/wp_a_":"/storage/np_a_")+Hex(Digest(files[path])).substr(0,12)+(word?".wqwp":".wqnp");
+ files[alias]=files[path];files.erase(path);ContentRun(ESP_OK);
+ C(stable!=np.fingerprint,"actual selected content name participates in fingerprint");
+ label="selected-alias-enumeration-order";ContentInit();files[alias]=files[path];ContentRun(ESP_OK);
+ const auto aliased=np.fingerprint;ContentInit();files[alias]=files[path];content_stage="reverse";ContentRun(ESP_OK);
+ C(aliased==np.fingerprint,"directory enumeration order does not change selected identity");
  label="missing-pack";ContentInit();files.erase(PackPath(pack_fixtures[0]));ContentRun(ESP_ERR_NOT_FOUND);
  label="source-candidate-missing";ContentInit();Configure({content_item,missing_item});ContentRun(ESP_ERR_INVALID_STATE);
  label="case-alias";ContentInit();pack_fixtures[0].raw.clear();pack_fixtures[0].items={"ABCDEFAB-ABCD-ABCD-ABCD-ABCDEFABCDEF"};Configure();ContentRun(ESP_ERR_INVALID_STATE);
