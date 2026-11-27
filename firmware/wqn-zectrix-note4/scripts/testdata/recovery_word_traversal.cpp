@@ -362,7 +362,13 @@ int main(int argc,char** argv){
  T(NativePrepareLocalWordSequence(native_index,"",0,sid,original_seed,7,&local_descriptor,protocol::word_study_v1::Mode::kSequential,nullptr)==ESP_OK,"coherent alternate native order producer");
  PublishCurrent();context_calls=word_calls=0;TraversalRun(ESP_OK);T(old_order_identity!=np.fingerprint,"coherent local rewrite has a different source fingerprint; independent history still required");
  label="round-primary-in-fingerprint";TraversalInit(5);PublishRound(true);TraversalRun(ESP_OK);const auto round_identity=np.fingerprint;files[eligibility_primary].back()^=2;context_calls=word_calls=0;TraversalRun(ESP_OK);T(round_identity!=np.fingerprint,"independent round primary identity included");
- label="unselected-pack-name-in-fingerprint";TraversalInit(5,{9,9},0,0);TraversalRun(ESP_OK);const auto full_identity=np.fingerprint;const auto pack=pack_fixtures[1];const auto alias="/storage/wp_a_"+Hex(Digest(ByteString(pack.raw))).substr(0,12)+".wqwp";files[alias]=ByteString(pack.raw);context_calls=word_calls=0;TraversalRun(ESP_OK);T(full_identity!=np.fingerprint,"actual unselected bitmap-universe source name included");
+ label="unselected-pack-name-in-fingerprint";TraversalInit(5,{9,9},0,0);TraversalRun(ESP_OK);
+ const auto full_identity=np.fingerprint;const auto pack=pack_fixtures[1];
+ const auto alias="/storage/wp_a_"+Hex(Digest(ByteString(pack.raw))).substr(0,12)+".wqwp";
+ // Rename the one source so the bytes and the number of hash matches stay fixed.
+ files.erase(PackPath(pack));files[alias]=ByteString(pack.raw);
+ context_calls=word_calls=0;TraversalRun(ESP_OK);
+ T(full_identity!=np.fingerprint,"actual unselected bitmap-universe source name included");
  TraversalDirectCases();
  if(!quick){
   for(unsigned mode:{0U,5U}){label="maximum-native-universe";TraversalInit(mode,{10000},500);TraversalRun(ESP_OK);}
