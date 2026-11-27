@@ -32,7 +32,7 @@ def build_joint(folder,mutation=None,fixture_source=None,transforms=None,port_tr
   oracle.append(path)
  sources=[]
  (folder/'journal_native_oracle.h').write_text((data/'journal_native_oracle.h').read_text())
- for name in ['recovery_native_state','recovery_journal','recovery_journal_source','recovery_word_context','recovery_material_policy','recovery_pack_source','recovery_content_binding','recovery_descriptor_binding','recovery_word_traversal']:
+ for name in ['recovery_native_state','recovery_journal','recovery_journal_source','recovery_word_context','recovery_material_policy','recovery_pack_source','recovery_content_binding','recovery_descriptor_binding','recovery_word_traversal','recovery_candidate','recovery_candidate_checkpoint','recovery_reconstructed_candidate']:
   text=(ROOT/'main/runtime'/(name+'.cpp')).read_text()
   if transforms:text=transforms(name,text)
   if name=='recovery_native_state' and mutation:
@@ -53,6 +53,11 @@ namespace {
  fixture=fixture.replace('bool Inject(const std::string& path){return path==(target=="B"?backup:primary);}', 'extern std::string fault_path;\nbool Inject(const std::string& path){return path==(fault_path.empty()?(target=="B"?backup:primary):fault_path);}')
  (folder/'source_ports.cpp').write_text(port_transform(fixture) if port_transform else fixture)
  fixture=folder/'fixture.cpp';fixture.write_text(fixture_source or (data/'recovery_native_state.cpp').read_text())
+ # Stage/repair integration is exercised in test_recovery_candidate_stage.py.
+ (folder/'stage_link.cpp').write_text('#include "runtime/recovery_candidate_stage.h"\n'
+   'namespace wqn::runtime { esp_err_t RecheckRecoveryCandidateStageOnOwner(const RecoveryCandidateStage&,'
+   'const RecoveryCandidateBudget&,const RecoveryCandidateSink*) { return ESP_ERR_INVALID_STATE; } }\n')
+ sources.append(folder/'stage_link.cpp')
  # Content binding uses the actual SDK DOM parser even when a particular
  # fixture exercises only the existing material/native-only entry.
  cjson=sdk/'components/json/cJSON';(folder/'cJSON.h').write_bytes((cjson/'cJSON.h').read_bytes())

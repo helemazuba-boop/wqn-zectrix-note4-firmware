@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/recovery_candidate.h"
+#include "runtime/recovery_reconstructed_sources.h"
 #include "runtime/storage_evidence.h"
 
 namespace wqn::runtime {
@@ -28,6 +29,7 @@ struct RecoveryCandidateStage {
     // current spool. It authorizes a byte recheck, never installation.
     bool staged = false;
     uint16_t source_observations = 0;
+    RecoveryReconstructedSourcePins source_pins{};
 };
 
 esp_err_t StageRecoveryCandidateOnOwner(const StorageEvidenceIdentity&,

@@ -17,4 +17,8 @@ struct RecoveryCandidateCheckpointProof {
 esp_err_t ReviewRecoveryCandidateCheckpoint(const RecoveryNativeState&,const RecoveryJournalAckProjection&,
     const uint8_t* bytes,size_t size,const RecoveryJournalReplayBudget&,RecoveryCandidateCheckpointProof*);
 
+// WQC2 admission already replayed the complete final native journal.
+esp_err_t ReviewReconstructedRecoveryCheckpoint(const RecoveryNativeState&,const uint8_t*,size_t,
+    const RecoveryJournalReplayBudget&,RecoveryCandidateCheckpointProof*);
+
 } // namespace wqn::runtime

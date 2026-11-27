@@ -12,6 +12,8 @@ namespace wqn::runtime {
 constexpr size_t kRecoveryInstallTargets = kRecoveryCandidateReviewSessions + 1;
 constexpr size_t kRecoveryInstallPlanBytes = 1280;
 inline constexpr char kRecoveryInstallPlanTag[] = "WQN-R08-INSTALL-PLAN-1";
+inline constexpr char kRecoveryReconstructedInstallPlanTag[] = "WQN-R08-INSTALL-PLAN-2";
+static_assert(sizeof(kRecoveryInstallPlanTag)==sizeof(kRecoveryReconstructedInstallPlanTag));
 
 // Produced only after evidence verification. The digest covers the exact
 // canonical bytes, including target identity and both byte pins.
@@ -36,6 +38,7 @@ struct RecoveryInstallPlanView {
     std::array<uint8_t,32> dispositions_sha256{};
     uint32_t candidate_wire_bytes = 0;
     uint8_t count = 0;
+    bool reconstructed = false;
     std::array<RecoveryInstallTarget,kRecoveryInstallTargets> targets;
 };
 

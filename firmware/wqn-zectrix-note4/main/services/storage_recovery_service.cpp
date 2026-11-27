@@ -65,16 +65,19 @@ bool g_starting = false;
 bool ExportCancelled(void*) { return g_export_cancelled.load(std::memory_order_acquire); }
 bool ReadCancelled(void*) { return g_active_read.load(std::memory_order_acquire) == 0; }
 void ExportProgress(uint32_t bytes, void*) { g_export_progress.store(bytes, std::memory_order_release); }
+bool RequiresCandidate(const StorageRecoveryVerificationPlan& plan) {
+    return plan.sessions>1 || plan.reconstructed;
+}
 bool HasCandidateFor(const StorageRecoveryVerificationPlan& plan) {
     if(plan.damaged.count)return false;
     const auto domain = plan.first.kind == RecoveryVerificationKind::kNote ?
         runtime::RecoveryCandidateDomain::kNote : runtime::RecoveryCandidateDomain::kWord;
-    return g_staged_candidate.staged && !g_staged_candidate.transfer.reconstructed &&
+    return g_staged_candidate.staged && g_staged_candidate.transfer.reconstructed==plan.reconstructed &&
         g_staged_candidate.candidate.domain == domain &&
         g_staged_candidate.source.capture_id == plan.first.capture_id &&
         g_staged_candidate.source_manifest_sha256 == plan.first.manifest_sha256 &&
-        (plan.sessions==1 || (g_staged_candidate.candidate.manifest_sha256==plan.candidate_manifest_sha256 &&
-            g_staged_candidate.transfer.files==plan.sessions+3));
+        (!RequiresCandidate(plan) || (g_staged_candidate.candidate.manifest_sha256==plan.candidate_manifest_sha256 &&
+            g_staged_candidate.transfer.files==plan.sessions+(plan.reconstructed?4:3)));
 }
 
 bool IsInstallMutation(StorageRecoveryOperation operation)
@@ -199,7 +202,7 @@ void Coordinator(void*)
             g_verification = {};
             g_install_plan.bytes = 0;
             const bool candidate=HasCandidateFor(g_received_plan);
-            if (g_received_plan.sessions>1) {
+            if (RequiresCandidate(g_received_plan)) {
                 g_result.error = candidate ? RunStorageRecoveryVerificationBatch(g_received_plan, g_last_logical_export,
                     ReadCancelled, nullptr, g_request.deadline_us, &g_verification, g_staged_candidate,
                     &g_install_plan,&g_install_evidence) : ESP_ERR_INVALID_STATE;
@@ -273,7 +276,7 @@ bool Submit(StorageRecoveryOperation operation,
     const bool preserve = operation == StorageRecoveryOperation::kPreserveInstallMaterial;
     const auto now = esp_timer_get_time();
     if (verify && (plan_id == 0 || plan_id != g_plan_id || now >= g_plan_expires_us ||
-        g_received_plan.sessions==0 || (g_received_plan.sessions>1 && !HasCandidateFor(g_received_plan)))) {
+        g_received_plan.sessions==0 || (RequiresCandidate(g_received_plan) && !HasCandidateFor(g_received_plan)))) {
         g_state.store(State::kIdle, std::memory_order_release);
         return false;
     }
@@ -395,6 +398,7 @@ bool ReadStorageRecoveryPlan(uint32_t id, StorageRecoveryPlanSummary* output)
     output->sessions = g_received_plan.sessions;
     output->journal_role = g_received_plan.first.journal.role;
     output->review_candidate_journal = HasCandidateFor(g_received_plan);
+    output->reconstructed = g_received_plan.reconstructed;
     output->damaged_observations = g_received_plan.damaged.count;
     for (uint8_t i=0;i<output->sessions;++i) {
         const auto& session=g_received_plan.Session(i);

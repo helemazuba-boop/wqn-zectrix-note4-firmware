@@ -155,8 +155,11 @@ def batch_from_bundle(args):
     pin(args.candidate_manifest_sha256, 32)
     raw = read_bound(args.sessions_file, 8192)
     specs = json.loads(raw, object_pairs_hook=unique_fields)
-    if not isinstance(specs, list) or not 2 <= len(specs) <= len(WORD_MODES):
-        raise ValueError("a batch requires two to seven Word sessions in checkpoint order")
+    reconstructed = getattr(args, "reconstructed", False)
+    minimum = 1 if reconstructed else 2
+    if not isinstance(specs, list) or not minimum <= len(specs) <= len(WORD_MODES):
+        raise ValueError(f"the plan needs {minimum} to seven sessions in checkpoint order")
+    kinds = ("word", "local-word", "note") if reconstructed and len(specs) == 1 else ("word", "local-word")
     identity, files = evidence_from_bundle(args)
     required = {"kind", "mode", "session_id"}
     flags = {"session_backup", "descriptor_backup", "eligibility_backup"}
@@ -166,7 +169,7 @@ def batch_from_bundle(args):
             not spec.keys() <= required | flags | {"eligibility_round"} or
             any(type(spec.get(flag, False)) is not bool for flag in flags) or
             any(not isinstance(spec[key], str) for key in required) or
-            spec["kind"] not in ("word", "local-word") or spec["mode"] in modes or
+            spec["kind"] not in kinds or spec["mode"] in modes or
             spec["session_id"].lower() in ids or
             ("eligibility_round" in spec and not isinstance(spec["eligibility_round"], str))):
             raise ValueError("invalid or repeated batch session")
@@ -176,7 +179,7 @@ def batch_from_bundle(args):
         row = SimpleNamespace(**vars(args))
         for name, value in options.items():
             setattr(row, name, value)
-        rows.append(plan_fields(row, files))
+        rows.append(plan_fields(row, files, damaged=reconstructed))
         modes.add(spec["mode"])
         ids.add(spec["session_id"].lower())
     return identity, rows
@@ -191,7 +194,7 @@ def unique_fields(pairs):
     return fields
 
 
-def exchange(io, identity, fields, timeout, candidate_manifest=None, damaged_frames=None):
+def exchange(io, identity, fields, timeout, candidate_manifest=None, damaged_frames=None, reconstructed=False):
     deadline = time.monotonic() + timeout
     expected_ack = None
     while True:
@@ -222,7 +225,8 @@ def exchange(io, identity, fields, timeout, candidate_manifest=None, damaged_fra
                 io.write(b"WQVP1 P " + challenge + b" " + fields + b"\n")
             else:
                 digest = pin(candidate_manifest, 32).hex().encode("ascii")
-                io.write(b"WQVP1 B " + challenge + f" {len(fields)} ".encode("ascii") + digest + b"\n")
+                role = b"R" if reconstructed else b"B"
+                io.write(b"WQVP1 " + role + b" " + challenge + f" {len(fields)} ".encode("ascii") + digest + b"\n")
                 for session in fields:
                     io.write(b"WQVP1 P " + challenge + b" " + session + b"\n")
                 io.write(b"WQVP1 E " + challenge + b"\n")
@@ -251,6 +255,7 @@ def main():
     parser.add_argument("--eligibility-round")
     parser.add_argument("--sessions-file", type=Path, help="JSON array of Word sessions in candidate checkpoint order")
     parser.add_argument("--candidate-manifest-sha256", help="bind a batch to the candidate already staged on the device")
+    parser.add_argument("--reconstructed", action="store_true", help="verify an already staged WQC2 candidate")
     parser.add_argument("--damaged-review", type=Path, help="plan.json from the damaged journal review")
     parser.add_argument("--review-sha256")
     parser.add_argument("--damaged-page", type=int, default=1)
@@ -261,10 +266,12 @@ def main():
     if args.sessions_file:
         if (not args.candidate_manifest_sha256 or args.kind or args.mode or args.session_id or
             args.session_backup or args.descriptor_backup or args.eligibility_backup or args.eligibility_round or
-            args.damaged_review):
+            args.damaged_review or (args.reconstructed and args.journal_role != "P")):
             parser.error("use --sessions-file with --candidate-manifest-sha256 and per-session options in the file")
         identity, fields = batch_from_bundle(args)
     else:
+        if args.reconstructed:
+            parser.error("--reconstructed requires --sessions-file")
         if not (args.kind and args.mode and args.session_id) or args.candidate_manifest_sha256:
             parser.error("the single-session plan needs --kind, --mode and --session-id")
         if args.damaged_review:
@@ -275,7 +282,7 @@ def main():
             identity, fields = plan_from_bundle(args)
     port = open_port(args.windows_port)
     try:
-        exchange(port, identity, fields, 120, args.candidate_manifest_sha256, damaged_frames)
+        exchange(port, identity, fields, 120, args.candidate_manifest_sha256, damaged_frames, args.reconstructed)
     finally:
         port.close()
     print(json.dumps({"status": "plan_acknowledged", "awaiting_device_confirmation": True}))

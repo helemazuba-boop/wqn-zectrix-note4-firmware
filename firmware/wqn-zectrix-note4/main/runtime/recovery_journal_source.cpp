@@ -353,6 +353,13 @@ struct Census {
 
 } // namespace
 
+const char* RecoveryReconstructedSourcePath(RecoveryJournalDomain domain,size_t index)
+{
+    if (index>=kRecoveryReconstructedSourceCount ||
+        !RecoveryJournalCopyPath(domain,RecoveryJournalCopyRole::kPrimary)) return nullptr;
+    return CensusPath(domain,index);
+}
+
 esp_err_t VerifyRecoveryReconstructedSourcesOnOwner(const RecoveryJournal& candidate,
     const std::array<RecoveryReconstructedSourcePin,kRecoveryReconstructedSourceCount>& pins,
     const uint8_t* locations,size_t observations,const RecoverySessionSourceBudget& input)

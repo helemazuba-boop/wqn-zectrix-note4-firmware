@@ -155,7 +155,7 @@ def main():
         assert process.returncode == 0
         multi = temp / "multi"
         multi.mkdir()
-        batch_export, batch_digest = bundle(multi, {"wsq.v1": b"another"})
+        batch_export, batch_digest = bundle(multi, {"wsq.v1": b"another", "nses.v1": b"session"})
         spec = multi / "sessions.json"
         spec.write_text(json.dumps([
             dict(kind="local-word", mode="shuffle", session_id=SID, descriptor_backup=True, eligibility_round=SID),
@@ -172,6 +172,18 @@ def main():
         finally:
             io.close()
         assert process.returncode == 0
+        spec.write_text(json.dumps([dict(kind="note", mode="sequential", session_id=SID)]))
+        multiple.reconstructed = True
+        rebuilt_identity, rows = batch_from_bundle(multiple)
+        process = subprocess.Popen([str(binary), batch_digest, "C"], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=None, bufsize=0, env=env)
+        io = ProcessLines(process)
+        try:
+            exchange(io, rebuilt_identity, rows, 4, multiple.candidate_manifest_sha256, reconstructed=True)
+        finally:
+            io.close()
+        assert process.returncode == 0
+
         wrong = (identity[0], b"33"*6, *identity[2:])
         process = subprocess.Popen([str(binary), digest, "R"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=None, bufsize=0, env=env)

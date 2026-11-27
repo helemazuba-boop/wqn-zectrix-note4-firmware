@@ -36,6 +36,7 @@ constexpr char kNow[] = "2026-11-20T00:15:00.010Z";
 constexpr char kSameInstant[] = "2026-11-19T23:15:00.01-01:00";
 constexpr int64_t kDeadline = 91000000;
 constexpr unsigned kObservations = 18;
+constexpr unsigned kReconstructedPending = kObservations-1;
 constexpr unsigned kRemoteTotal = 35;
 constexpr unsigned kBytes = 9400;
 
@@ -50,6 +51,7 @@ enum class Fault {
     kDamagedFingerprint, kDamagedExportDrift, kDamagedUnheld, kDamagedReceiptIdentity,
     kInstallArchiveDrift, kInstallWrongTarget, kInstallRollbackDigest, kInstallMissingPrimary,
     kInstallDifferentReceipt, kInstallBatchJournalMismatch,
+    kReconstructedPendingFound, kReconstructedPendingConflict, kReconstructedPendingConsumed, kReconstructedWrongCheckpoint,
 };
 
 unsigned checks=0, failures=0, cases=0;
@@ -69,7 +71,8 @@ int candidate_id = -1;
 unsigned candidate_rechecks = 0;
 bool batch_active=false,batch_rechecking=false;
 unsigned history_reads=0, live_originals=0;
-bool damaged_active=false;
+bool damaged_active=false, reconstructed_active=false;
+unsigned receipt_pages=0;
 constexpr unsigned kDamagedObservations=3;
 bool Second() { return batch_active && word_mode==word::Mode::kDictionary; }
 const char* ActiveSid() { return Second() ? kOtherSid : kSid; }
@@ -100,16 +103,18 @@ void SetNumber(uint8_t* dest, size_t bytes, uint32_t number) {
         number >>= 8;
     }
 }
-esp_err_t Feed(RecoveryJournal& journal, unsigned index, bool other=false, bool ack=false) {
+esp_err_t Feed(RecoveryJournal& journal, unsigned index, bool other=false, bool ack=false, bool suspend=false) {
     std::array<uint8_t,kRecoveryNoteRecordBytes> row{};
     const size_t bytes = journal.record_bytes();
     SetNumber(row.data(), 4, Word() ? 0x424f5157 : 0x424f4e51);
     row[4] = 1;
-    row[6] = ack ? 2 : 1;
+    row[6] = suspend ? 3 : ack ? 2 : 1;
     const size_t request_offset = Word() ? 24 : 30;
     const auto request_id = RequestId(index);
     std::memcpy(row.data()+request_offset, request_id.data(), request_id.size());
-    if (!ack) {
+    if (suspend) {
+        SetNumber(row.data()+(Word()?10:9),Word()?2:1,1);
+    } else if (!ack) {
         row[7] = batch_active ? (other?5:0) : ActionByte();
         row[8] = batch_active ? (other?2:0) : ModeByte();
         SetNumber(row.data()+(Word() ? 12 : 10), 8, index);
@@ -176,9 +181,11 @@ esp_err_t Originals(const RecoveryNativeStateRequest& request, const RecoverySes
     if (batch_active) word_mode=static_cast<word::Mode>(request.session.mode);
     CHECK(request.domain == (Word() ? RecoveryJournalDomain::kWord : RecoveryJournalDomain::kNote));
     CHECK(request.session.mode == ModeByte() && request.journal.role == journal_role);
-    CHECK(request.retain_checkpoint_source == (candidate_id>=0 && !batch_rechecking));
+    CHECK(request.retain_checkpoint_source == (reconstructed_active || (candidate_id>=0 && !batch_rechecking)));
+    CHECK(bool(request.reconstructed)==reconstructed_active);
     steps.push_back("native");
-    if (fault == Fault::kReadFailure) return ESP_ERR_INVALID_CRC;
+    if (fault == Fault::kReadFailure || (reconstructed_active && fault==Fault::kReconstructedWrongCheckpoint))
+        return ESP_ERR_INVALID_CRC;
     RecoveryNativeStateOwner state(new RecoveryNativeState{});
     CHECK(++live_originals==1);
     state->domain = request.domain;
@@ -207,7 +214,26 @@ esp_err_t Originals(const RecoveryNativeStateRequest& request, const RecoverySes
     state->context.pairing_binding[0] = 19;
     CHECK((request.damaged!=nullptr)==damaged_active);
     state->damaged_selection=damaged_active;
-    if(damaged_active){
+    if(reconstructed_active){
+        const size_t count=kObservations+(batch_active?1:0);
+        CHECK(request.checkpoint_slot==unsigned(Second()));
+        CHECK(state->journal.Begin(request.domain,2*count-1)==ESP_OK);
+        for(unsigned i=0;i<kObservations;++i) {
+            CHECK(Feed(state->journal,i)==ESP_OK);
+            if(i==16) CHECK(Feed(state->journal,i,false,false,true)==ESP_OK);
+        }
+        if(batch_active) CHECK(Feed(state->journal,98,true)==ESP_OK);
+        for(unsigned i=0;i<kObservations;++i)
+            if(i!=kReconstructedPending && i!=16) CHECK(Feed(state->journal,i,false,true)==ESP_OK);
+        if(batch_active) CHECK(Feed(state->journal,98,false,true)==ESP_OK);
+        state->reconstructed_journal={RecoveryCandidateRole::kJournal,0,400,{}};
+        state->reconstructed_journal.sha256.fill(1);
+        state->reconstructed_checkpoint={RecoveryCandidateRole::kCheckpoint,request.checkpoint_slot,120,{}};
+        state->reconstructed_checkpoint.sha256.fill(2);
+        state->reconstructed_checkpoint_error=ESP_OK;
+        state->reconstructed_pending.set(kReconstructedPending);
+        for(size_t i=0;i<count;++i) if(i!=kReconstructedPending && i!=16)state->reconstructed_acked.set(i);
+    }else if(damaged_active){
         CHECK(request.damaged->count==kDamagedObservations&&
               std::string_view(request.damaged_session_id.data())==kSid);
         CHECK(state->journal.Begin(request.domain,kDamagedObservations)==ESP_OK);
@@ -238,9 +264,9 @@ esp_err_t Originals(const RecoveryNativeStateRequest& request, const RecoverySes
         NoteSession(state->note->remote);
         status = ValidateRecoveryNoteMaterial(*state->note, state->journal, replay, &state->material_policy);
     }
-    CHECK(status == ESP_OK && state->material_policy.identical_duplicates == unsigned(!damaged_active) &&
+    CHECK(status == ESP_OK && state->material_policy.identical_duplicates == unsigned(!damaged_active&&!reconstructed_active) &&
         !state->material_policy.duplicate_observations[0] &&
-        state->material_policy.duplicate_observations[1]==!damaged_active);
+        state->material_policy.duplicate_observations[1]==(!damaged_active&&!reconstructed_active));
     if (status != ESP_OK) return status;
     auto& pack = state->content_binding.packs[0];
     state->content_binding.pack_count = 1;
@@ -358,7 +384,7 @@ esp_err_t ExecuteStorageTransactionNamed(StorageTransaction fn, void* context, c
     steps.emplace_back(name);
     owner = true;
     batch_rechecking=std::string_view(name)=="recovery-recheck-batch";
-    if (batch_rechecking) CHECK(history_reads==2);
+    if (batch_rechecking) CHECK(history_reads==(batch_active?2:1));
     const auto status = fn(context);
     batch_rechecking=false;
     owner = false;
@@ -396,6 +422,8 @@ esp_err_t FetchStorageRecoveryHistory(const RecoveryHistoryQuery& query, const R
     page.session.snapshot_count = page.session.scope_count = 1;
     page.session.progress_revision = 4;
     page.session.next_sequence = Second()?99:19;
+    if (reconstructed_active && !Second() && fault!=Fault::kReconstructedPendingConsumed)
+        page.session.next_sequence=kReconstructedPending;
     // Actual SQL/wire values, independent of the native mapping.
     const bool dictionary = Word() && word_mode == word::Mode::kDictionary;
     const bool shuffle = Word() && word_mode == word::Mode::kShuffle;
@@ -447,6 +475,7 @@ esp_err_t FetchStorageRecoveryHistory(const RecoveryHistoryQuery& query, const R
     page.part = ContextPart::kReceipts;
     page.offset = 0;
     for (size_t at = 0; at < query.receipt_count; at += page.receipts.size()) {
+        ++receipt_pages;
         page.total = page.next_offset = std::min(page.receipts.size(), query.receipt_count-at);
         for (size_t i = 0; i < page.total; ++i) {
             auto& row = page.receipts[i];
@@ -456,8 +485,11 @@ esp_err_t FetchStorageRecoveryHistory(const RecoveryHistoryQuery& query, const R
             const auto index = Second()?98:at+i;
             const bool expected_id = std::string_view(row.request_id.data()) == RequestId(index);
             if (fault == Fault::kWrongReceiptId && index == 0) Set(row.request_id, RequestId(90));
-            row.state = index == 2 || (Second() && fault==Fault::kBatchSecondReceiptMissing) ? ReceiptState::kMissing :
+            const unsigned pending_index=reconstructed_active?kReconstructedPending:2;
+            row.state = index==pending_index || (Second() && fault==Fault::kBatchSecondReceiptMissing) ? ReceiptState::kMissing :
                 index == 16 ? ReceiptState::kConflict : ReceiptState::kFound;
+            if (index==pending_index && fault==Fault::kReconstructedPendingFound) row.state=ReceiptState::kFound;
+            if (index==pending_index && fault==Fault::kReconstructedPendingConflict) row.state=ReceiptState::kConflict;
             row.sequence = fault == Fault::kReceiptSequence && index == 0 ? 19 : index;
             Set(row.item_id, fault == Fault::kWrongReceiptItem && index == 0 ? kSecondItem : kItem);
             Set(row.observation_id,fault==Fault::kDamagedReceiptIdentity ||
@@ -605,17 +637,19 @@ StorageRecoveryVerificationResult Test(std::string_view name, Fault injection, R
     damaged_active=false;
     return result;
 }
-void BatchTest(std::string_view name,Fault which,esp_err_t expected,bool swapped_pin=false)
+void BatchTest(std::string_view name,Fault which,esp_err_t expected,bool swapped_pin=false,
+    bool reconstructed=false,bool note=false)
 {
     ++cases;
     label=name;
     fault=which;
-    batch_active=true; batch_rechecking=false;
-    kind=RecoveryVerificationKind::kServerWord;
+    batch_active=!note; batch_rechecking=false;
+    reconstructed_active=reconstructed;
+    kind=note?RecoveryVerificationKind::kNote:RecoveryVerificationKind::kServerWord;
     word_mode=word::Mode::kSequential;
     journal_role=RecoveryJournalCopyRole::kPrimary;
     candidate_id=1;
-    candidate_rechecks=history_reads=0;
+    candidate_rechecks=history_reads=receipt_pages=0;
     now=1000000;
     owner=cancelled=false;
     steps.clear();
@@ -636,17 +670,23 @@ void BatchTest(std::string_view name,Fault which,esp_err_t expected,bool swapped
     Set(request.expected_session_id,kSid);
     StorageRecoveryVerificationPlan plan;
     plan.candidate_manifest_sha256[0]=0x51;
+    plan.reconstructed=reconstructed;
     CHECK(plan.Add(request));
-    request.mode=2;
-    request.session.sha256[0]=12;
-    Set(request.expected_session_id,kOtherSid);
-    CHECK(plan.Add(request));
+    if (!note) {
+        request.mode=2;
+        request.session.sha256[0]=12;
+        Set(request.expected_session_id,kOtherSid);
+        CHECK(plan.Add(request));
+    }
     RecoveryCandidateStage stage;
     stage.staged=true;
     stage.source={exported.capture_id,exported.mac,exported.firmware_elf_sha256};
     stage.source_manifest_sha256=exported.manifest_sha256;
     stage.candidate.manifest_sha256=plan.candidate_manifest_sha256;
-    stage.transfer.files=5;
+    stage.candidate.domain=note?RecoveryCandidateDomain::kNote:RecoveryCandidateDomain::kWord;
+    stage.transfer.reconstructed=reconstructed;
+    stage.transfer.files=plan.sessions+(reconstructed?4:3);
+    stage.source_observations=kObservations+(note?0:1);
     stage.wire_bytes=2048;
     stage.wire_sha256.fill(0x52);
     if (swapped_pin) stage.candidate.manifest_sha256[0]^=1;
@@ -659,7 +699,14 @@ void BatchTest(std::string_view name,Fault which,esp_err_t expected,bool swapped
     material.bytes=10;
     const auto error=RunStorageRecoveryVerificationBatch(plan,exported,poll,nullptr,kDeadline,&result,stage,&material,&install_evidence);
     CHECK(error==expected && result.error==expected && live_originals==0);
-    if (expected==ESP_OK) {
+    if (expected==ESP_OK && reconstructed) {
+        CHECK(result.reconstructed && result.complete && result.verified_sessions==plan.sessions &&
+            result.other_session_observations==0 && result.candidate_acknowledgements==stage.source_observations-2 &&
+            result.missing_receipts==1 && result.conflicting_receipts==1);
+        CHECK(receipt_pages==(note?2:3) && result.install_targets==plan.sessions+1 &&
+            material.bytes>0 && install_evidence.Complete(plan.sessions) &&
+            install_evidence.size()==stage.source_observations);
+    } else if (expected==ESP_OK) {
         CHECK(result.complete && result.verified_sessions==2 && result.candidate_acknowledgements==2 &&
             result.other_session_observations==0 && result.found_receipts==17 && result.duplicate_observations==1 &&
             result.candidate_metadata_error==ESP_OK && candidate_rechecks==3 && result.originals_fingerprint[0]!=0 &&
@@ -678,10 +725,10 @@ void BatchTest(std::string_view name,Fault which,esp_err_t expected,bool swapped
             result.found_receipts==0 && result.originals_fingerprint[0]==0 &&
             result.candidate_manifest_sha256[0]==0 && result.candidate_wire_sha256[0]==0);
         CHECK(material.bytes==0 && install_evidence.size()==0);
-        if (which==Fault::kBatchOriginalDrift) CHECK(candidate_rechecks==2 && history_reads==2);
+        if (which==Fault::kBatchOriginalDrift) CHECK(candidate_rechecks==(reconstructed?0:2) && history_reads==2);
         if (swapped_pin || which==Fault::kBatchNoMemory) CHECK(steps.empty());
     }
-    batch_active=false;
+    batch_active=reconstructed_active=false;
 }
 } // namespace
 
@@ -749,6 +796,14 @@ int main() {
     Test("late cancel after recheck", Fault::kLateCancel, K::kNote, ESP_ERR_INVALID_STATE, P::kRecheck, true, true);
     BatchTest("batch Word two modes",Fault::kNone,ESP_OK);
     BatchTest("batch plan requires one identical shared journal target",Fault::kInstallBatchJournalMismatch,ESP_OK);
+    BatchTest("WQC2 Word reconciles 18 receipts over two pages and one other checkpoint",Fault::kNone,ESP_OK,false,true);
+    BatchTest("WQC2 Note reconciles a single checkpoint across receipt pages",Fault::kNone,ESP_OK,false,true,true);
+    BatchTest("WQC2 pending fact cannot hold an accepted receipt",Fault::kReconstructedPendingFound,ESP_ERR_INVALID_RESPONSE,false,true);
+    BatchTest("WQC2 pending fact cannot hold a conflicting receipt",Fault::kReconstructedPendingConflict,ESP_ERR_INVALID_RESPONSE,false,true);
+    BatchTest("WQC2 missing receipt cannot reopen a consumed sequence",Fault::kReconstructedPendingConsumed,ESP_ERR_INVALID_RESPONSE,false,true);
+    BatchTest("WQC2 missing ACK in second scope discards evidence",Fault::kBatchSecondReceiptMissing,ESP_ERR_INVALID_RESPONSE,false,true);
+    BatchTest("WQC2 checkpoint mismatch avoids network and installation",Fault::kReconstructedWrongCheckpoint,ESP_ERR_INVALID_CRC,false,true);
+    BatchTest("WQC2 earlier source changed during online review",Fault::kBatchOriginalDrift,ESP_ERR_INVALID_STATE,false,true);
     BatchTest("no PSRAM for batch snapshots",Fault::kBatchNoMemory,ESP_ERR_NO_MEM);
     BatchTest("batch cannot publish an ACK outside the confirmed sessions",Fault::kBatchUnknownAck,ESP_ERR_INVALID_RESPONSE);
     BatchTest("batch second receipt missing discards the first result",Fault::kBatchSecondReceiptMissing,ESP_ERR_INVALID_RESPONSE);

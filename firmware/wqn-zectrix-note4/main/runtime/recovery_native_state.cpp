@@ -1,4 +1,6 @@
 #include "runtime/recovery_native_state.h"
+#include "runtime/recovery_reconstructed_candidate.h"
+#include "runtime/recovery_candidate_checkpoint.h"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -50,6 +52,12 @@ esp_err_t Fingerprint(const RecoveryNativeState& state,const StorageRecoveryDoma
         constexpr char tag[]="WQN-R08-DAMAGED-1";
         bytes(tag,sizeof(tag)-1);
         bytes(state.damaged_fingerprint.data(),state.damaged_fingerprint.size());
+    }
+    if(state.reconstructed_journal.bytes){
+        constexpr char reconstructed_tag[]="WQN-R08-RECONSTRUCTED-1";
+        bytes(reconstructed_tag,sizeof(reconstructed_tag)-1);
+        bytes(state.reconstructed_wire_sha256.data(),state.reconstructed_wire_sha256.size());
+        number(state.reconstructed_checkpoint.checkpoint);
     }
     number(c.read_complete);number(c.namespace_found);number(c.word_scope_requested);
     number(c.default_deck_found);bytes(c.default_deck.data(),c.default_deck.size());
@@ -190,7 +198,10 @@ static esp_err_t ReadStateOnOwner(const RecoveryNativeStateRequest& request,
     const bool word=retained.domain==RecoveryJournalDomain::kWord;
     const bool damaged=retained.damaged!=nullptr;
     if((!word && retained.domain!=RecoveryJournalDomain::kNote) || retained.journal.domain!=retained.domain ||
-        (damaged&&(!verify_content||retained.retain_checkpoint_source))||
+        (damaged&&(!verify_content||retained.retain_checkpoint_source||retained.reconstructed))||
+        (retained.reconstructed&&(!verify_content||!retained.retain_checkpoint_source||
+            !retained.reconstructed->transfer.reconstructed||
+            static_cast<RecoveryJournalDomain>(retained.reconstructed->candidate.domain)!=retained.domain))||
         retained_budget.deadline_us<=0 || (verify_descriptor&&(!word||!verify_content||
             (retained.session.mode!=0&&retained.session.mode!=5)))||
        (verify_traversal&&(!verify_descriptor||traversal_options.has_eligibility_pin!=(retained.session.mode==5))))return fail(ESP_ERR_INVALID_ARG);
@@ -236,7 +247,35 @@ static esp_err_t ReadStateOnOwner(const RecoveryNativeStateRequest& request,
         if(retained.retain_checkpoint_source)s.checkpoint_word_source=std::move(s.word);
         s.word=std::move(expanded);
     }
-    if(damaged){
+    const RecoveryCandidateBudget candidate_budget{
+        retained_budget.deadline_us,retained_budget.cancelled,retained_budget.context};
+    RecoveryReconstructedCandidateReader reconstructed(static_cast<RecoveryCandidateDomain>(retained.domain),
+        candidate_budget,retained.checkpoint_slot);
+    if(retained.reconstructed){
+        const auto sink=reconstructed.Sink();
+        error=RecheckRecoveryCandidateStageOnOwner(*retained.reconstructed,candidate_budget,&sink);
+        if(error!=ESP_OK)return fail(error);
+        reconstructed.SwapJournal(s.journal);
+        const auto* first=s.journal.source_observation(0);
+        for(size_t i=0;i<s.journal.summary().pending;++i)
+            s.reconstructed_pending.set(s.journal.record(RecoveryJournalGroup::kPending,i)-first);
+        for(size_t i=0;i<s.journal.summary().acknowledged;++i)
+            s.reconstructed_acked.set(s.journal.record(RecoveryJournalGroup::kAcknowledged,i)-first);
+        s.reconstructed_wire_sha256=retained.reconstructed->wire_sha256;
+        s.reconstructed_journal=reconstructed.journal_file();
+        s.reconstructed_checkpoint=reconstructed.checkpoint_file();
+        auto& primary=s.journal_source.primary;
+        const auto& pin=reconstructed.pins().front();
+        const auto* path=RecoveryJournalCopyPath(retained.domain,RecoveryJournalCopyRole::kPrimary);
+        if(!path||!primary.RecordPath(path))return fail(ESP_ERR_INVALID_STATE);
+        primary.checked=true;
+        primary.absent=pin.bytes==UINT32_MAX;
+        primary.bytes_read=!primary.absent;
+        primary.read_error=primary.absent?ESP_ERR_NOT_FOUND:ESP_OK;
+        primary.size=primary.absent?0:pin.bytes;
+        primary.sha256=pin.sha256;
+        s.journal_source.source_bytes_decoded=true;
+    }else if(damaged){
         const auto sid=word?storage_codec::View(s.word->remote.session_id):storage_codec::View(s.note->remote.session_id);
         if(sid!=std::string_view(retained.damaged_session_id.data(),36))return fail(ESP_ERR_INVALID_RESPONSE);
         error=ReadRecoveryDamagedJournalOnOwner(retained.domain,retained.damaged_session_id,
@@ -295,6 +334,12 @@ static esp_err_t ReadStateOnOwner(const RecoveryNativeStateRequest& request,
     if(error!=ESP_OK)return fail(error);
     if(!damaged&&(!s.replay.native_replay_complete || !s.replay.all_groups_covered))return fail(ESP_ERR_INVALID_STATE);
     error=Check(retained_budget);if(error!=ESP_OK)return fail(error);
+    if(retained.reconstructed){
+        RecoveryCandidateCheckpointProof checkpoint;
+        s.reconstructed_checkpoint_error=ReviewReconstructedRecoveryCheckpoint(s,
+            reconstructed.checkpoint_bytes(),s.reconstructed_checkpoint.bytes,replay_budget,&checkpoint);
+        if(s.reconstructed_checkpoint_error!=ESP_OK)return fail(s.reconstructed_checkpoint_error);
+    }
     error=Context(word,&s.rechecked_context);if(error!=ESP_OK)return fail(error);
     if(word){
         error=InspectRecoveryWordContextOnOwner(binding,context_budget,&s.rechecked_word_context);

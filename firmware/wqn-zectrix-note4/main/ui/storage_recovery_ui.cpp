@@ -250,7 +250,8 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
             std::snprintf(text, sizeof(text), "记录来源：%s", path + sizeof("/storage/") - 1);
             line(text);
         }
-        if (plan.review_candidate_journal) line("同时核对暂存候选的 ACK 和检查点。");
+        if (plan.reconstructed) line("逐条核验重建记录、云端回执和检查点。");
+        else if (plan.review_candidate_journal) line("同时核对暂存候选的 ACK 和检查点。");
         line(model.plan_index()+1<plan.sessions ? "下键查看下一会话。上键取消。" :
             "按住确认满 2 秒，再松开。上键取消。");
     } else if (model.page() == Page::kPlanError) {
@@ -291,7 +292,7 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
                         line(text);
                     }
                     if (result.candidate_metadata_error == ESP_OK) {
-                        line("候选清单和证明已核对。");
+                        line(result.reconstructed ? "重建来源和入选记录已核对。" : "候选清单和证明已核对。");
                     } else {
                         std::snprintf(text, sizeof(text), "候选文件待处理：%s",
                             esp_err_to_name(result.candidate_metadata_error));
@@ -313,8 +314,12 @@ void Hex16(const uint8_t* bytes, char (&text)[33])
         line(model.CanPreserveMaterial() ? "下键查看保全确认，确认返回。" : "确认返回导出结果。");
     } else if (model.page()==Page::kConfirmMaterial) {
         line("保全本次维修材料");
-        std::snprintf(text,sizeof(text),"另存候选和 %u 项原主文件状态。",unsigned(model.verification().install_targets));
-        line(text,wqn::UiTextStyle::kWrappedBody);
+        if (model.verification().reconstructed) {
+            line("另存重建候选、原主文件和原始日志副本。",wqn::UiTextStyle::kWrappedBody);
+        } else {
+            std::snprintf(text,sizeof(text),"另存候选和 %u 项原主文件状态。",unsigned(model.verification().install_targets));
+            line(text,wqn::UiTextStyle::kWrappedBody);
+        }
         line("安装计划 SHA-256");
         char hex[33];
         const auto& digest=model.verification().install_plan_sha256;

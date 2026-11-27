@@ -267,6 +267,7 @@ esp_err_t StageRecoveryCandidateOnOwner(const StorageEvidenceIdentity& source_in
                 (error=decoded.Finish())!=ESP_OK || !decoded.result().reconstructed)
                 return error==ESP_OK?ESP_ERR_INVALID_RESPONSE:error;
             staged.source_observations=local.observations();
+            staged.source_pins=local.pins();
         }
         if ((error=input.recheck_sources(input.context))!=ESP_OK ||
             (error=Check(budget))!=ESP_OK) return error;
@@ -313,7 +314,8 @@ static esp_err_t Recheck(const RecoveryCandidateStage& requested,
         requested.transfer.bytes != active_stage.transfer.bytes ||
         requested.transfer.files != active_stage.transfer.files ||
         requested.transfer.reconstructed != active_stage.transfer.reconstructed ||
-        requested.source_observations != active_stage.source_observations) return ESP_ERR_INVALID_STATE;
+        requested.source_observations != active_stage.source_observations ||
+        requested.source_pins != active_stage.source_pins) return ESP_ERR_INVALID_STATE;
     const char* path = kPaths[active_slot];
     if (!scratch_reader) return CheckSpool(path, active_stage.wire_bytes, active_stage.wire_sha256, budget,
         nullptr, copy, context);

@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "esp_err.h"
+#include "runtime/recovery_journal_roles.h"
 
 namespace wqn::runtime {
 
@@ -23,7 +24,16 @@ constexpr size_t kRecoveryReconstructedSourcesMaxBytes = kRecoveryReconstructedS
 struct RecoveryReconstructedSourcePin {
     uint32_t bytes = UINT32_MAX;
     std::array<uint8_t,32> sha256{};
+    bool operator==(const RecoveryReconstructedSourcePin& other) const {
+        return bytes==other.bytes && sha256==other.sha256;
+    }
 };
+using RecoveryReconstructedSourcePins =
+    std::array<RecoveryReconstructedSourcePin,kRecoveryReconstructedSourceCount>;
+
+esp_err_t DecodeRecoveryReconstructedSourceHeader(const uint8_t*,size_t bytes,RecoveryJournalDomain,
+    RecoveryReconstructedSourcePins*,uint16_t* observations);
+const char* RecoveryReconstructedSourcePath(RecoveryJournalDomain,size_t index);
 
 esp_err_t VerifyRecoveryReconstructedSourcesOnOwner(const RecoveryJournal&,
     const std::array<RecoveryReconstructedSourcePin,kRecoveryReconstructedSourceCount>&,

@@ -735,7 +735,7 @@ RecoveryInstallPlan MaterialPlan(const Input& candidate,const std::array<uint8_t
     const auto size=[&](uint32_t value) {
         for (unsigned i=0;i<4;++i) data.push_back(uint8_t(value>>(8*i)));
     };
-    add(std::string_view(kRecoveryInstallPlanTag));
+    add(std::string_view(candidate.reconstructed?kRecoveryReconstructedInstallPlanTag:kRecoveryInstallPlanTag));
     data.push_back(static_cast<uint8_t>(accepted.candidate.domain));
     add(accepted.source.capture_id);
     add(accepted.source.mac);
@@ -749,7 +749,9 @@ RecoveryInstallPlan MaterialPlan(const Input& candidate,const std::array<uint8_t
     add(Bytes(64,'a'));
     add(dispositions);
     const bool word=accepted.candidate.domain==RecoveryCandidateDomain::kWord;
-    data.push_back(word?3:2);
+    const size_t journal=candidate.reconstructed?3:2;
+    const size_t checkpoints=candidate.files.size()-journal-1;
+    data.push_back(checkpoints+1);
     const auto target=[&](std::string_view name,RecoveryCandidateRole role,const Bytes& body,const Bytes* prior,
         uint8_t slot=0) {
         data.push_back(name.size());
@@ -762,10 +764,10 @@ RecoveryInstallPlan MaterialPlan(const Input& candidate,const std::array<uint8_t
         size(body.size());
         add(Hash(body));
     };
-    target(word?"wout.v1":"nout.v1",RecoveryCandidateRole::kJournal,candidate.files[2],
+    target(word?"wout.v1":"nout.v1",RecoveryCandidateRole::kJournal,candidate.files[journal],
         &files.at(word?kWordTarget:kTarget));
-    target(word?"wsq.v1":"nses.v1",RecoveryCandidateRole::kCheckpoint,candidate.files[3],nullptr);
-    if (word) target("wsr.v1",RecoveryCandidateRole::kCheckpoint,candidate.files[4],nullptr,1);
+    target(word?"wsq.v1":"nses.v1",RecoveryCandidateRole::kCheckpoint,candidate.files[journal+1],nullptr);
+    if (checkpoints>1) target("wsr.v1",RecoveryCandidateRole::kCheckpoint,candidate.files[journal+2],nullptr,1);
     RecoveryInstallPlan plan;
     plan.bytes=data.size();
     std::copy(data.begin(),data.end(),plan.wire.begin());
@@ -1188,8 +1190,8 @@ void ReconstructedCases(bool note)
                 "physical source index covers all 36 observations across copies");
             RecoveryInstallPlan plan;
             RecoveryInstallEvidence evidence;
-            Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,evidence,Budget())==ESP_ERR_NOT_SUPPORTED,
-                "legacy repair publication refuses the reconstructed wire format");
+            Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,evidence,Budget())!=ESP_OK,
+                "staging alone grants no installation authority");
             auto wrong=accepted;
             wrong.transfer.reconstructed=false;
             Check(RecheckRecoveryCandidateStageOnOwner(wrong,Budget())==ESP_ERR_INVALID_STATE,
@@ -1199,6 +1201,58 @@ void ReconstructedCases(bool note)
         Check(handles.empty(),"all fixed-source and stage handles closed");
     };
     stage(data,ESP_OK);
+    {
+        const auto staged_files=files;
+        files.erase(kRepair);
+        const auto checkpoint=note?"/storage/nses.v1":"/storage/wsq.v1";
+        files.erase(checkpoint);
+        const auto before=files;
+        RecoveryInstallEvidence evidence;
+        RecoveryInstallEvidence incomplete;
+        const size_t records=journal.size()/stride;
+        Check(evidence.BeginSession(0,records)==ESP_OK && incomplete.BeginSession(0,records)==ESP_OK,
+            "pin final reconstructed journal for its evidence rows");
+        constexpr std::string_view tag="WQN-R08-DISPOSITIONS-1";
+        constexpr std::string_view receipt="bbbbbbbb-1111-2222-3333-444444444444";
+        Bytes transcript(tag.begin(),tag.end());
+        transcript.push_back(domain);
+        for (unsigned i=0;i<count;++i) {
+            const auto id=i+2;
+            const uint8_t status=id==3?2:id==6?1:0;
+            const bool ack=id==3;
+            Check(evidence.Append(i,status,ack,ack?receipt:std::string_view{})==ESP_OK,"write authenticated disposition");
+            if (i+1<count) Check(incomplete.Append(i,status,ack,ack?receipt:std::string_view{})==ESP_OK,
+                "write incomplete disposition test");
+            transcript.insert(transcript.end(),{status,uint8_t(ack)});
+            append(transcript,NativeRow(note,id,1));
+            if (ack) transcript.insert(transcript.end(),receipt.begin(),receipt.end());
+        }
+        const auto plan=MaterialPlan(data,Hash(transcript));
+        Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,incomplete,Budget())==ESP_ERR_INVALID_RESPONSE &&
+            files==before,"absent proof row blocks archive publication");
+        files[paths[1]].back()^=1;
+        Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,evidence,Budget())==ESP_ERR_INVALID_CRC &&
+            !files.count(kRepair),"changed backup blocks archive publication");
+        files=before;
+        Check(PreserveRecoveryInstallMaterialOnOwner(plan,accepted,evidence,Budget())==ESP_OK &&
+            files.count(kRepair),"retain reconstructed plan and exact original copies");
+        if (files.count(kRepair)) {
+            const auto retained=files;
+            const size_t archived_backup=10+plan.bytes+data.bytes.size()+before.at(paths[0]).size();
+            files[kRepair].at(archived_backup)^=1;
+            Check(VerifyRetainedRecoveryInstallMaterialOnOwner(plan.sha256,Budget())==ESP_ERR_INVALID_CRC,
+                "damaged archived backup blocks replay");
+            files=retained;
+            Check(AuthorizeRecoveryInstallOnOwner(plan.sha256,Budget())==ESP_OK &&
+                ExecuteRecoveryInstallOnOwner(plan.sha256,RecoveryInstallAction::kPublish,Budget())==ESP_OK &&
+                files.at(paths[0])==journal && files.at(paths[1])==before.at(paths[1]) &&
+                files.at(checkpoint)==data.files[4],"publish reconstructed journal and checkpoint with backup intact");
+            Check(ExecuteRecoveryInstallOnOwner(plan.sha256,RecoveryInstallAction::kRollback,Budget())==ESP_OK &&
+                ExecuteRecoveryInstallOnOwner(plan.sha256,RecoveryInstallAction::kFinish,Budget())==ESP_OK &&
+                files==retained && handles.empty(),"reconstructed rollback restores exact damaged original");
+        }
+        files=staged_files;
+    }
     stage(data,ESP_ERR_INVALID_ARG,false);
     stage(data,ESP_ERR_INVALID_STATE,true,true);
     auto wrong=data;

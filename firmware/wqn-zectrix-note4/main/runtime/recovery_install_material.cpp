@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <new>
 #include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -218,38 +219,81 @@ bool Seek(int fd,off_t offset)
     return lseek(fd,offset,SEEK_SET)==offset;
 }
 
+StorageEvidenceFilePin SourcePin(const RecoveryReconstructedSourcePin& pin)
+{
+    if (pin.bytes==UINT32_MAX) return {pin.sha256,0,StorageEvidenceFilePresence::kAbsent};
+    return {pin.sha256,pin.bytes,StorageEvidenceFilePresence::kPresent};
+}
+
+esp_err_t CopyReconstructedOriginals(RecoveryCandidateDomain domain,const RecoveryReconstructedSourcePins& pins,
+    int destination,const RecoveryCandidateBudget& budget)
+{
+    for (size_t i=1;i<pins.size();++i) {
+        const auto* path=RecoveryReconstructedSourcePath(static_cast<RecoveryJournalDomain>(domain),i);
+        if (!path) return ESP_ERR_INVALID_STATE;
+        const auto error=CopyOriginal({path,SourcePin(pins[i]),0,{}},destination,budget);
+        if (error!=ESP_OK) return error;
+    }
+    return Check(budget);
+}
+
 struct InstallMaterial {
     RecoveryInstallPlanView plan;
+    RecoveryReconstructedSourcePins source_pins{};
+    uint16_t reconstructed_observations=0;
     std::array<off_t,kRecoveryInstallTargets> candidate{};
     std::array<off_t,kRecoveryInstallTargets> original{};
 };
 
 esp_err_t LocateCandidateFiles(int fd,off_t wire_start,const RecoveryInstallPlanView& plan,
-    const RecoveryCandidateBudget& budget,std::array<off_t,kRecoveryInstallTargets>& offsets)
+    const RecoveryCandidateBudget& budget,InstallMaterial& material)
 {
     // The complete wire is pinned. The individual native targets must also
     // agree with its ordered file table before any archived bytes are used.
     uint8_t header[kRecoveryCandidateFileHeaderBytes];
     uint64_t at=kRecoveryCandidateHeaderBytes;
     const uint64_t end=plan.candidate_wire_bytes-kRecoveryCandidateTrailerBytes;
-    for (uint8_t ordinal=0;ordinal<plan.count+2;++ordinal) {
+    const uint8_t journal=plan.reconstructed?3:2;
+    uint8_t magic[4];
+    if (!Seek(fd,wire_start)) return ESP_FAIL;
+    auto status=Read(fd,magic,sizeof(magic),budget);
+    if (status!=ESP_OK) return status;
+    if (std::memcmp(magic,plan.reconstructed?"WQC2":"WQC1",sizeof(magic))!=0)
+        return ESP_ERR_INVALID_RESPONSE;
+    for (uint8_t ordinal=0;ordinal<plan.count+journal;++ordinal) {
         if (at+sizeof(header)>end || !Seek(fd,wire_start+at)) return ESP_ERR_INVALID_SIZE;
         const auto error=Read(fd,header,sizeof(header),budget);
         if (error!=ESP_OK) return error;
-        const uint8_t role=std::min(ordinal+1,4);
-        const uint16_t slot=ordinal<3?0:ordinal-3;
+        const uint8_t role=ordinal==2 && plan.reconstructed ? 5 :
+            ordinal>=journal ? (ordinal==journal?3:4) : ordinal+1;
+        const uint16_t slot=ordinal<=journal?0:ordinal-journal-1;
         if (std::memcmp(header,"WQCF",4)!=0 || Little16(header+4)!=ordinal ||
             header[6]!=role || Little16(header+7)!=slot) return ESP_ERR_INVALID_RESPONSE;
         uint64_t size=0;
         for (unsigned i=0;i<8;++i) size|=uint64_t(header[9+i])<<(8*i);
         at+=sizeof(header);
         if (!size || size>end-at) return ESP_ERR_INVALID_SIZE;
-        if (ordinal>=2) {
-            const auto& target=plan.targets[ordinal-2];
+        if (plan.reconstructed && ordinal==2) {
+            uint8_t source_header[kRecoveryReconstructedSourceHeaderBytes];
+            if (size<sizeof(source_header) || size>kRecoveryReconstructedSourcesMaxBytes)
+                return ESP_ERR_INVALID_SIZE;
+            status=Read(fd,source_header,sizeof(source_header),budget);
+            if (status!=ESP_OK) return status;
+            status=DecodeRecoveryReconstructedSourceHeader(source_header,size,
+                static_cast<RecoveryJournalDomain>(plan.domain),&material.source_pins,
+                &material.reconstructed_observations);
+            if (status!=ESP_OK) return status;
+            const auto primary=SourcePin(material.source_pins.front());
+            const auto& expected=plan.targets.front().original;
+            if (primary.presence!=expected.presence || primary.bytes!=expected.bytes || primary.sha256!=expected.sha256)
+                return ESP_ERR_INVALID_CRC;
+        }
+        if (ordinal>=journal) {
+            const auto& target=plan.targets[ordinal-journal];
             if (size!=target.candidate_bytes ||
                 !std::equal(target.candidate_sha256.begin(),target.candidate_sha256.end(),header+17))
                 return ESP_ERR_INVALID_CRC;
-            offsets[ordinal-2]=wire_start+at;
+            material.candidate[ordinal-journal]=wire_start+at;
         }
         at+=size;
     }
@@ -261,8 +305,9 @@ struct AckPointersDeleter {
 };
 
 esp_err_t VerifyDispositions(int fd,off_t journal_start,off_t proof_start,
-    const RecoveryInstallPlanView& view,const RecoveryCandidateBudget& budget)
+    const InstallMaterial& material,const RecoveryCandidateBudget& budget)
 {
+    const auto& view=material.plan;
     const uint8_t sessions=view.count-1;
     uint8_t head[2+2*kRecoveryCandidateReviewSessions];
     const size_t head_bytes=2+2*sessions;
@@ -282,8 +327,9 @@ esp_err_t VerifyDispositions(int fd,off_t journal_start,off_t proof_start,
     const auto domain=word?RecoveryJournalDomain::kWord:RecoveryJournalDomain::kNote;
     const size_t stride=word?kRecoveryWordRecordBytes:kRecoveryNoteRecordBytes;
     const size_t candidate_size=view.targets[0].candidate_bytes;
-    if (candidate_size%stride || candidate_size/stride<=records ||
-        candidate_size/stride>kRecoveryJournalMaxRecords) return ESP_ERR_INVALID_SIZE;
+    if (candidate_size%stride || candidate_size/stride>kRecoveryJournalMaxRecords ||
+        (view.reconstructed ? candidate_size/stride!=records : candidate_size/stride<=records))
+        return ESP_ERR_INVALID_SIZE;
     const size_t suffix=candidate_size/stride-records;
     RecoveryJournal journal;
     if ((error=journal.Begin(domain,records))!=ESP_OK) return error;
@@ -297,13 +343,28 @@ esp_err_t VerifyDispositions(int fd,off_t journal_start,off_t proof_start,
     const auto* first=journal.source_observation(0);
     if (!first || suffix>journal.summary().pending || !Seek(fd,proof_start+head_bytes))
         return ESP_ERR_INVALID_RESPONSE;
+    if (view.reconstructed && (rows!=journal.source_observation_count() ||
+        rows!=material.reconstructed_observations ||
+        journal.summary().pending+journal.summary().acknowledged+journal.summary().suspended!=rows ||
+        journal.summary().acknowledgements!=journal.summary().acknowledged ||
+        journal.summary().suspensions!=journal.summary().suspended)) return ESP_ERR_INVALID_RESPONSE;
     std::bitset<kRecoveryJournalMaxRecords> pending,seen;
     for (size_t i=0;i<journal.summary().pending;++i)
         pending.set(journal.record(RecoveryJournalGroup::kPending,i)-first);
-    std::unique_ptr<const RecoveryJournalRecord*[],AckPointersDeleter> approved(
-        static_cast<const RecoveryJournalRecord**>(heap_caps_malloc(
+    using FactBits=std::bitset<kRecoveryJournalMaxRecords>;
+    std::unique_ptr<FactBits,decltype(&heap_caps_free)> acknowledged(nullptr,heap_caps_free);
+    std::unique_ptr<const RecoveryJournalRecord*[],AckPointersDeleter> approved;
+    if (view.reconstructed) {
+        auto* memory=heap_caps_malloc(sizeof(FactBits),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+        if (!memory) return ESP_ERR_NO_MEM;
+        acknowledged.reset(new(memory) FactBits{});
+        for (size_t i=0;i<journal.summary().acknowledged;++i)
+            acknowledged->set(journal.record(RecoveryJournalGroup::kAcknowledged,i)-first);
+    } else {
+        approved.reset(static_cast<const RecoveryJournalRecord**>(heap_caps_malloc(
             suffix*sizeof(RecoveryJournalRecord*),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)));
-    if (!approved) return ESP_ERR_NO_MEM;
+        if (!approved) return ESP_ERR_NO_MEM;
+    }
     size_t acks=0;
     Hash aggregate;
     constexpr uint8_t batch[]="WQN-R08-DISPOSITIONS-BATCH-1";
@@ -331,7 +392,10 @@ esp_err_t VerifyDispositions(int fd,off_t journal_start,off_t proof_start,
             const auto* item=journal.source_observation(decision.fact_index);
             seen.set(decision.fact_index);
             previous=decision.fact_index;
-            if (decision.append_ack) {
+            if (view.reconstructed) {
+                if (decision.append_ack!=acknowledged->test(decision.fact_index) ||
+                    (pending.test(decision.fact_index) && decision.state!=0)) return ESP_ERR_INVALID_RESPONSE;
+            } else if (decision.append_ack) {
                 if (acks>=suffix || !pending.test(decision.fact_index)) return ESP_ERR_INVALID_RESPONSE;
                 approved[acks++]=item;
             }
@@ -347,6 +411,7 @@ esp_err_t VerifyDispositions(int fd,off_t journal_start,off_t proof_start,
     }
     if (sessions>1 && mbedtls_sha256_finish(&aggregate.context,digest.data())!=0) return ESP_FAIL;
     if (digest!=view.dispositions_sha256) return ESP_ERR_INVALID_CRC;
+    if (view.reconstructed) return Check(budget);
     if (acks!=suffix || !Seek(fd,journal_start+size_t(records)*stride)) return ESP_ERR_INVALID_RESPONSE;
     auto* const begin=approved.get();
     auto* const end=begin+acks;
@@ -412,10 +477,18 @@ esp_err_t ReadBundle(const char* path,const std::array<uint8_t,32>& plan_sha256,
         if (pin.presence==StorageEvidenceFilePresence::kPresent &&
             (error=Section(file.fd,pin.bytes,pin.sha256,budget))!=ESP_OK) return error;
     }
-    error=LocateCandidateFiles(file.fd,wire_start,view,budget,material.candidate);
+    error=LocateCandidateFiles(file.fd,wire_start,view,budget,material);
     if (error!=ESP_OK) return error;
     if (!Seek(file.fd,proof_start)) return ESP_FAIL;
-    return VerifyDispositions(file.fd,material.candidate[0],proof_start,view,budget);
+    if (view.reconstructed) {
+        for (size_t i=1;i<material.source_pins.size();++i) {
+            const auto pin=SourcePin(material.source_pins[i]);
+            if (pin.presence==StorageEvidenceFilePresence::kPresent &&
+                (error=Section(file.fd,pin.bytes,pin.sha256,budget))!=ESP_OK) return error;
+            proof_start+=pin.bytes;
+        }
+    }
+    return VerifyDispositions(file.fd,material.candidate[0],proof_start,material,budget);
 }
 
 esp_err_t ReadBundle(const char* path,const std::array<uint8_t,32>& plan_sha256,
@@ -532,6 +605,8 @@ esp_err_t LoadPendingInstall(const std::array<uint8_t,32>& plan_sha256,const Sto
         return ESP_ERR_INVALID_STATE;
     }
     if ((error=ReadBundle(kBundle,plan_sha256,budget,bundle,material))!=ESP_OK) return error;
+    if (material.plan.reconstructed &&
+        (error=CopyReconstructedOriginals(material.plan.domain,material.source_pins,-1,budget))!=ESP_OK) return error;
     if (!pending) {
         intent.status.targets=material.plan.count;
         return VerifyTargets(material.plan,{StorageRepairPhase::kAuthorized,material.plan.count,0,0},budget);
@@ -611,9 +686,12 @@ esp_err_t DecodeRecoveryInstallPlan(const RecoveryInstallPlan& plan,RecoveryInst
     Reader input(plan.wire.data(),plan.bytes);
     std::array<char,sizeof(kRecoveryInstallPlanTag)-1> tag;
     uint8_t domain;
-    if (!input.Take(tag) || std::string_view(tag.data(),tag.size())!=kRecoveryInstallPlanTag ||
-        !input.Byte(domain) || (domain!=1 && domain!=2)) return ESP_ERR_INVALID_RESPONSE;
+    if (!input.Take(tag) || !input.Byte(domain) || (domain!=1 && domain!=2))
+        return ESP_ERR_INVALID_RESPONSE;
+    const std::string_view plan_tag(tag.data(),tag.size());
     RecoveryInstallPlanView view;
+    view.reconstructed=plan_tag==kRecoveryReconstructedInstallPlanTag;
+    if (!view.reconstructed && plan_tag!=kRecoveryInstallPlanTag) return ESP_ERR_INVALID_RESPONSE;
     view.domain=static_cast<RecoveryCandidateDomain>(domain);
     std::array<uint8_t,32> originals;
     std::array<char,64> context;
@@ -657,7 +735,6 @@ esp_err_t DecodeRecoveryInstallPlan(const RecoveryInstallPlan& plan,RecoveryInst
 esp_err_t PreserveRecoveryInstallMaterialOnOwner(const RecoveryInstallPlan& plan,
     const RecoveryCandidateStage& stage,const RecoveryInstallEvidence& proof,const RecoveryCandidateBudget& budget)
 {
-    if (stage.transfer.reconstructed) return ESP_ERR_NOT_SUPPORTED;
     auto error=Admit(budget);
     if (error!=ESP_OK) return error;
     StorageRecoverySnapshot snapshot;
@@ -669,7 +746,8 @@ esp_err_t PreserveRecoveryInstallMaterialOnOwner(const RecoveryInstallPlan& plan
     error=DecodeRecoveryInstallPlan(plan,&view);
     if (error!=ESP_OK) return error;
     if (!proof.Complete(view.count-1)) return ESP_ERR_INVALID_STATE;
-    if (!stage.staged || stage.source.capture_id!=view.source.capture_id || stage.source.mac!=view.source.mac ||
+    if (!stage.staged || stage.transfer.reconstructed!=view.reconstructed ||
+        stage.source.capture_id!=view.source.capture_id || stage.source.mac!=view.source.mac ||
         stage.source.firmware_elf_sha256!=view.source.firmware_elf_sha256 ||
         stage.source_manifest_sha256!=view.source_manifest_sha256 ||
         stage.candidate.manifest_sha256!=view.candidate_manifest_sha256 || stage.candidate.domain!=view.domain ||
@@ -681,10 +759,14 @@ esp_err_t PreserveRecoveryInstallMaterialOnOwner(const RecoveryInstallPlan& plan
     const size_t proof_bytes=proof.size()*kRecoveryInstallEvidenceRowBytes;
     uint64_t bytes=sizeof(kBundleTag)+2+plan.bytes+view.candidate_wire_bytes+proof_head_bytes+proof_bytes;
     for (uint8_t i=0;i<view.count;++i) bytes+=view.targets[i].original.bytes;
+    if (view.reconstructed) {
+        for (size_t i=1;i<stage.source_pins.size();++i) bytes+=SourcePin(stage.source_pins[i]).bytes;
+    }
     error=ReadBundle(kBundle,plan.sha256,budget);
     if (error==ESP_OK) {
         for (uint8_t i=0;i<view.count;++i)
             if ((error=CopyOriginal(view.targets[i],-1,budget))!=ESP_OK) return error;
+        if (view.reconstructed) return CopyReconstructedOriginals(view.domain,stage.source_pins,-1,budget);
         return Check(budget);
     }
     if (error!=ESP_ERR_NOT_FOUND) return error;
@@ -715,6 +797,8 @@ esp_err_t PreserveRecoveryInstallMaterialOnOwner(const RecoveryInstallPlan& plan
     if (error!=ESP_OK) return error;
     for (uint8_t i=0;i<view.count;++i)
         if ((error=CopyOriginal(view.targets[i],fd,budget))!=ESP_OK) return error;
+    if (view.reconstructed &&
+        (error=CopyReconstructedOriginals(view.domain,stage.source_pins,fd,budget))!=ESP_OK) return error;
     uint8_t proof_head[2+2*kRecoveryCandidateReviewSessions];
     Put16(proof_head,proof.source_records());
     for (uint8_t i=0;i<view.count-1;++i) Put16(proof_head+2+2*i,proof.count(i));
@@ -757,6 +841,8 @@ esp_err_t AuthorizeRecoveryInstallOnOwner(const std::array<uint8_t,32>& plan_sha
     File bundle;
     InstallMaterial material;
     if ((error=ReadBundle(kBundle,plan_sha256,budget,bundle,material))!=ESP_OK) return error;
+    if (material.plan.reconstructed &&
+        (error=CopyReconstructedOriginals(material.plan.domain,material.source_pins,-1,budget))!=ESP_OK) return error;
     StorageRepairIntent next;
     next.status={StorageRepairPhase::kAuthorized,material.plan.count,0,0};
     next.repair_id=material.plan.source.capture_id;

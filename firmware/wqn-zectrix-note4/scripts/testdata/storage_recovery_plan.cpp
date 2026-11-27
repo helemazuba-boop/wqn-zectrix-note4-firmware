@@ -127,6 +127,12 @@ int main(int argc, char** argv)
                 pin.role==Role::kPrimary&&pin.offset==200&&pin.sequence==3&&
                 std::string_view(pin.request_id.data())=="request-original-03"?0:2;
         }
+        if (argv[2][0]=='C') {
+            return received.reconstructed && received.sessions==1 && received.damaged.count==0 &&
+                received.candidate_manifest_sha256[0]==0xcc &&
+                result.kind==RecoveryVerificationKind::kNote && result.mode==0 &&
+                result.session.bytes==7 && result.journal.sha256[0]==0 ? 0 : 2;
+        }
         if (argv[2][0]=='M') {
             return received.sessions==2 && received.candidate_manifest_sha256[0]==0xcc &&
                 received.Session(0).mode==5 && received.Session(1).mode==0 &&

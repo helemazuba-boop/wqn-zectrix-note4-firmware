@@ -47,8 +47,8 @@ MUTATIONS = {
         "(round.admitted.fingerprint!=batch.fingerprints[i] && false)",
     ),
     "skip-batch-ack-coverage": (
-        "combined.candidate_acknowledgements!=total_acks || seen>source_observations",
-        "seen>source_observations",
+        "combined.candidate_acknowledgements!=total_acks ||",
+        "false ||",
     ),
     "skip-source-recheck": (
         "round.rechecked.fingerprint!=round.admitted.fingerprint",

@@ -52,6 +52,7 @@ struct StorageRecoveryVerificationPlan {
     std::array<uint8_t,32> candidate_manifest_sha256{};
     runtime::RecoveryDamagedJournalSelection damaged;
     uint8_t sessions = 0;
+    bool reconstructed = false;
 
     const RecoveryVerificationSession& Session(uint8_t index) const {
         return index==0 ? static_cast<const RecoveryVerificationSession&>(first) : remaining[index-1];
@@ -96,6 +97,7 @@ struct StorageRecoveryVerificationResult {
     esp_err_t candidate_metadata_error = ESP_ERR_NOT_FOUND;
     uint16_t candidate_acknowledgements = 0;
     bool candidate_reviewed = false;
+    bool reconstructed = false;
     uint8_t damaged_observations = 0;
     uint8_t verified_sessions = 0;
     uint64_t server_next_sequence = 0;

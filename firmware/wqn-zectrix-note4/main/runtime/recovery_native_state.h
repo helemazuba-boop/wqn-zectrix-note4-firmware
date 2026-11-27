@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/recovery_journal_source.h"
+#include "runtime/recovery_candidate_stage.h"
 #include "runtime/recovery_word_context.h"
 #include "runtime/recovery_material_policy.h"
 #include "runtime/recovery_content_binding.h"
@@ -19,6 +20,8 @@ struct RecoveryNativeStateRequest {
     // proof remains unset. The selection must remain owned by the caller.
     const RecoveryDamagedJournalSelection* damaged=nullptr;
     std::array<char,37> damaged_session_id{};
+    const RecoveryCandidateStage* reconstructed=nullptr;
+    uint16_t checkpoint_slot=0;
 };
 // Fixed context allocated in checked PSRAM, never on the owner task's stack.
 // Models and original journal observations are owned; no borrowed input views.
@@ -30,6 +33,10 @@ struct RecoveryNativeState {
     RecoveryJournalSourceProof journal_source;
     bool damaged_selection=false;
     std::array<uint8_t,32> damaged_fingerprint{};
+    std::array<uint8_t,32> reconstructed_wire_sha256{};
+    RecoveryCandidateFile reconstructed_journal{},reconstructed_checkpoint{};
+    esp_err_t reconstructed_checkpoint_error=ESP_ERR_NOT_FOUND;
+    std::bitset<kRecoveryJournalMaxRecords> reconstructed_pending, reconstructed_acked;
     StorageRecoveryDomainContext context, rechecked_context;
     RecoveryWordContext word_context, rechecked_word_context;
     RecoveryJournal journal;

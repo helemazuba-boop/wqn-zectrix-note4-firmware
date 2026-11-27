@@ -4,6 +4,8 @@
 #include <cstring>
 #include "esp_heap_caps.h"
 #include "runtime/recovery_session_source.h"
+#include "note_store.h"
+#include "word_study_store.h"
 
 namespace wqn::runtime {
 namespace {
@@ -11,6 +13,31 @@ uint32_t U32(const uint8_t* bytes)
 {
     return uint32_t(bytes[0]) | uint32_t(bytes[1])<<8 | uint32_t(bytes[2])<<16 | uint32_t(bytes[3])<<24;
 }
+}
+
+esp_err_t DecodeRecoveryReconstructedSourceHeader(const uint8_t* raw,size_t bytes,RecoveryJournalDomain domain,
+    RecoveryReconstructedSourcePins* pins,uint16_t* observations)
+{
+    if (!raw || !pins || !observations || bytes<kRecoveryReconstructedSourceHeaderBytes)
+        return ESP_ERR_INVALID_ARG;
+    if (std::memcmp(raw,"WQDS1",5)!=0 || raw[5]!=static_cast<uint8_t>(domain))
+        return ESP_ERR_INVALID_RESPONSE;
+    const auto count=uint16_t(raw[6]|uint16_t(raw[7])<<8);
+    if (!count || count>kRecoveryJournalMaxRecords ||
+        bytes!=kRecoveryReconstructedSourceHeaderBytes+count*kRecoveryReconstructedLocationBytes)
+        return ESP_ERR_INVALID_SIZE;
+    raw+=8;
+    for (auto& pin:*pins) {
+        pin.bytes=U32(raw);
+        std::copy_n(raw+4,pin.sha256.size(),pin.sha256.begin());
+        raw+=36;
+        const bool absent=pin.bytes==UINT32_MAX;
+        const bool hashed=std::any_of(pin.sha256.begin(),pin.sha256.end(),[](uint8_t b){return b!=0;});
+        if (absent==hashed || (!absent && pin.bytes>kRecoveryCandidateMaxFileBytes))
+            return ESP_ERR_INVALID_RESPONSE;
+    }
+    *observations=count;
+    return ESP_OK;
 }
 
 void RecoveryReconstructedCandidateReader::Free::operator()(uint8_t* p) const
@@ -35,6 +62,15 @@ esp_err_t RecoveryReconstructedCandidateReader::Begin(const RecoveryCandidateFil
     role_=file.role;
     used_=0;
     bytes_=file.bytes;
+    selected_checkpoint_=role_==RecoveryCandidateRole::kCheckpoint && file.checkpoint==checkpoint_;
+    if (selected_checkpoint_) {
+        const size_t maximum=domain_==RecoveryJournalDomain::kWord ?
+            RetainedWordSessionMaxBytes():RetainedNoteSessionMaxBytes();
+        if (!bytes_ || bytes_>maximum) return ESP_ERR_INVALID_SIZE;
+        checkpoint_file_=file;
+        checkpoint_wire_.reset(static_cast<uint8_t*>(heap_caps_malloc(bytes_,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)));
+        return checkpoint_wire_?ESP_OK:ESP_ERR_NO_MEM;
+    }
     if (role_==RecoveryCandidateRole::kSources) {
         if (bytes_<kRecoveryReconstructedSourceHeaderBytes+kRecoveryReconstructedLocationBytes ||
             bytes_>kRecoveryReconstructedSourcesMaxBytes) return ESP_ERR_INVALID_SIZE;
@@ -42,6 +78,7 @@ esp_err_t RecoveryReconstructedCandidateReader::Begin(const RecoveryCandidateFil
         if (!source_wire_) return ESP_ERR_NO_MEM;
     } else if (role_==RecoveryCandidateRole::kJournal) {
         if (!count_) return ESP_ERR_INVALID_STATE;
+        journal_file_=file;
         const size_t stride=domain_==RecoveryJournalDomain::kWord?kRecoveryWordRecordBytes:kRecoveryNoteRecordBytes;
         if (bytes_%stride || bytes_/stride<count_ || bytes_/stride>kRecoveryJournalMaxRecords)
             return ESP_ERR_INVALID_SIZE;
@@ -78,7 +115,11 @@ esp_err_t RecoveryReconstructedCandidateReader::FeedRecord()
 
 esp_err_t RecoveryReconstructedCandidateReader::Data(const uint8_t* bytes,size_t count)
 {
-    if (role_==RecoveryCandidateRole::kSources) {
+    if (selected_checkpoint_) {
+        if (count>bytes_-used_) return ESP_ERR_INVALID_SIZE;
+        std::memcpy(checkpoint_wire_.get()+used_,bytes,count);
+        used_+=count;
+    } else if (role_==RecoveryCandidateRole::kSources) {
         if (count>bytes_-used_) return ESP_ERR_INVALID_SIZE;
         std::memcpy(source_wire_.get()+used_,bytes,count);
         used_+=count;
@@ -101,21 +142,11 @@ esp_err_t RecoveryReconstructedCandidateReader::Data(const uint8_t* bytes,size_t
 
 esp_err_t RecoveryReconstructedCandidateReader::End()
 {
+    if (selected_checkpoint_) return used_==bytes_?ESP_OK:ESP_ERR_INVALID_SIZE;
     if (role_==RecoveryCandidateRole::kSources) {
-        const auto* raw=source_wire_.get();
-        if (used_!=bytes_ || std::memcmp(raw,"WQDS1",5)!=0 || raw[5]!=static_cast<uint8_t>(domain_))
-            return ESP_ERR_INVALID_RESPONSE;
-        const auto count=uint16_t(raw[6]|uint16_t(raw[7])<<8);
-        if (!count || count>kRecoveryJournalMaxRecords ||
-            bytes_!=kRecoveryReconstructedSourceHeaderBytes+count*kRecoveryReconstructedLocationBytes)
-            return ESP_ERR_INVALID_SIZE;
-        raw+=8;
-        for (auto& pin:pins_) {
-            pin.bytes=U32(raw);
-            std::copy_n(raw+4,pin.sha256.size(),pin.sha256.begin());
-            raw+=36;
-        }
-        count_=count;
+        if (used_!=bytes_) return ESP_ERR_INVALID_SIZE;
+        const auto error=DecodeRecoveryReconstructedSourceHeader(source_wire_.get(),bytes_,domain_,&pins_,&count_);
+        if (error!=ESP_OK) return error;
     } else if (role_==RecoveryCandidateRole::kJournal) {
         if (used_ || count_!=observations_read_) return ESP_ERR_INVALID_SIZE;
         const auto error=journal_.Finish();
@@ -131,7 +162,8 @@ esp_err_t RecoveryReconstructedCandidateReader::End()
 
 esp_err_t RecoveryReconstructedCandidateReader::Seal()
 {
-    if (!complete_journal_) return ESP_ERR_INVALID_STATE;
+    if (!complete_journal_ || (checkpoint_!=UINT16_MAX && !checkpoint_wire_))
+        return ESP_ERR_INVALID_STATE;
     return VerifyRecoveryReconstructedSourcesOnOwner(journal_,pins_,
         source_wire_.get()+kRecoveryReconstructedSourceHeaderBytes,count_,
         {budget_.deadline_us,budget_.cancelled,budget_.context});

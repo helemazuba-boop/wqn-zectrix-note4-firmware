@@ -145,7 +145,7 @@ public:
         plan_ = plan;
         plan_index_ = 0;
         if (error_==ESP_OK && (plan_.sessions==0 || plan_.sessions>wqn::runtime::kRecoveryCandidateReviewSessions ||
-            (plan_.sessions>1 && !plan_.review_candidate_journal))) error_=ESP_ERR_INVALID_STATE;
+            ((plan_.sessions>1 || plan_.reconstructed) && !plan_.review_candidate_journal))) error_=ESP_ERR_INVALID_STATE;
         plan_id_ = error_ == ESP_OK ? id : 0;
         SetPage(plan_id_ ? Page::kReviewPlan : Page::kPlanError);
         return true;

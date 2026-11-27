@@ -12,6 +12,7 @@ struct StorageRecoveryPlanSessionSummary {
 struct StorageRecoveryPlanSummary : StorageRecoveryPlanSessionSummary {
     runtime::RecoveryJournalCopyRole journal_role = runtime::RecoveryJournalCopyRole::kPrimary;
     bool review_candidate_journal = false;
+    bool reconstructed = false;
     uint8_t damaged_observations = 0;
     uint8_t sessions = 1;
     std::array<StorageRecoveryPlanSessionSummary,runtime::kRecoveryCandidateReviewSessions-1> remaining{};

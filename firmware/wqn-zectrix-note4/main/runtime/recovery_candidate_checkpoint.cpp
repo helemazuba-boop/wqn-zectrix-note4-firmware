@@ -110,4 +110,45 @@ esp_err_t ReviewRecoveryCandidateCheckpoint(const RecoveryNativeState& source,
     if (status==ESP_OK) *output=staged;
     return status;
 }
+esp_err_t ReviewReconstructedRecoveryCheckpoint(const RecoveryNativeState& source,
+    const uint8_t* bytes,size_t size,const RecoveryJournalReplayBudget& budget,RecoveryCandidateCheckpointProof* output)
+{
+    if (!bytes || !size || !output) return ESP_ERR_INVALID_ARG;
+    auto error=Check(budget);
+    if (error!=ESP_OK) return error;
+    if (!source.journal.complete() || !source.replay.native_replay_complete ||
+        !source.replay.all_groups_covered) return ESP_ERR_INVALID_STATE;
+    RecoveryCandidateCheckpointProof proof;
+    if (source.domain==RecoveryJournalDomain::kWord) {
+        if (!source.word || !source.checkpoint_word_source) return ESP_ERR_INVALID_STATE;
+        const BoundedWordSession* expected=source.word.get();
+        BoundedWordSessionOwner bounded;
+        if (source.descriptor_binding.descriptor_bound) {
+            if (!source.descriptor || !source.word_traversal.traversal_complete) return ESP_ERR_INVALID_STATE;
+            RecoveryDescriptorBindingProof binding;
+            error=BindRecoveryWordDescriptor(*source.checkpoint_word_source,*source.descriptor,budget,&bounded,&binding);
+            if (error!=ESP_OK) return error;
+            RecoveryWordWindow window;
+            if (!bounded || !binding.descriptor_bound ||
+                !ResolveRecoveryWordWindow(source.descriptor_binding.window_first,
+                    source.checkpoint_word_source->remote.items.size(),expected->remote.items.size(),
+                    expected->position,&window) || !StoreRecoveryWordWindow(*expected,window,bounded.get()))
+                return ESP_ERR_INVALID_STATE;
+            expected=bounded.get();
+            proof.relocated=window.relocated;
+        }
+        error=MatchBoundedRetainedWordSessionBytes(bytes,size,*expected);
+        proof.position=expected->position;
+        proof.next_sequence=expected->remote.next_sequence;
+    } else if (source.domain==RecoveryJournalDomain::kNote) {
+        if (!source.note || !source.checkpoint_note_source) return ESP_ERR_INVALID_STATE;
+        error=MatchBoundedRetainedNoteSessionBytes(bytes,size,*source.note);
+        proof.position=source.note->position;
+        proof.next_sequence=source.note->remote.next_sequence;
+    } else {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (error==ESP_OK && (error=Check(budget))==ESP_OK) *output=proof;
+    return error;
+}
 } // namespace wqn::runtime

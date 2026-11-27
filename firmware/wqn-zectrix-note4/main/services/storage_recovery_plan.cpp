@@ -237,11 +237,12 @@ esp_err_t ReceiveStorageRecoveryPlanOnOwner(const StorageRecoveryExportResult& e
                 ++output->damaged.count;
                 continue;
             }
-            if (role=='B') {
+            if (role=='B'||role=='R') {
                 if (announced!=0 || output->sessions!=0 || line.size()!=66 || line[1]!=' ' ||
-                    line[0]<'2' || line[0]>'0'+runtime::kRecoveryCandidateReviewSessions)
+                    line[0]<(role=='R'?'1':'2') || line[0]>'0'+runtime::kRecoveryCandidateReviewSessions)
                     return ESP_ERR_INVALID_RESPONSE;
                 announced=static_cast<uint8_t>(line[0]-'0');
+                output->reconstructed=role=='R';
                 for (size_t i=0;i<output->candidate_manifest_sha256.size();++i) {
                     const int high=Nibble(line[2+i*2]),low=Nibble(line[3+i*2]);
                     if (high<0 || low<0) return ESP_ERR_INVALID_RESPONSE;
@@ -263,11 +264,11 @@ esp_err_t ReceiveStorageRecoveryPlanOnOwner(const StorageRecoveryExportResult& e
                 line.remove_prefix(3);
             }
             StorageRecoveryVerificationRequest request;
-            if (!Decode(line,&request,damaged)) return ESP_ERR_INVALID_RESPONSE;
+            if (!Decode(line,&request,damaged||output->reconstructed)) return ESP_ERR_INVALID_RESPONSE;
             if(damaged&&(exported.outbox_inspection_error!=ESP_OK||
                 !exported.outbox[request.kind==RecoveryVerificationKind::kNote?1:0].damaged_frames_scanned))
                 return ESP_ERR_INVALID_STATE;
-            if (announced!=0 && request.kind==RecoveryVerificationKind::kNote) return ESP_ERR_INVALID_RESPONSE;
+            if (announced!=0 && request.kind==RecoveryVerificationKind::kNote && (!output->reconstructed||announced!=1)) return ESP_ERR_INVALID_RESPONSE;
             request.capture_id=exported.capture_id;
             request.manifest_sha256=exported.manifest_sha256;
             if (!output->Add(request)) return ESP_ERR_INVALID_RESPONSE;
