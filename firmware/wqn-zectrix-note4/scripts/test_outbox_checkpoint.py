@@ -352,7 +352,7 @@ def main():
             'allow-window-mismatch':("return held('checkpoint_ordinal_outside_candidate_window')", "positions = [0]"),
             'trust-legacy-nvs':("'authoritative_nvs': False", "'authoritative_nvs': True"),
             'allow-descriptor-unsupported-backup':("if known_corruption is not None and parsed['native_error'] not in known_corruption:", "if False and known_corruption is not None and parsed['native_error'] not in known_corruption:"),
-            'ignore-descriptor-config':("'include', 'optional_count', 'progress_revision', 'start_index'", "'include', 'start_index'"),
+            'ignore-descriptor-config':("'optional_count',\n             'progress_revision', ", ""),
             'admit-descriptor-shuffle':("if descriptor['mode'] == 5:", "if False:"),
         }[args.mutation]
         if body.count(old)!=1: raise ValueError('checkpoint mutation boundary drift')
