@@ -22,7 +22,11 @@ MUTATIONS={
  'ignore-close':('source','if(!file.Close())return fail(ESP_FAIL);','(void)file.Close();',1),
  'allow-future-backup':('journal','if(Number(p+4,2)>1)return ESP_ERR_INVALID_STATE;','/* wrong: a future format can masquerade as corrupt */',1),
  'ignore-owner':('source','if(!services::IsStorageServiceTask())return fail(ESP_ERR_INVALID_STATE);','if(false&&!services::IsStorageServiceTask())return fail(ESP_ERR_INVALID_STATE);',1),
- 'allow-source-reentry':('source','if(g_reading.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;','if(false&&g_reading.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;',1),
+ 'allow-source-reentry':('source',
+     'if(g_reading.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;\n'
+     '    Release release;const auto retained=request;',
+     'if(false&&g_reading.test_and_set(std::memory_order_acquire))return ESP_ERR_INVALID_STATE;\n'
+     '    Release release;const auto retained=request;',1),
  'allow-capacity-backup':('source','if(decode==ESP_ERR_INVALID_SIZE&&summary.pending+summary.suspended>live_capacity)','if(false&&decode==ESP_ERR_INVALID_SIZE&&summary.pending+summary.suspended>live_capacity)',1),
  'ignore-suspended-capacity':('source','summary.pending+summary.suspended>live_capacity','summary.pending>live_capacity',1),
  'skip-interrupted':('source','if(!Corrupt(observed))return fail(e==ESP_OK?ESP_ERR_INVALID_STATE:e);',
