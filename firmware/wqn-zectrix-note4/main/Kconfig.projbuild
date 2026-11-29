@@ -304,4 +304,13 @@ menu "WQN firmware"
             so release builds keep it n (RELEASE_CHECKLIST.md asserts the
             recorded sdkconfig has it unset).
 
+    config WQN_GRAY16_TEST_ENABLE
+        bool "Enable the Gray16 Animation Test"
+        depends on WQN_DEV_MENU_ENABLE && WQN_EPD_LOCAL_PARTIAL_ENABLE
+        default n
+        help
+            Add a developer-only SSD2683 waveform comparison. Each confirmation
+            runs one bounded experiment with the vendor waveform parameters.
+            Local external-waveform behavior requires bench validation.
+
 endmenu
