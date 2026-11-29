@@ -452,6 +452,28 @@ static RefreshSchedule ReduceSettingsButtonEvent(const wqn::ButtonEvent& event, 
         return RefreshSchedule::kNone;
     }
 
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+    if (settings.dialog == wqn::SettingsDialog::kGray16Test) {
+        if (event.button == wqn::ButtonId::kConfirm) {
+            if (long_press) {
+                CancelGray16Test();
+                settings.dialog = wqn::SettingsDialog::kNone;
+                return RefreshSchedule::kCommit;
+            }
+            if (short_press) RequestGray16Test(settings.gray16_test_mode);
+        } else if (move_press &&
+                   (event.button == wqn::ButtonId::kUp || event.button == wqn::ButtonId::kDownPower)) {
+            CancelGray16Test();
+            const size_t count = wqn::kGray16TestModeNames.size();
+            const size_t current = static_cast<size_t>(settings.gray16_test_mode);
+            const size_t step = event.button == wqn::ButtonId::kUp ? count - 1 : 1;
+            settings.gray16_test_mode = static_cast<wqn::Gray16TestMode>((current + step) % count);
+            return RefreshSchedule::kCommit;
+        }
+        return RefreshSchedule::kNone;
+    }
+#endif
+
     // [dev-diag] kBattery/kStorage/kDevInfo/kDevErrors/kSleepDiag share the
     // read-only dialog contract: confirm (short or long) closes; up/down do
     // nothing. kDevSync is deliberately NOT in this list -- see its own block
@@ -618,6 +640,12 @@ static RefreshSchedule ReduceSettingsButtonEvent(const wqn::ButtonEvent& event, 
                 wqn::runtime::RequestSleepDiagnosticsDump();
                 OpenSettingsDialog(state, wqn::SettingsDialog::kSleepDiag);
                 return RefreshSchedule::kConfig;
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+            case wqn::kDevRowGray16Test:
+                settings.gray16_test_mode = wqn::Gray16TestMode::kFullFive;
+                state->settings.dialog = wqn::SettingsDialog::kGray16Test;
+                return RefreshSchedule::kCommit;
+#endif
             default:
                 return RefreshSchedule::kNone;
         }

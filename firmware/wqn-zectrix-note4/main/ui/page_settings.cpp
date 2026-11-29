@@ -205,7 +205,13 @@ void DrawSettingsMenu(const wqn::UiFrame& frame)
 #endif
         "恢复出厂", "关机"};
     static_assert(sizeof(root_titles) / sizeof(root_titles[0]) == wqn::kSettingsItemCount);
-    const char* dev_titles[] = {"构建与运行信息", "同步诊断", "错误记录", "电量原始", "存储详情", "睡眠诊断"};
+    const char* dev_titles[] = {
+        "构建与运行信息", "同步诊断", "错误记录", "电量原始", "存储详情", "睡眠诊断",
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+        "Gray16 Animation Test",
+#endif
+    };
+    static_assert(sizeof(dev_titles) / sizeof(dev_titles[0]) == wqn::kDevItemCount);
     const size_t count = dev ? wqn::kDevItemCount : wqn::kSettingsItemCount;
     const size_t selected = std::min(dev ? s.dev_selected : s.selected, count - 1);
     SettingsText(kSettingsDetailX, kSettingsHeaderTextBaseline, dev ? "设置 / 开发者" : frame.paired ? "设备设置 · 已配对" : "设备设置 · 待配对", 16, 280);
@@ -225,7 +231,7 @@ void DrawSettingsMenu(const wqn::UiFrame& frame)
         std::snprintf(number, sizeof(number), "%02u", static_cast<unsigned>(index + 1));
         if (index == selected) FillRect(kSettingsListX, y + 7, 22, 22, true);
         SettingsText(kSettingsListX + 4, y + 23, number, 12, 18, false, index != selected);
-        SettingsText(kSettingsTextX, y + 25, dev ? dev_titles[index] : root_titles[index], 20, 190);
+        SettingsText(kSettingsTextX, y + 25, dev ? dev_titles[index] : root_titles[index], 20, dev ? 300 : 190);
         if (!dev) {
             std::string value;
             switch (index) {
@@ -263,6 +269,23 @@ void DrawSettingsDetail(const wqn::UiFrame& frame)
     const auto& d = s.diagnostics;
     using Dialog = wqn::SettingsDialog;
     switch (s.dialog) {
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+        case Dialog::kGray16Test:
+            SettingsText(16, 30, "Gray16 Animation Test", 24, 368);
+            SettingsText(16, 54, wqn::kGray16TestModeNames[static_cast<size_t>(s.gray16_test_mode)], 16, 368);
+            SettingsText(16, 76, "Up / Down: Mode   OK: Run   Hold OK: Back", 12, 368);
+            SettingsText(150, 116, "ABCD 0123", 16, 100);
+            SettingsText(24, 143, "Outside 01", 16, 110);
+            SettingsText(270, 143, "Outside 02", 16, 110);
+            SettingsText(156, 191, "Outside 03", 16, 110);
+            DrawRect(wqn::kGray16TestX - 1, wqn::kGray16TestY - 1,
+                     wqn::kGray16TestWidth + 2, wqn::kGray16TestHeight + 2);
+            FillRect(22, 224, 36, 20, true);
+            DrawRect(64, 224, 36, 20);
+            FillRect(300, 224, 36, 20, true);
+            DrawRect(342, 224, 36, 20);
+            break;
+#endif
         case Dialog::kAutoSync:
             SettingsHeading(frame, "设置 / 学习", "自动同步间隔", "选择自动获取学习内容的频率");
             for (size_t i = 0; i < kAutoSyncOptionsCount; ++i)

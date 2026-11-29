@@ -75,6 +75,10 @@ TickType_t TicksUntil(TickType_t now, TickType_t due);
 RefreshSchedule StrongerSchedule(RefreshSchedule a, RefreshSchedule b);
 DisplayRecoveryStatus CopyDisplayRecoveryStatus();
 bool RequestDisplayRecovery(int64_t input_at_ms);
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+void RequestGray16Test(wqn::Gray16TestMode mode);
+void CancelGray16Test();
+#endif
 
 // ---- Shared types -----------------------------------------------------------
 

@@ -171,6 +171,104 @@ using wqn::display::WaveformRequirement;
 
 DisplayRecoveryPolicy g_display_recovery;
 
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+struct Gray16TestRequest {
+    uint32_t run_id = 0;
+    DisplayRevision base_revision = wqn::display::kInvalidDisplayRevision;
+    wqn::Gray16TestMode mode = wqn::Gray16TestMode::kFullFive;
+    int64_t deadline_us = 0;
+    bool cancelled = false;
+};
+
+constexpr int64_t kGray16TestBudgetUs = 30 * 1000 * 1000;
+// Protected by g_refresh_mutex. The slot remains occupied until the owner
+// finishes, so repeated Confirm presses never accumulate more work.
+Gray16TestRequest g_gray16_test_request;
+uint32_t g_gray16_test_run_id = 0;
+bool g_gray16_test_base_presented = false;
+wqn::Gray16TestMode g_gray16_test_base_mode = wqn::Gray16TestMode::kFullFive;
+
+bool Gray16TestBaseCurrentLocked(const Gray16TestRequest& request)
+{
+    return !request.cancelled && g_gray16_test_base_presented &&
+           request.base_revision == g_last_presented_revision &&
+           !g_refresh_pending && !g_refresh_busy && !g_secondary.pending;
+}
+
+bool Gray16TestMayContinue()
+{
+    xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+    const auto& request = g_gray16_test_request;
+    const bool current = Gray16TestBaseCurrentLocked(request) &&
+                         esp_timer_get_time() < request.deadline_us;
+    xSemaphoreGive(g_refresh_mutex);
+    return current;
+}
+
+bool Gray16TestPending()
+{
+    xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+    const bool pending = g_gray16_test_request.run_id != 0;
+    xSemaphoreGive(g_refresh_mutex);
+    return pending;
+}
+
+bool RunPendingGray16Test(bool sleep_prepared, std::string* displayed_signature)
+{
+    xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+    const auto request = g_gray16_test_request;
+    const bool admitted = request.run_id != 0 && !sleep_prepared &&
+                          Gray16TestBaseCurrentLocked(request);
+    xSemaphoreGive(g_refresh_mutex);
+    if (request.run_id == 0) return false;
+
+    esp_err_t result = ESP_ERR_NOT_FINISHED;
+    if (admitted) {
+        auto lease = wqn::runtime::SleepLease::TryAcquire(
+            wqn::runtime::SleepBlocker::kDisplay, "gray16-test", __FILE__, __LINE__);
+        if (lease && Gray16TestMayContinue()) {
+#if CONFIG_ESP_TASK_WDT_EN
+            const bool wdt_subscribed = esp_task_wdt_add(xTaskGetCurrentTaskHandle()) == ESP_OK;
+#endif
+            // The driver leaves the base pixels in RAM, but the physical
+            // image and its mono mirror no longer match after an experiment.
+            displayed_signature->clear();
+            wqn::NoteEpdActivity();
+            result = wqn::RunGray16Test(request.mode, request.run_id, Gray16TestMayContinue);
+            xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+            const bool restore = result != ESP_OK && Gray16TestBaseCurrentLocked(g_gray16_test_request);
+            xSemaphoreGive(g_refresh_mutex);
+            if (restore) {
+                const int64_t start_us = esp_timer_get_time();
+                const esp_err_t recovery = wqn::RefreshEpdFull(false, true);
+                ESP_LOGI(kTag, "gray16_test run=%lu recovery_us=%lld result=%s",
+                         static_cast<unsigned long>(request.run_id),
+                         static_cast<long long>(esp_timer_get_time() - start_us),
+                         esp_err_to_name(recovery));
+                if (recovery != ESP_OK) {
+                    xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+                    g_gray16_test_base_presented = false;
+                    g_display_recovery.Failed(esp_timer_get_time() / 1000);
+                    xSemaphoreGive(g_refresh_mutex);
+                }
+            }
+#if CONFIG_ESP_TASK_WDT_EN
+            if (wdt_subscribed) esp_task_wdt_delete(xTaskGetCurrentTaskHandle());
+#endif
+            wqn::NoteEpdActivity();
+        }
+    }
+    xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+    g_gray16_test_request = {};
+    xSemaphoreGive(g_refresh_mutex);
+    ESP_LOGI(kTag, "gray16_test run=%lu base_revision=%llu terminal=%s",
+             static_cast<unsigned long>(request.run_id),
+             static_cast<unsigned long long>(request.base_revision), esp_err_to_name(result));
+    return true;
+}
+
+#endif  // CONFIG_WQN_GRAY16_TEST_ENABLE
+
 void MaybeReleaseDisplayLeaseLocked()
 {
     if (!g_refresh_busy && !g_refresh_pending && !g_secondary.pending &&
@@ -325,6 +423,34 @@ RefreshSchedule EffectiveSchedule(RefreshSchedule latest_schedule, const Display
 }
 
 }  // namespace
+
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+void RequestGray16Test(wqn::Gray16TestMode mode)
+{
+    xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+    const bool ready = g_gray16_test_request.run_id == 0 &&
+                       g_gray16_test_base_mode == mode &&
+                       Gray16TestBaseCurrentLocked({0, g_last_presented_revision});
+    if (ready) {
+        if (++g_gray16_test_run_id == 0) ++g_gray16_test_run_id;
+        g_gray16_test_request = {g_gray16_test_run_id, g_last_presented_revision,
+                                 mode, esp_timer_get_time() + kGray16TestBudgetUs};
+    }
+    xSemaphoreGive(g_refresh_mutex);
+    if (ready) {
+        xTaskNotifyGive(g_refresh_task);
+    } else {
+        ESP_LOGI(kTag, "gray16_test request ignored: wait for the test card or the active run");
+    }
+}
+
+void CancelGray16Test()
+{
+    xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+    g_gray16_test_request.cancelled = true;
+    xSemaphoreGive(g_refresh_mutex);
+}
+#endif  // CONFIG_WQN_GRAY16_TEST_ENABLE
 
 // ---- Frame signature (used to dedup) ---------------------------------------
 
@@ -864,6 +990,13 @@ std::string FrameSignature(const wqn::UiFrame& frame)
         const auto& s = frame.settings;
         const auto& d = s.diagnostics;
         signature.append("|settings:");
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+        if (s.dialog == wqn::SettingsDialog::kGray16Test) {
+            signature.append("gray16-test|");
+            signature.append(std::to_string(static_cast<unsigned>(s.gray16_test_mode)));
+            return signature;
+        }
+#endif
         // Length-prefix every text field so SSIDs, titles and errors containing
         // separators cannot collide with a different visible field sequence.
         const auto text = [&signature](const std::string& value) {
@@ -1234,6 +1367,9 @@ void WaitForEpdFrameOrIdleMaintenance(EpdIdleSchedule* idle)
                 idle->retry_not_before_ms = esp_timer_get_time() / 1000 + kMaintenanceRetryMs;
             }
         }
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+        if (Gray16TestPending()) return;
+#endif
         ulTaskNotifyTake(pdTRUE, EpdIdleWaitTicks(*idle));
     }
 }
@@ -1266,6 +1402,9 @@ void EpdRefreshTask(void*)
     EpdIdleSchedule idle_schedule;
     while (true) {
         WaitForEpdFrameOrIdleMaintenance(&idle_schedule);
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+        if (RunPendingGray16Test(idle_schedule.sleep_prepared, &displayed_signature)) continue;
+#endif
 
         // Critical section: copy only the signature (24 bytes SSO); the frame is const-reffed
         // outside the lock (because g_consumer_index.store is inside the lock, the frame is
@@ -1357,6 +1496,12 @@ void EpdRefreshTask(void*)
             else g_display_recovery.Failed(esp_timer_get_time() / 1000);
         }
         const auto recovery_status = g_display_recovery.status();
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+        g_gray16_test_base_presented = render_result == ESP_OK &&
+            frame.screen == wqn::UiScreen::kSettings && !frame.navigation.visible &&
+            frame.settings.dialog == wqn::SettingsDialog::kGray16Test;
+        if (g_gray16_test_base_presented) g_gray16_test_base_mode = frame.settings.gray16_test_mode;
+#endif
         if (render_result == ESP_OK) {
             g_last_presented_revision = local_intent.revision;
             terminal_result.status = wqn::display::DisplayStatus::kPresented;

@@ -8,6 +8,9 @@
 #include <vector>
 
 #include "sdkconfig.h"
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+#include "display/gray16_test.h"
+#endif
 #include "ui/navigation_model.h"
 #include "ui/home_model.h"
 #include "todo_list_model.h"
@@ -240,7 +243,12 @@ constexpr size_t kSettingsRowPowerOff = 10;
 // selection-following window. kDevRowBatteryRaw and
 // kDevRowStorage carry the two detail dialogs that used to sit on the root
 // list; the flag gates only the root entry row, not these constants.
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+constexpr size_t kDevRowGray16Test = 6;
+constexpr size_t kDevItemCount = 7;
+#else
 constexpr size_t kDevItemCount = 6;
+#endif
 constexpr size_t kDevRowDevInfo = 0;
 constexpr size_t kDevRowDevSync = 1;
 constexpr size_t kDevRowDevErrors = 2;
@@ -281,6 +289,9 @@ enum class SettingsDialog {
     kBatterySummary,
     kPairing,
     kProvisioningResult,
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+    kGray16Test,
+#endif
 };
 
 // [dev-diag] One formatted error-log line for the Dev error dialog, built at
@@ -358,6 +369,9 @@ struct SettingsAppState {
     // a deep-sleep wake or a fresh state reload never lands in the dev list.
     SettingsView view = SettingsView::kRoot;
     size_t dev_selected = 0;
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+    Gray16TestMode gray16_test_mode = Gray16TestMode::kFullFive;
+#endif
     size_t wifi_action_selected = 0;
     // A single diagnostic Confirm waits out the driver's double-click window.
     // Transient interaction state, never persisted or restored across sleep.
