@@ -15,6 +15,9 @@
 #include "ui/assets/about_logo.h"
 #include "ui/provision_qr.h"
 #include "font_zectrix.h"
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+#include "display/gray16_test.h"
+#endif
 
 using esp_err_t = int;
 constexpr int ESP_OK = 0, ESP_FAIL = 1, ESP_ERR_NO_MEM = 2;
@@ -186,6 +189,13 @@ void UpdateSettingsDiagnostics(wqn::UiState*) { ++reads; }
 void RebuildNoteWordDeckRows(wqn::UiState*) {}
 void BuildHomeSummary(wqn::UiState*) {}
 bool AnyLocalPersistPending(const wqn::UiState&);
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+int gray_test_requests = 0;
+int gray_test_cancels = 0;
+wqn::Gray16TestMode requested_gray_mode{};
+void RequestGray16Test(wqn::Gray16TestMode mode) { ++gray_test_requests; requested_gray_mode = mode; }
+void CancelGray16Test() { ++gray_test_cancels; }
+#endif
 bool pack_busy=false;
 bool IsWordPackCloudBusy() { return pack_busy; }
 }  // namespace device_ui_internal
@@ -290,6 +300,34 @@ int main(int argc,char** argv) {
     f.settings.view=wqn::SettingsView::kDev;
     for(size_t i=0;i<wqn::kDevItemCount;++i){f.settings.dev_selected=i;CHECK(RenderSettingsToEpd(f,RefreshSchedule::kSelection)==ESP_OK);}
     CHECK(has_text("睡眠诊断"));save_frame(directory,"dev-menu");f.settings.view=wqn::SettingsView::kRoot;
+#endif
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+    CHECK(has_text("Gray16 Animation Test"));
+    auto lab = f;
+    lab.settings.dialog = Dialog::kGray16Test;
+    CHECK(RenderSettingsToEpd(lab, RefreshSchedule::kCommit) == ESP_OK);
+    CHECK(has_text("Gray16 Animation Test") && has_text("Full Gray16"));
+    CHECK(has_text("Outside 01") && has_text("Outside 02") && has_text("Outside 03"));
+    for (int y = wqn::kGray16TestY; y < wqn::kGray16TestY + wqn::kGray16TestHeight; ++y) {
+        const auto row = pixels.begin() + y * 400 + wqn::kGray16TestX;
+        CHECK(std::all_of(row, row + wqn::kGray16TestWidth, [](auto p) { return p == 0; }));
+    }
+    const auto lab_signature = SettingsSignature(lab);
+    lab.settings.diagnostics.uptime_label = "changed";
+    CHECK(SettingsSignature(lab) == lab_signature);
+    lab.settings.gray16_test_mode = wqn::Gray16TestMode::kLocalSingle;
+    CHECK(SettingsSignature(lab) != lab_signature);
+    wqn::UiState lab_state{};
+    lab_state.settings.view = wqn::SettingsView::kDev;
+    lab_state.settings.dev_selected = wqn::kDevRowGray16Test;
+    event(lab_state, Button::kConfirm, Event::kShortPress);
+    CHECK(lab_state.settings.dialog == Dialog::kGray16Test && gray_test_requests == 0);
+    event(lab_state, Button::kUp, Event::kShortPress);
+    CHECK(lab_state.settings.gray16_test_mode == wqn::Gray16TestMode::kMonoDither);
+    event(lab_state, Button::kConfirm, Event::kShortPress);
+    CHECK(gray_test_requests == 1 && requested_gray_mode == wqn::Gray16TestMode::kMonoDither);
+    event(lab_state, Button::kConfirm, Event::kLongPress);
+    CHECK(lab_state.settings.dialog == Dialog::kNone && gray_test_cancels == 2);
 #endif
     const std::array<std::pair<Dialog,const char*>,17> pages={{{Dialog::kWifiManage,"wifi"},{Dialog::kAutoSync,"auto"},{Dialog::kVolume,"volume"},{Dialog::kImageRendering,"image"},{Dialog::kAiFollow,"follow"},{Dialog::kDefaultWordDeck,"deck"},{Dialog::kAbout,"about"},{Dialog::kPairing,"pairing"},{Dialog::kBatterySummary,"battery"},{Dialog::kBattery,"battery-raw"},{Dialog::kStorage,"storage"},{Dialog::kDevInfo,"dev"},{Dialog::kDevSync,"sync"},{Dialog::kDevErrors,"errors"},{Dialog::kSleepDiag,"sleep"},{Dialog::kFactoryReset,"reset"},{Dialog::kPowerOff,"power"}}};
     f.settings.word_deck_options={{"","全部词库"},{"a","高中英语必修第一册"},{"b","大学英语四级核心词汇"},{"c","考研英语高频词汇"},{"d","学术阅读与专业词汇长标题示例词库（完整名称超过一行）"},{"e","日常交流词汇"},{"f","阅读中遇到的生词"}};
@@ -600,5 +638,5 @@ int main(int argc,char** argv) {
     CHECK(SettingsSignature(network_frame)!=signature_before);
     network_frame.settings=s;network_frame.settings.notice.clear();network_frame.settings.dialog=Dialog::kWifiManage;
     RenderSettingsToEpd(network_frame,RefreshSchedule::kConfig);CHECK(has_text("连接主 WiFi")&&has_text("连接备用 WiFi")&&has_text("已连接"));save_frame(directory,"wifi-switch");
-    std::printf("Settings dev=%d: %d checks PASS; production input/ACK/signature/native pixels, host ports only\n",CONFIG_WQN_DEV_MENU_ENABLE,checks);
+    std::printf("Settings dev=%d gray16_test=%d: %d checks PASS; production input/ACK/signature/native pixels, host ports only\n",CONFIG_WQN_DEV_MENU_ENABLE,CONFIG_WQN_GRAY16_TEST_ENABLE,checks);
 }
