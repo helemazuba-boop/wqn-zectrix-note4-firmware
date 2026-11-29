@@ -2382,8 +2382,8 @@ esp_err_t RunGray16TestLut(Gray16TestMode mode, bool (*may_continue)(), Gray16Te
         LogGray16TestStage(trace, start_us, result);
         ESP_RETURN_ON_ERROR(result, kTag, "gray16 test OTP base");
     } else {
-        // The preceding full mono baseline has cut the rail. Preserve its
-        // physical white window while restoring GPIO/SPI and resetting the IC.
+        // Preserve the optical background from the preceding phase while
+        // restoring GPIO/SPI and resetting the controller.
         PowerOnEpd();
     }
 
@@ -2419,6 +2419,36 @@ esp_err_t RunGray16TestLut(Gray16TestMode mode, bool (*may_continue)(), Gray16Te
     return InitPanelSequence();
 }
 
+esp_err_t RunGray16TestOtpWindow(bool to_white, bool (*may_continue)())
+{
+    ESP_RETURN_ON_ERROR(EnsurePanelReadyForWrite(false), kTag, "gray16 test OTP init");
+    ESP_RETURN_ON_ERROR(PreparePanelForLocalPartialWrite(), kTag, "gray16 test OTP prelude");
+    ESP_RETURN_ON_ERROR(WaitPanelStatusReady(1, kPanelStatusProbeTimeoutMs), kTag,
+                        "gray16 test OTP status");
+    if (!may_continue()) return ESP_ERR_NOT_FINISHED;
+    ESP_RETURN_ON_ERROR(SetPartialWindow(kGray16TestWindow), kTag, "gray16 test OTP window");
+    ESP_RETURN_ON_ERROR(SendCommand(0x10), kTag, "gray16 test OTP RAM write");
+    ESP_RETURN_ON_ERROR(WaitBusyTimeout(kPartialCommandBusyTimeoutMs), kTag,
+                        "gray16 test OTP RAM ready");
+
+    // In OTP mode 01 drives black to white and 10 drives white to black.
+    // For gray-to-white, 01 is the input under test. The mono old-frame
+    // mirror stays invalid. The fourth tile is always white-to-white (11).
+    constexpr size_t row_bytes = kGray16TestWidth / 4;
+    uint8_t row[row_bytes];
+    std::memset(row, to_white ? 0x55 : 0xaa, sizeof(row));
+    for (int y = 0; y < kGray16TestHeight; ++y) {
+        if (y == kGray16TestHeight / 2) {
+            std::memset(row + row_bytes / 2, 0xff, row_bytes / 2);
+        }
+        ESP_RETURN_ON_ERROR(WriteBytes(row, sizeof(row)), kTag, "gray16 test OTP pixels");
+    }
+    if (!may_continue()) return ESP_ERR_NOT_FINISHED;
+    ESP_RETURN_ON_ERROR(TriggerDisplayUpdate(true, true), kTag, "gray16 test OTP refresh");
+    ++g_partial_refreshes_since_full;
+    return TurnGrayInternalPowerOff();
+}
+
 esp_err_t RunGray16TestDither()
 {
     constexpr uint8_t bayer[4][4] = {
@@ -2444,14 +2474,18 @@ esp_err_t RunGray16TestDither()
 
 }  // namespace
 
-esp_err_t RunGray16Test(Gray16TestMode mode, uint32_t run_id, bool (*may_continue)())
+esp_err_t RunGray16Test(Gray16TestMode mode, uint32_t run_id,
+                       bool (*may_continue)(), Gray16TestStep step)
 {
     ESP_RETURN_ON_FALSE(g_epd_owner_task && xTaskGetCurrentTaskHandle() == g_epd_owner_task,
                         ESP_ERR_INVALID_STATE, kTag, "gray16 test requires the EPD owner");
     EpdFrameTransaction transaction;
     ESP_RETURN_ON_FALSE(transaction.locked(), ESP_ERR_NO_MEM, kTag, "gray16 test transaction");
+    const bool baseline = step == Gray16TestStep::kBaselineAndPaint;
     ESP_RETURN_ON_FALSE(g_framebuffer && may_continue &&
-                        static_cast<size_t>(mode) < kGray16TestModeNames.size(),
+                        static_cast<size_t>(mode) < kGray16TestModeNames.size() &&
+                        (baseline || (IsGray16WhiteResetMode(mode) &&
+                         (step == Gray16TestStep::kPaint || step == Gray16TestStep::kResetWhite))),
                         ESP_ERR_INVALID_ARG, kTag, "gray16 test arguments");
     if (!may_continue()) return ESP_ERR_NOT_FINISHED;
 
@@ -2459,26 +2493,40 @@ esp_err_t RunGray16Test(Gray16TestMode mode, uint32_t run_id, bool (*may_continu
     Gray16TestTrace trace{run_id};
     trace.may_continue = may_continue;
     g_gray16_test_trace = &trace;
-    ESP_LOGI(kTag, "gray16_test run=%lu mode=%s window=%d,%d,%d,%d rail=%d booster=%d mono_sync=%d",
+    ESP_LOGI(kTag, "gray16_test run=%lu mode=%s window=%d,%d,%d,%d rail=%d booster=%d mono_sync=%d step=%s",
              static_cast<unsigned long>(run_id), kGray16TestModeNames[static_cast<size_t>(mode)],
              kGray16TestX, kGray16TestY, kGray16TestWidth, kGray16TestHeight,
-             g_epd_rail_powered, g_epd_booster_on, g_previous_framebuffer_synced);
+             g_epd_rail_powered, g_epd_booster_on, g_previous_framebuffer_synced,
+             Gray16TestStepName(step));
 
-    // Force a real baseline even for a retrigger with identical desired pixels.
+    // Invalidate mono synchronization throughout the experiment. A new series
+    // also forces a physical baseline even when the card's pixels match.
     g_previous_framebuffer_synced = false;
     g_rtc_last_frame_crc_valid = false;
-    esp_err_t result = RefreshEpdFull(false, true);
-    LogGray16TestStage(trace, start_us, result);
+    esp_err_t result = ESP_OK;
+    if (baseline) {
+        result = RefreshEpdFull(false, true);
+        LogGray16TestStage(trace, start_us, result);
+    }
     if (result == ESP_OK && !may_continue()) result = ESP_ERR_NOT_FINISHED;
     if (result == ESP_OK) {
-        if (mode == Gray16TestMode::kMonoDither) {
+        const bool reset_white = step == Gray16TestStep::kResetWhite;
+        if (reset_white || mode == Gray16TestMode::kMonoWhiteReset) {
+            trace.stage = reset_white ? "otp-local-white" : "otp-local-black";
+            const int64_t otp_start = esp_timer_get_time();
+            result = RunGray16TestOtpWindow(reset_white, may_continue);
+            LogGray16TestStage(trace, otp_start, result);
+            if (result == ESP_OK) PowerOffEpd();
+        } else if (mode == Gray16TestMode::kMonoDither) {
             trace.stage = "mono-window";
             const int64_t dither_start = esp_timer_get_time();
             result = RunGray16TestDither();
             LogGray16TestStage(trace, dither_start, result);
             if (result == ESP_OK) result = TryPowerOffEpd(0);
         } else {
-            result = RunGray16TestLut(mode, may_continue, trace);
+            const Gray16TestMode lut_mode = mode == Gray16TestMode::kLocalWhiteReset
+                ? Gray16TestMode::kLocalSingle : mode;
+            result = RunGray16TestLut(lut_mode, may_continue, trace);
             if (result == ESP_OK) PowerOffEpd();
         }
     }

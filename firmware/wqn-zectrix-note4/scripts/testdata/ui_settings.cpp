@@ -317,15 +317,18 @@ int main(int argc,char** argv) {
     CHECK(SettingsSignature(lab) == lab_signature);
     lab.settings.gray16_test_mode = wqn::Gray16TestMode::kLocalSingle;
     CHECK(SettingsSignature(lab) != lab_signature);
+    lab.settings.gray16_test_mode = wqn::Gray16TestMode::kLocalWhiteReset;
+    CHECK(RenderSettingsToEpd(lab, RefreshSchedule::kCommit) == ESP_OK);
+    CHECK(has_text("Local White Reset") && has_text("OK: Paint, then another OK: Reset white"));
     wqn::UiState lab_state{};
     lab_state.settings.view = wqn::SettingsView::kDev;
     lab_state.settings.dev_selected = wqn::kDevRowGray16Test;
     event(lab_state, Button::kConfirm, Event::kShortPress);
     CHECK(lab_state.settings.dialog == Dialog::kGray16Test && gray_test_requests == 0);
     event(lab_state, Button::kUp, Event::kShortPress);
-    CHECK(lab_state.settings.gray16_test_mode == wqn::Gray16TestMode::kMonoDither);
+    CHECK(lab_state.settings.gray16_test_mode == wqn::Gray16TestMode::kLocalWhiteReset);
     event(lab_state, Button::kConfirm, Event::kShortPress);
-    CHECK(gray_test_requests == 1 && requested_gray_mode == wqn::Gray16TestMode::kMonoDither);
+    CHECK(gray_test_requests == 1 && requested_gray_mode == wqn::Gray16TestMode::kLocalWhiteReset);
     event(lab_state, Button::kConfirm, Event::kLongPress);
     CHECK(lab_state.settings.dialog == Dialog::kNone && gray_test_cancels == 2);
 #endif

@@ -14,11 +14,35 @@ enum class Gray16TestMode : uint8_t {
     kFullHold,
     kLocalSingle,
     kMonoDither,
+    kMonoWhiteReset,
+    kLocalWhiteReset,
 };
+
+enum class Gray16TestStep : uint8_t {
+    kBaselineAndPaint,
+    kPaint,
+    kResetWhite,
+};
+
+constexpr bool IsGray16WhiteResetMode(Gray16TestMode mode)
+{
+    return mode == Gray16TestMode::kMonoWhiteReset || mode == Gray16TestMode::kLocalWhiteReset;
+}
+
+constexpr const char* Gray16TestStepName(Gray16TestStep step)
+{
+    switch (step) {
+        case Gray16TestStep::kBaselineAndPaint: return "baseline-and-paint";
+        case Gray16TestStep::kPaint: return "paint";
+        case Gray16TestStep::kResetWhite: return "reset-white";
+    }
+    return "unknown";
+}
 
 inline constexpr std::array kGray16TestModeNames{
     "Full Gray16", "Full Single Pass", "Full RAM / Hold Outside",
     "Local Single Pass", "Monochrome Dither",
+    "Mono White Reset Control", "Local White Reset",
 };
 
 inline constexpr int kGray16TestX = 184;
@@ -36,6 +60,6 @@ constexpr size_t Gray16TestTile(int x, int y)
 // The caller owns the panel and its display sleep lease. The current mono
 // framebuffer contains the presented test card with a white test window.
 esp_err_t RunGray16Test(Gray16TestMode mode, uint32_t run_id,
-                       bool (*may_continue)());
+                       bool (*may_continue)(), Gray16TestStep step = Gray16TestStep::kBaselineAndPaint);
 
 }  // namespace wqn

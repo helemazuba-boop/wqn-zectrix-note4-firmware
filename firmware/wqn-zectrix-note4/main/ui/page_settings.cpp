@@ -274,6 +274,9 @@ void DrawSettingsDetail(const wqn::UiFrame& frame)
             SettingsText(16, 30, "Gray16 Animation Test", 24, 368);
             SettingsText(16, 54, wqn::kGray16TestModeNames[static_cast<size_t>(s.gray16_test_mode)], 16, 368);
             SettingsText(16, 76, "Up / Down: Mode   OK: Run   Hold OK: Back", 12, 368);
+            if (wqn::IsGray16WhiteResetMode(s.gray16_test_mode)) {
+                SettingsText(16, 94, "OK: Paint, then another OK: Reset white", 12, 368);
+            }
             SettingsText(150, 116, "ABCD 0123", 16, 100);
             SettingsText(24, 143, "Outside 01", 16, 110);
             SettingsText(270, 143, "Outside 02", 16, 110);

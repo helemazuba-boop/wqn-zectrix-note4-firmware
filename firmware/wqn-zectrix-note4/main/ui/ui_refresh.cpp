@@ -194,6 +194,19 @@ struct Gray16TestRecoveryTrace {
 };
 Gray16TestRecoveryTrace g_gray16_test_recovery;
 
+struct Gray16WhiteResetSeries {
+    uint32_t id = 0;
+    DisplayRevision base_revision = wqn::display::kInvalidDisplayRevision;
+    wqn::Gray16TestStep step = wqn::Gray16TestStep::kBaselineAndPaint;
+    unsigned cycle = 1;
+    int64_t deadline_us = 0;
+};
+constexpr int64_t kGray16WhiteResetSeriesBudgetUs = 60 * 1000 * 1000;
+constexpr unsigned kGray16WhiteResetCycles = 3;
+
+// A continuation is valid only while the owner retains the same optical card.
+Gray16WhiteResetSeries g_gray16_white_reset_series;
+
 bool Gray16TestBaseCurrentLocked(const Gray16TestRequest& request)
 {
     return request.cancelled_at_us < 0 && g_gray16_test_base_presented &&
@@ -253,6 +266,19 @@ bool RunPendingGray16Test(bool sleep_prepared, std::string* displayed_signature)
     const auto request = g_gray16_test_request;
     const char* reason = sleep_prepared ? "sleep-prepared" : Gray16TestStopReasonLocked(request);
     const bool admitted = request.run_id != 0 && reason == nullptr;
+    Gray16WhiteResetSeries series;
+    if (admitted && wqn::IsGray16WhiteResetMode(request.mode)) {
+        const int64_t now_us = esp_timer_get_time();
+        const auto& pending = g_gray16_white_reset_series;
+        if (pending.id != 0 && pending.base_revision == request.base_revision &&
+            now_us < pending.deadline_us) {
+            series = pending;
+        } else {
+            series = {request.run_id, request.base_revision, wqn::Gray16TestStep::kBaselineAndPaint,
+                      1, now_us + kGray16WhiteResetSeriesBudgetUs};
+        }
+        g_gray16_test_request.deadline_us = std::min(request.deadline_us, series.deadline_us);
+    }
     xSemaphoreGive(g_refresh_mutex);
     if (request.run_id == 0) return false;
 
@@ -272,7 +298,13 @@ bool RunPendingGray16Test(bool sleep_prepared, std::string* displayed_signature)
             // image and its mono mirror no longer match after an experiment.
             displayed_signature->clear();
             wqn::NoteEpdActivity();
-            result = wqn::RunGray16Test(request.mode, request.run_id, Gray16TestMayContinue);
+            if (series.id != 0) {
+                ESP_LOGI(kTag, "gray16_test run=%lu series=%lu cycle=%u step=%s",
+                         static_cast<unsigned long>(request.run_id),
+                         static_cast<unsigned long>(series.id), series.cycle,
+                         wqn::Gray16TestStepName(series.step));
+            }
+            result = wqn::RunGray16Test(request.mode, request.run_id, Gray16TestMayContinue, series.step);
             xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
             const bool restore = result != ESP_OK && Gray16TestBaseCurrentLocked(g_gray16_test_request);
             xSemaphoreGive(g_refresh_mutex);
@@ -296,7 +328,27 @@ bool RunPendingGray16Test(bool sleep_prepared, std::string* displayed_signature)
     xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
     if (!reason) reason = Gray16TestStopReasonLocked(g_gray16_test_request);
     g_gray16_test_request = {};
+    g_gray16_white_reset_series = {};
+    if (result == ESP_OK && !reason && series.id != 0) {
+        if (series.step != wqn::Gray16TestStep::kResetWhite) {
+            g_gray16_white_reset_series = series;
+            g_gray16_white_reset_series.step = wqn::Gray16TestStep::kResetWhite;
+        } else if (request.mode == wqn::Gray16TestMode::kLocalWhiteReset &&
+                   series.cycle < kGray16WhiteResetCycles) {
+            g_gray16_white_reset_series = series;
+            g_gray16_white_reset_series.step = wqn::Gray16TestStep::kPaint;
+            ++g_gray16_white_reset_series.cycle;
+        }
+    }
+    const auto continuation = g_gray16_white_reset_series;
     xSemaphoreGive(g_refresh_mutex);
+    if (series.id != 0) {
+        ESP_LOGI(kTag, "gray16_test run=%lu series=%lu next=%s next_cycle=%u",
+                 static_cast<unsigned long>(request.run_id),
+                 static_cast<unsigned long>(series.id),
+                 continuation.id != 0 ? wqn::Gray16TestStepName(continuation.step) : "new-baseline",
+                 continuation.cycle);
+    }
     if (!reason) reason = result == ESP_OK ? "completed" : "driver-error";
     ESP_LOGI(kTag, "gray16_test run=%lu base_revision=%llu terminal=%s reason=%s",
              static_cast<unsigned long>(request.run_id),
@@ -484,6 +536,7 @@ void RequestGray16Test(wqn::Gray16TestMode mode)
 void CancelGray16Test()
 {
     xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+    g_gray16_white_reset_series = {};
     const int64_t now_us = esp_timer_get_time();
     if (g_gray16_test_request.run_id != 0 && g_gray16_test_request.cancelled_at_us < 0) {
         g_gray16_test_request.cancelled_at_us = now_us;
@@ -1397,6 +1450,13 @@ void WaitForEpdFrameOrIdleMaintenance(EpdIdleSchedule* idle)
         // the bounded retry alive rather than park a still-powered panel.
         bool prepared = false;
         if (wqn::ServiceDisplaySleepPrepCommand(&prepared)) {
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+            if (prepared) {
+                xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+                g_gray16_white_reset_series = {};
+                xSemaphoreGive(g_refresh_mutex);
+            }
+#endif
             idle->sleep_prepared = prepared;
             idle->retry_generation = wqn::GetEpdActivityGeneration();
             idle->retry_not_before_ms = esp_timer_get_time() / 1000 + kMaintenanceRetryMs;
@@ -1466,6 +1526,9 @@ void EpdRefreshTask(void*)
         schedule = g_refresh_schedule;
         local_sig = g_pending_signatures[consume_idx];
         local_intent = g_pending_intents[consume_idx];
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+        g_gray16_white_reset_series = {};
+#endif
         g_refresh_pending = false;
         g_refresh_schedule = RefreshSchedule::kNone;
         g_refresh_due_tick = 0;

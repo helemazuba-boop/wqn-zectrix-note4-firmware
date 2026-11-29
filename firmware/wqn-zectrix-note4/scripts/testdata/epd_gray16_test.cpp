@@ -21,7 +21,9 @@ constexpr esp_err_t ESP_ERR_NO_MEM = 5;
 template <typename... Args>
 void Log(const char*, Args...) {}
 #define ESP_LOGI(tag, ...) Log(__VA_ARGS__)
+#define ESP_LOGW(tag, ...) Log(__VA_ARGS__)
 #define CONFIG_ESP_TASK_WDT_EN 0
+#define CONFIG_WQN_GRAY16_TEST_ENABLE 1
 
 int64_t now_us = 0;
 int64_t esp_timer_get_time() { return now_us; }
@@ -38,8 +40,11 @@ struct EpdWaveformScope { ~EpdWaveformScope() {} };
 @@TRACE_TYPE@@
 constexpr int kEpdWidth = 400, kEpdHeight = 300;
 constexpr int kCommandBusyTimeoutMs = 5000, kBusyTimeoutMs = 8000, kPartialCommandBusyTimeoutMs = 1500;
+constexpr int kPartialRefreshBusyTimeoutMs = 2500, kPanelStatusProbeTimeoutMs = 800;
 bool g_epd_powered, g_epd_booster_on;
 bool g_epd_rail_powered = false;
+bool g_hot_refresh_ok = false;
+int64_t g_last_epd_refresh_us = 0;
 bool g_previous_framebuffer_synced = false;
 bool g_rtc_last_frame_crc_valid = false;
 int g_epd_owner_task = 1;
@@ -70,8 +75,9 @@ int uxTaskGetStackHighWaterMark(void*) { return 1; }
 void PowerOffEpd(bool send_deep_sleep = true)
 {
     if (!send_deep_sleep) ++hard_power_offs;
-    g_epd_rail_powered = false;
+    g_epd_rail_powered = g_epd_powered = g_epd_booster_on = g_hot_refresh_ok = false;
 }
+void DropEpdHotState(bool, bool) { g_epd_powered = g_epd_booster_on = g_hot_refresh_ok = false; }
 esp_err_t TryPowerOffEpd(int) { PowerOffEpd(); return ESP_OK; }
 esp_err_t RefreshEpdFull(bool local, bool full)
 {
@@ -122,14 +128,22 @@ esp_err_t WriteBytes(const uint8_t* data, size_t size)
 }
 bool ReadEpdPixel(int x, int y) { return x < 8 && y == 0; }
 esp_err_t InitPanelSequence() { return ESP_OK; }
+esp_err_t EnsurePanelReadyForWrite(bool hot_reuse) { assert(!hot_reuse); return ESP_OK; }
+esp_err_t PreparePanelForLocalPartialWrite() { return ESP_OK; }
+esp_err_t WaitPanelStatusReady(int retries, int timeout_ms)
+{
+    assert(retries == 1 && timeout_ms == kPanelStatusProbeTimeoutMs);
+    return ESP_OK;
+}
 esp_err_t WriteOtpWhiteBase(bool (*)()) { ++white_bases; return ESP_OK; }
-void PowerOnEpd() {}
+void PowerOnEpd() { g_epd_rail_powered = true; }
 esp_err_t InitGrayExternalWaveform(const uint8_t*) { ++lut_loads; return ESP_OK; }
 esp_err_t LoadGrayExternalWaveform(const uint8_t*) { ++lut_loads; return ESP_OK; }
 esp_err_t TurnGrayInternalPowerOff() { ++power_offs; return ESP_OK; }
 
 @@WINDOW@@
 @@TRIGGER@@
+@@MONO_TRIGGER@@
 @@TEST_DRIVER@@
 @@DITHER@@
 @@RUNNER@@
@@ -142,6 +156,7 @@ void Reset()
     lut_loads = white_bases = power_offs = 0;
     mono_baselines = mono_partials = hard_power_offs = 0;
     g_partial_refreshes_since_full = 0;
+    g_epd_rail_powered = g_epd_powered = g_epd_booster_on = g_hot_refresh_ok = false;
     std::fill(std::begin(card), std::end(card), 0xff);
 }
 
@@ -201,24 +216,75 @@ void Test()
 
     Reset();
     caller = 2;
-    assert(driver::RunGray16Test(Gray16TestMode::kLocalSingle, 1, MayContinue) == ESP_ERR_INVALID_STATE);
+    assert(driver::RunGray16Test(Gray16TestMode::kLocalSingle, 1, MayContinue,
+                        Gray16TestStep::kBaselineAndPaint) == ESP_ERR_INVALID_STATE);
     assert(mono_baselines == 0);
     caller = 1;
     running = false;
-    assert(driver::RunGray16Test(Gray16TestMode::kLocalSingle, 2, MayContinue) == ESP_ERR_NOT_FINISHED);
+    assert(driver::RunGray16Test(Gray16TestMode::kLocalSingle, 2, MayContinue,
+                        Gray16TestStep::kBaselineAndPaint) == ESP_ERR_NOT_FINISHED);
     assert(mono_baselines == 0);
 
     Reset();
-    assert(driver::RunGray16Test(Gray16TestMode::kMonoDither, 3, MayContinue) == ESP_OK);
+    assert(driver::RunGray16Test(Gray16TestMode::kMonoDither, 3, MayContinue,
+                        Gray16TestStep::kBaselineAndPaint) == ESP_OK);
     assert(mono_baselines == 1 && mono_partials == 1 && hard_power_offs == 0);
     assert(!g_previous_framebuffer_synced && !g_rtc_last_frame_crc_valid && !g_gray16_test_trace);
     assert(std::all_of(std::begin(card), std::end(card), [](auto byte) { return byte == 0xff; }));
 
     Reset();
     fail_drf = true;
-    assert(driver::RunGray16Test(Gray16TestMode::kLocalSingle, 4, MayContinue) == ESP_ERR_TIMEOUT);
+    assert(driver::RunGray16Test(Gray16TestMode::kLocalSingle, 4, MayContinue,
+                        Gray16TestStep::kBaselineAndPaint) == ESP_ERR_TIMEOUT);
     assert(mono_baselines == 1 && hard_power_offs == 1 && power_offs == 0);
     assert(!g_previous_framebuffer_synced && !g_rtc_last_frame_crc_valid && !g_gray16_test_trace);
+}
+
+void TestWhiteReset()
+{
+    const auto check_otp_pixels = [](uint8_t drive) {
+        assert(window == std::vector<uint8_t>({0, 184, 0, 215, 0, 128, 0, 151, 1}));
+        assert(commands == std::vector<uint8_t>({0x83, 0x10, 0x04, 0x12}));
+        assert(pixels.size() == 192);
+        for (size_t i = 0; i < pixels.size(); ++i) {
+            assert(pixels[i] == (i >= 96 && i % 8 >= 4 ? 0xff : drive));
+        }
+        assert(lut_loads == 0 && white_bases == 0 && power_offs == 1 && hard_power_offs == 0);
+        assert(g_partial_refreshes_since_full == 1 && !g_epd_rail_powered);
+        assert(!g_previous_framebuffer_synced && !g_rtc_last_frame_crc_valid);
+    };
+    Reset();
+    assert(driver::RunGray16Test(Gray16TestMode::kMonoWhiteReset, 5, MayContinue,
+                        Gray16TestStep::kBaselineAndPaint) == ESP_OK);
+    assert(mono_baselines == 1);
+    check_otp_pixels(0xaa);
+    for (const auto mode : {Gray16TestMode::kMonoWhiteReset, Gray16TestMode::kLocalWhiteReset}) {
+        Reset();
+        assert(driver::RunGray16Test(mode, 6, MayContinue, Gray16TestStep::kResetWhite) == ESP_OK);
+        assert(mono_baselines == 0);
+        check_otp_pixels(0x55);
+    }
+    for (const auto step : {Gray16TestStep::kBaselineAndPaint, Gray16TestStep::kPaint}) {
+        Reset();
+        assert(driver::RunGray16Test(Gray16TestMode::kLocalWhiteReset, 7, MayContinue, step) == ESP_OK);
+        assert(mono_baselines == (step == Gray16TestStep::kBaselineAndPaint ? 1 : 0));
+        assert(lut_loads == 1 && white_bases == 0 && pixels.size() == 192);
+    }
+    Reset();
+    cancel_at_pon = true;
+    assert(driver::RunGray16Test(Gray16TestMode::kLocalWhiteReset, 8, MayContinue,
+                        Gray16TestStep::kResetWhite) == ESP_ERR_NOT_FINISHED);
+    assert(std::count(commands.begin(), commands.end(), 0x12) == 0);
+    assert(g_partial_refreshes_since_full == 0 && hard_power_offs == 1 && power_offs == 0);
+    Reset();
+    fail_drf = true;
+    assert(driver::RunGray16Test(Gray16TestMode::kLocalWhiteReset, 9, MayContinue,
+                        Gray16TestStep::kResetWhite) == ESP_ERR_TIMEOUT);
+    assert(g_partial_refreshes_since_full == 0 && hard_power_offs == 1 && power_offs == 0);
+    Reset();
+    assert(driver::RunGray16Test(Gray16TestMode::kLocalSingle, 10, MayContinue,
+                        Gray16TestStep::kResetWhite) == ESP_ERR_INVALID_ARG);
+    assert(commands.empty() && mono_baselines == 0);
 }
 }  // namespace driver
 
@@ -237,11 +303,13 @@ struct SleepLease {
 };
 }
 int runs = 0, restored = 0;
+Gray16TestStep last_step;
 esp_err_t driver_result = ESP_OK, recovery_result = ESP_OK;
 void (*while_running)() = nullptr;
-esp_err_t RunGray16Test(Gray16TestMode, uint32_t, bool (*may_continue)())
+esp_err_t RunGray16Test(Gray16TestMode, uint32_t, bool (*may_continue)(), Gray16TestStep step)
 {
     ++runs;
+    last_step = step;
     assert(may_continue());
     if (while_running) while_running();
     return may_continue() ? driver_result : ESP_ERR_NOT_FINISHED;
@@ -331,11 +399,63 @@ void Test()
     RequestGray16Test(mode);
     assert(!Gray16TestPending());
 }
+
+void TestWhiteResetSeries()
+{
+    using wqn::Gray16TestStep;
+    const auto mode = Gray16TestMode::kLocalWhiteReset;
+    g_gray16_test_base_presented = true;
+    g_gray16_test_base_mode = mode;
+    wqn::driver_result = wqn::recovery_result = ESP_OK;
+    const auto press = [](Gray16TestMode selected, Gray16TestStep step) {
+        std::string signature = "card";
+        RequestGray16Test(selected);
+        const int before = wqn::runs;
+        assert(RunPendingGray16Test(false, &signature));
+        assert(wqn::runs == before + 1 && wqn::last_step == step);
+    };
+    press(mode, Gray16TestStep::kBaselineAndPaint);
+    const auto first_series = g_gray16_white_reset_series.id;
+    assert(first_series != 0);
+    for (unsigned cycle = 1; cycle <= kGray16WhiteResetCycles; ++cycle) {
+        assert(g_gray16_white_reset_series.id == first_series);
+        assert(g_gray16_white_reset_series.cycle == cycle);
+        press(mode, Gray16TestStep::kResetWhite);
+        if (cycle < kGray16WhiteResetCycles) {
+            assert(g_gray16_white_reset_series.step == Gray16TestStep::kPaint);
+            press(mode, Gray16TestStep::kPaint);
+        }
+    }
+    assert(g_gray16_white_reset_series.id == 0);
+
+    press(mode, Gray16TestStep::kBaselineAndPaint);
+    const auto expired_id = g_gray16_white_reset_series.id;
+    now_us += kGray16WhiteResetSeriesBudgetUs;
+    press(mode, Gray16TestStep::kBaselineAndPaint);
+    assert(g_gray16_white_reset_series.id != expired_id);
+    CancelGray16Test();
+    assert(g_gray16_white_reset_series.id == 0);
+    press(mode, Gray16TestStep::kBaselineAndPaint);
+    ++g_last_presented_revision;
+    press(mode, Gray16TestStep::kBaselineAndPaint);
+    wqn::driver_result = ESP_ERR_TIMEOUT;
+    const int restores = wqn::restored;
+    press(mode, Gray16TestStep::kResetWhite);
+    assert(g_gray16_white_reset_series.id == 0 && wqn::restored == restores + 1);
+
+    wqn::driver_result = ESP_OK;
+    g_gray16_test_base_mode = Gray16TestMode::kMonoWhiteReset;
+    press(Gray16TestMode::kMonoWhiteReset, Gray16TestStep::kBaselineAndPaint);
+    press(Gray16TestMode::kMonoWhiteReset, Gray16TestStep::kResetWhite);
+    assert(g_gray16_white_reset_series.id == 0);
+}
 }
 
 int main()
 {
     driver::Test();
+    driver::TestWhiteReset();
     owner::Test();
+    owner::TestWhiteResetSeries();
     std::puts("Gray16 developer test: SPI window, pixel packing, phase failures and owner admission PASS");
 }

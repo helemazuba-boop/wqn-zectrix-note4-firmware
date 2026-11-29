@@ -20,6 +20,7 @@ def main():
         "@@TRACE_TX@@": function(driver, "esp_err_t TransmitDisplayWrite("),
         "@@WINDOW@@": function(driver, "esp_err_t SetPartialWindow("),
         "@@TRIGGER@@": function(driver, "static esp_err_t TriggerGrayBatch("),
+        "@@MONO_TRIGGER@@": function(driver, "esp_err_t TriggerDisplayUpdate("),
         "@@TEST_DRIVER@@": driver[driver.index("constexpr auto kGray16TestSingleLut"):
                                   driver.index("esp_err_t RunGray16TestDither(")],
         "@@DITHER@@": function(driver, "esp_err_t RunGray16TestDither("),
