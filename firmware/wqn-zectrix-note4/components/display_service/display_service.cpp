@@ -408,32 +408,49 @@ struct Gray16TestTrace {
     const char* stage = "mono-baseline";
     size_t spi_bytes = 0;
     int64_t spi_us = 0;
+    size_t pixel_bytes = 0;
+    int64_t pixel_us = 0;
+    size_t reported_pixel_bytes = 0;
+    int64_t reported_pixel_us = 0;
+    uint8_t last_command = 0;
+    int drf_busy_before = -1;
+    int64_t drf_started_us = 0;
     bool (*may_continue)() = nullptr;
 };
 
 // Owned by the single panel task under the display operation lock.
 Gray16TestTrace* g_gray16_test_trace = nullptr;
 
-esp_err_t TransmitDisplayWrite(spi_transaction_t* transaction)
+esp_err_t TransmitDisplayWrite(spi_transaction_t* transaction, bool bulk_data = false)
 {
     const int64_t start_us = g_gray16_test_trace ? esp_timer_get_time() : 0;
     const esp_err_t result = spi_device_polling_transmit(g_spi, transaction);
-    if (g_gray16_test_trace) {
-        g_gray16_test_trace->spi_us += esp_timer_get_time() - start_us;
+    if (auto* trace = g_gray16_test_trace) {
+        const int64_t elapsed_us = esp_timer_get_time() - start_us;
+        trace->spi_us += elapsed_us;
         if (result == ESP_OK) {
-            g_gray16_test_trace->spi_bytes += transaction->length / 8;
+            const size_t bytes = transaction->length / 8;
+            trace->spi_bytes += bytes;
+            if (bulk_data && trace->last_command == 0x10) {
+                trace->pixel_bytes += bytes;
+                trace->pixel_us += elapsed_us;
+            }
         }
     }
     return result;
 }
 
-void LogGray16TestBusy(const char* operation, int entry, int exit, TickType_t start, esp_err_t result)
+void LogGray16TestBusy(const char* operation, int entry, int exit, bool low_seen,
+                       TickType_t start, esp_err_t result)
 {
     if (const auto* trace = g_gray16_test_trace) {
-        ESP_LOGI(kTag, "gray16_test run=%lu stage=%s op=%s busy_wait_ms=%lu entry=%d exit=%d result=%s",
+        const bool drf = std::strcmp(operation, "DRF") == 0;
+        const int64_t command_to_poll_end_us = drf ? esp_timer_get_time() - trace->drf_started_us : -1;
+        ESP_LOGI(kTag, "gray16_test run=%lu stage=%s op=%s busy_wait_ms=%lu entry=%d exit=%d busy_low_seen=%d before_drf=%d drf_to_poll_end_us=%lld result=%s",
                  static_cast<unsigned long>(trace->run_id), trace->stage, operation,
                  static_cast<unsigned long>(pdTICKS_TO_MS(xTaskGetTickCount() - start)),
-                 entry, exit, esp_err_to_name(result));
+                 entry, exit, low_seen, drf ? trace->drf_busy_before : -1,
+                 static_cast<long long>(command_to_poll_end_us), esp_err_to_name(result));
     }
 }
 #endif
@@ -446,7 +463,13 @@ esp_err_t WaitBusyTimeout(int timeout_ms, [[maybe_unused]] const char* operation
     int first_transition_level = entry_level;
     TickType_t transition_tick = 0;
     bool transition_seen = false;
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+    bool low_seen = entry_level == 0;
+#endif
     while (gpio_get_level(kEpdBusy) == 0) {
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+        low_seen = true;
+#endif
         const int lvl = gpio_get_level(kEpdBusy);
         if (!transition_seen && lvl != entry_level) {
             transition_seen = true;
@@ -459,7 +482,7 @@ esp_err_t WaitBusyTimeout(int timeout_ms, [[maybe_unused]] const char* operation
                      transition_seen ? "yes" : "no", first_transition_level,
                      static_cast<int>(pdTICKS_TO_MS(xTaskGetTickCount() - start)));
 #if CONFIG_WQN_GRAY16_TEST_ENABLE
-            LogGray16TestBusy(operation, entry_level, gpio_get_level(kEpdBusy), start, ESP_ERR_TIMEOUT);
+            LogGray16TestBusy(operation, entry_level, gpio_get_level(kEpdBusy), low_seen, start, ESP_ERR_TIMEOUT);
 #endif
             return ESP_ERR_TIMEOUT;
         }
@@ -473,7 +496,7 @@ esp_err_t WaitBusyTimeout(int timeout_ms, [[maybe_unused]] const char* operation
              transition_seen ? static_cast<int>(pdTICKS_TO_MS(transition_tick - start)) : 0,
              static_cast<int>(pdTICKS_TO_MS(xTaskGetTickCount() - start)));
 #if CONFIG_WQN_GRAY16_TEST_ENABLE
-    LogGray16TestBusy(operation, entry_level, gpio_get_level(kEpdBusy), start, ESP_OK);
+    LogGray16TestBusy(operation, entry_level, gpio_get_level(kEpdBusy), low_seen, start, ESP_OK);
 #endif
     return ESP_OK;
 }
@@ -497,10 +520,21 @@ esp_err_t SendByte(uint8_t data)
 
 esp_err_t SendCommand(uint8_t command)
 {
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+    if (g_gray16_test_trace && command == 0x12) {
+        g_gray16_test_trace->drf_busy_before = gpio_get_level(kEpdBusy);
+        g_gray16_test_trace->drf_started_us = esp_timer_get_time();
+    }
+#endif
     SetDc(false);
     SetCs(false);
     const esp_err_t ret = SendByte(command);
     SetCs(true);
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+    if (g_gray16_test_trace && ret == ESP_OK) {
+        g_gray16_test_trace->last_command = command;
+    }
+#endif
     return ret;
 }
 
@@ -556,7 +590,7 @@ esp_err_t WriteBytes(const uint8_t* data, size_t len)
             transaction.tx_buffer = g_spi_dma_bounce;
         }
 #if CONFIG_WQN_GRAY16_TEST_ENABLE
-        ret = TransmitDisplayWrite(&transaction);
+        ret = TransmitDisplayWrite(&transaction, true);
 #else
         ret = spi_device_polling_transmit(g_spi, &transaction);
 #endif
@@ -2319,13 +2353,18 @@ esp_err_t WriteGray16TestPass(Gray16TestMode mode, size_t pass)
     return ESP_OK;
 }
 
-void LogGray16TestStage(const Gray16TestTrace& trace, int64_t start_us, esp_err_t result)
+void LogGray16TestStage(Gray16TestTrace& trace, int64_t start_us, esp_err_t result)
 {
-    ESP_LOGI(kTag, "gray16_test run=%lu stage=%s elapsed_us=%lld spi_tx_bytes_total=%u spi_tx_us_total=%lld result=%s",
+    ESP_LOGI(kTag, "gray16_test run=%lu stage=%s elapsed_us=%lld pixel_tx_bytes=%u pixel_tx_us=%lld pixel_tx_bytes_total=%u spi_tx_bytes_total=%u spi_tx_us_total=%lld result=%s",
              static_cast<unsigned long>(trace.run_id), trace.stage,
              static_cast<long long>(esp_timer_get_time() - start_us),
+             static_cast<unsigned>(trace.pixel_bytes - trace.reported_pixel_bytes),
+             static_cast<long long>(trace.pixel_us - trace.reported_pixel_us),
+             static_cast<unsigned>(trace.pixel_bytes),
              static_cast<unsigned>(trace.spi_bytes), static_cast<long long>(trace.spi_us),
              esp_err_to_name(result));
+    trace.reported_pixel_bytes = trace.pixel_bytes;
+    trace.reported_pixel_us = trace.pixel_us;
 }
 
 esp_err_t RunGray16TestLut(Gray16TestMode mode, bool (*may_continue)(), Gray16TestTrace& trace)

@@ -35,13 +35,7 @@ namespace driver {
 using namespace wqn;
 struct DirtyRect { int x_start_byte, x_end_byte, y_start, y_end; bool valid; };
 struct EpdWaveformScope { ~EpdWaveformScope() {} };
-struct Gray16TestTrace {
-    uint32_t run_id = 1;
-    const char* stage = nullptr;
-    size_t spi_bytes = 0;
-    int64_t spi_us = 0;
-    bool (*may_continue)() = nullptr;
-};
+@@TRACE_TYPE@@
 constexpr int kEpdWidth = 400, kEpdHeight = 300;
 constexpr int kCommandBusyTimeoutMs = 5000, kBusyTimeoutMs = 8000, kPartialCommandBusyTimeoutMs = 1500;
 bool g_epd_powered, g_epd_booster_on;
@@ -58,6 +52,16 @@ uint8_t* g_framebuffer = card;
 int mono_baselines = 0, mono_partials = 0, hard_power_offs = 0;
 unsigned g_partial_refreshes_since_full = 0;
 Gray16TestTrace* g_gray16_test_trace = nullptr;
+struct spi_transaction_t { size_t length; };
+int g_spi = 1;
+esp_err_t tx_result = ESP_OK;
+esp_err_t spi_device_polling_transmit(int, spi_transaction_t*)
+{
+    now_us += 10;
+    return tx_result;
+}
+@@TRACE_TX@@
+
 constexpr int MALLOC_CAP_INTERNAL = 1, MALLOC_CAP_8BIT = 2, MALLOC_CAP_DMA = 4, MALLOC_CAP_SPIRAM = 8;
 int heap_caps_get_free_size(int) { return 1; }
 int heap_caps_get_largest_free_block(int) { return 1; }
@@ -159,7 +163,7 @@ void Test()
         assert(pixels[i] == (inside ? local[(y - 128) * 8 + x - 46] : 0));
     }
     Reset();
-    Gray16TestTrace trace{};
+    Gray16TestTrace trace{1};
     assert(RunGray16TestLut(Gray16TestMode::kFullFive, MayContinue, trace) == ESP_OK);
     assert(lut_loads == 5 && white_bases == 1 && power_offs == 1);
     assert(std::count(commands.begin(), commands.end(), 0x12) == 5);
@@ -179,6 +183,22 @@ void Test()
     fail_write = true;
     assert(RunGray16TestLut(Gray16TestMode::kLocalSingle, MayContinue, trace) == ESP_ERR_TIMEOUT);
     assert(std::count(commands.begin(), commands.end(), 0x12) == 0 && power_offs == 0);
+    Reset();
+    g_gray16_test_trace = &trace;
+    spi_transaction_t tx{64};
+    trace.last_command = 0x20;
+    assert(TransmitDisplayWrite(&tx, true) == ESP_OK);
+    assert(trace.spi_bytes == 8 && trace.pixel_bytes == 0);
+    trace.last_command = 0x10;
+    assert(TransmitDisplayWrite(&tx) == ESP_OK);
+    assert(TransmitDisplayWrite(&tx, true) == ESP_OK);
+    assert(trace.spi_bytes == 24 && trace.pixel_bytes == 8 && trace.pixel_us == 10);
+    tx_result = ESP_ERR_TIMEOUT;
+    assert(TransmitDisplayWrite(&tx, true) == ESP_ERR_TIMEOUT);
+    assert(trace.spi_bytes == 24 && trace.pixel_bytes == 8 && trace.spi_us == 40);
+    tx_result = ESP_OK;
+    g_gray16_test_trace = nullptr;
+
     Reset();
     caller = 2;
     assert(driver::RunGray16Test(Gray16TestMode::kLocalSingle, 1, MayContinue) == ESP_ERR_INVALID_STATE);
@@ -227,6 +247,7 @@ esp_err_t RunGray16Test(Gray16TestMode, uint32_t, bool (*may_continue)())
     return may_continue() ? driver_result : ESP_ERR_NOT_FINISHED;
 }
 esp_err_t RefreshEpdFull(bool, bool) { ++restored; return recovery_result; }
+bool IsEpdFramebufferSynchronized() { return recovery_result == ESP_OK; }
 void NoteEpdActivity() {}
 }
 
@@ -265,9 +286,18 @@ void Test()
     assert(RunPendingGray16Test(false, &signature));
     assert(wqn::runs == 1 && wqn::restored == 0 && signature.empty() && !Gray16TestPending());
     assert(g_last_presented_revision == 9);
+    const auto completed_run = g_gray16_test_recovery.run_id;
+    assert(completed_run != 0);
+    CancelGray16Test();
+    assert(g_gray16_test_recovery.cancelled_at_us == now_us);
+    LogGray16TestRestore(10, "ui", 0, ESP_OK, false);
+    assert(g_gray16_test_recovery.run_id == completed_run);
+    LogGray16TestRestore(10, "ui", 0, ESP_OK, true);
+    assert(g_gray16_test_recovery.run_id == 0);
 
     RequestGray16Test(mode);
     CancelGray16Test();
+    assert(std::strcmp(Gray16TestStopReasonLocked(g_gray16_test_request), "user-cancel") == 0);
     assert(RunPendingGray16Test(false, &signature) && wqn::runs == 1);
     RequestGray16Test(mode);
     g_refresh_pending = true;
@@ -278,6 +308,7 @@ void Test()
     assert(RunPendingGray16Test(false, &signature) && wqn::runs == 1);
     RequestGray16Test(mode);
     now_us += kGray16TestBudgetUs;
+    assert(std::strcmp(Gray16TestStopReasonLocked(g_gray16_test_request), "deadline") == 0);
     assert(RunPendingGray16Test(false, &signature) && wqn::runs == 1);
     RequestGray16Test(mode);
     assert(RunPendingGray16Test(true, &signature) && wqn::runs == 1);

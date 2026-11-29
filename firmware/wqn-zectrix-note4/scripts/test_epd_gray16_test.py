@@ -16,6 +16,8 @@ def main():
     fixture = (root / "scripts/testdata/epd_gray16_test.cpp").read_text()
     owner_start = owner.index("struct Gray16TestRequest {")
     sections = {
+        "@@TRACE_TYPE@@": function(driver, "struct Gray16TestTrace {") + ";",
+        "@@TRACE_TX@@": function(driver, "esp_err_t TransmitDisplayWrite("),
         "@@WINDOW@@": function(driver, "esp_err_t SetPartialWindow("),
         "@@TRIGGER@@": function(driver, "static esp_err_t TriggerGrayBatch("),
         "@@TEST_DRIVER@@": driver[driver.index("constexpr auto kGray16TestSingleLut"):

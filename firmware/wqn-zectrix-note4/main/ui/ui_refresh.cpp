@@ -177,7 +177,7 @@ struct Gray16TestRequest {
     DisplayRevision base_revision = wqn::display::kInvalidDisplayRevision;
     wqn::Gray16TestMode mode = wqn::Gray16TestMode::kFullFive;
     int64_t deadline_us = 0;
-    bool cancelled = false;
+    int64_t cancelled_at_us = -1;
 };
 
 constexpr int64_t kGray16TestBudgetUs = 30 * 1000 * 1000;
@@ -188,21 +188,55 @@ uint32_t g_gray16_test_run_id = 0;
 bool g_gray16_test_base_presented = false;
 wqn::Gray16TestMode g_gray16_test_base_mode = wqn::Gray16TestMode::kFullFive;
 
+struct Gray16TestRecoveryTrace {
+    uint32_t run_id = 0;
+    int64_t cancelled_at_us = -1;
+};
+Gray16TestRecoveryTrace g_gray16_test_recovery;
+
 bool Gray16TestBaseCurrentLocked(const Gray16TestRequest& request)
 {
-    return !request.cancelled && g_gray16_test_base_presented &&
+    return request.cancelled_at_us < 0 && g_gray16_test_base_presented &&
            request.base_revision == g_last_presented_revision &&
            !g_refresh_pending && !g_refresh_busy && !g_secondary.pending;
+}
+
+const char* Gray16TestStopReasonLocked(const Gray16TestRequest& request)
+{
+    if (request.cancelled_at_us >= 0) return "user-cancel";
+    if (g_refresh_pending || g_refresh_busy || g_secondary.pending) return "ui-frame";
+    if (!Gray16TestBaseCurrentLocked(request)) return "base-changed";
+    if (esp_timer_get_time() >= request.deadline_us) return "deadline";
+    return nullptr;
 }
 
 bool Gray16TestMayContinue()
 {
     xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
-    const auto& request = g_gray16_test_request;
-    const bool current = Gray16TestBaseCurrentLocked(request) &&
-                         esp_timer_get_time() < request.deadline_us;
+    const bool current = Gray16TestStopReasonLocked(g_gray16_test_request) == nullptr;
     xSemaphoreGive(g_refresh_mutex);
     return current;
+}
+
+void LogGray16TestRestore(DisplayRevision revision, const char* path, int64_t start_us,
+                          esp_err_t result, bool rendered)
+{
+    const bool mono_sync = wqn::IsEpdFramebufferSynchronized();
+    const bool restored = result == ESP_OK && rendered && mono_sync;
+    xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+    const auto recovery = g_gray16_test_recovery;
+    if (restored) g_gray16_test_recovery = {};
+    xSemaphoreGive(g_refresh_mutex);
+    if (recovery.run_id == 0) return;
+
+    const int64_t now_us = esp_timer_get_time();
+    const int64_t cancel_to_frame_ms = recovery.cancelled_at_us >= 0
+        ? (now_us - recovery.cancelled_at_us) / 1000 : -1;
+    ESP_LOGI(kTag, "gray16_test run=%lu event=normal-frame path=%s revision=%llu rendered=%d mono_sync=%d restored=%d frame_ms=%lld cancel_to_frame_ms=%lld result=%s",
+             static_cast<unsigned long>(recovery.run_id), path,
+             static_cast<unsigned long long>(revision), rendered, mono_sync, restored,
+             static_cast<long long>((now_us - start_us) / 1000),
+             static_cast<long long>(cancel_to_frame_ms), esp_err_to_name(result));
 }
 
 bool Gray16TestPending()
@@ -217,8 +251,8 @@ bool RunPendingGray16Test(bool sleep_prepared, std::string* displayed_signature)
 {
     xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
     const auto request = g_gray16_test_request;
-    const bool admitted = request.run_id != 0 && !sleep_prepared &&
-                          Gray16TestBaseCurrentLocked(request);
+    const char* reason = sleep_prepared ? "sleep-prepared" : Gray16TestStopReasonLocked(request);
+    const bool admitted = request.run_id != 0 && reason == nullptr;
     xSemaphoreGive(g_refresh_mutex);
     if (request.run_id == 0) return false;
 
@@ -226,7 +260,11 @@ bool RunPendingGray16Test(bool sleep_prepared, std::string* displayed_signature)
     if (admitted) {
         auto lease = wqn::runtime::SleepLease::TryAcquire(
             wqn::runtime::SleepBlocker::kDisplay, "gray16-test", __FILE__, __LINE__);
+        if (!lease) reason = "sleep-lease";
         if (lease && Gray16TestMayContinue()) {
+            xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+            g_gray16_test_recovery = {request.run_id, g_gray16_test_request.cancelled_at_us};
+            xSemaphoreGive(g_refresh_mutex);
 #if CONFIG_ESP_TASK_WDT_EN
             const bool wdt_subscribed = esp_task_wdt_add(xTaskGetCurrentTaskHandle()) == ESP_OK;
 #endif
@@ -241,10 +279,7 @@ bool RunPendingGray16Test(bool sleep_prepared, std::string* displayed_signature)
             if (restore) {
                 const int64_t start_us = esp_timer_get_time();
                 const esp_err_t recovery = wqn::RefreshEpdFull(false, true);
-                ESP_LOGI(kTag, "gray16_test run=%lu recovery_us=%lld result=%s",
-                         static_cast<unsigned long>(request.run_id),
-                         static_cast<long long>(esp_timer_get_time() - start_us),
-                         esp_err_to_name(recovery));
+                LogGray16TestRestore(request.base_revision, "fault-recovery", start_us, recovery, true);
                 if (recovery != ESP_OK) {
                     xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
                     g_gray16_test_base_presented = false;
@@ -259,11 +294,13 @@ bool RunPendingGray16Test(bool sleep_prepared, std::string* displayed_signature)
         }
     }
     xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+    if (!reason) reason = Gray16TestStopReasonLocked(g_gray16_test_request);
     g_gray16_test_request = {};
     xSemaphoreGive(g_refresh_mutex);
-    ESP_LOGI(kTag, "gray16_test run=%lu base_revision=%llu terminal=%s",
+    if (!reason) reason = result == ESP_OK ? "completed" : "driver-error";
+    ESP_LOGI(kTag, "gray16_test run=%lu base_revision=%llu terminal=%s reason=%s",
              static_cast<unsigned long>(request.run_id),
-             static_cast<unsigned long long>(request.base_revision), esp_err_to_name(result));
+             static_cast<unsigned long long>(request.base_revision), esp_err_to_name(result), reason);
     return true;
 }
 
@@ -447,7 +484,13 @@ void RequestGray16Test(wqn::Gray16TestMode mode)
 void CancelGray16Test()
 {
     xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
-    g_gray16_test_request.cancelled = true;
+    const int64_t now_us = esp_timer_get_time();
+    if (g_gray16_test_request.run_id != 0 && g_gray16_test_request.cancelled_at_us < 0) {
+        g_gray16_test_request.cancelled_at_us = now_us;
+    }
+    if (g_gray16_test_recovery.run_id != 0 && g_gray16_test_recovery.cancelled_at_us < 0) {
+        g_gray16_test_recovery.cancelled_at_us = now_us;
+    }
     xSemaphoreGive(g_refresh_mutex);
 }
 #endif  // CONFIG_WQN_GRAY16_TEST_ENABLE
@@ -1432,6 +1475,9 @@ void EpdRefreshTask(void*)
         // const-ref outside the lock (producer can only write secondary; promotion only touches the opposite slot)
         const wqn::UiFrame& frame = g_pending_frames[consume_idx];
 
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+        const int64_t frame_started_us = esp_timer_get_time();
+#endif
         esp_err_t render_result = ESP_OK;
         xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
         const bool recovering = g_display_recovery.status().RequiresFull();
@@ -1487,6 +1533,10 @@ void EpdRefreshTask(void*)
                 static_cast<unsigned long long>(local_intent.revision));
         }
 
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+        LogGray16TestRestore(local_intent.revision, "ui", frame_started_us,
+                             render_result, permitted && !can_deduplicate);
+#endif
         wqn::display::DisplayResult terminal_result;
         terminal_result.revision = local_intent.revision;
         terminal_result.error = render_result;
