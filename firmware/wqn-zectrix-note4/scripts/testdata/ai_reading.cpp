@@ -48,6 +48,7 @@ int MeasureUtf8TextWidth(const char* text) {
 }
 esp_err_t DrawUtf8Text(int x,int y,const char* text,bool ink) { DrawTextWithFont(x,y,PrimaryUiFont(),text,ink);return ESP_OK; }
 @@AI_MODEL@@
+@@FLASH_MODEL@@
 enum class UiScreen { kAi,kHome };
 struct UiState { UiScreen screen=UiScreen::kAi;AiSessionState ai;AgentSessionState agent; };
 AgentSessionState g_state;
@@ -91,13 +92,14 @@ namespace device_ui_internal {
 }
 
 namespace device_ui_internal {
-enum class AppEventKind { kAiViewportFollow };
+enum class AppEventKind { kAiViewportFollow,kFlashSnapshot };
 enum class RefreshSchedule { kNone,kAi };
 struct UiUpdate { bool changed; };
 int AiBottomReserve(const wqn::AgentSessionState& agent) { return agent.ui.requires_confirmation || !agent.pending_permission_id.empty() || !agent.pending_question_id.empty() ? 22 : 0; }
-struct UiRuntime { wqn::UiState state_;UiUpdate DispatchAiViewportFollow();UiUpdate FinishEvent(AppEventKind,RefreshSchedule,bool changed) {return {changed};} };
+struct UiRuntime { wqn::UiState state_;UiUpdate DispatchAiViewportFollow();UiUpdate DispatchFlashSnapshot(const wqn::FlashUiState&);UiUpdate FinishEvent(AppEventKind,RefreshSchedule,bool changed) {return {changed};} };
 #define ESP_LOGI(...) do {} while(0)
 @@FOLLOW_RUNTIME@@
+@@FLASH_RUNTIME@@
 }
 
 void Save(const std::string& folder,const std::string& name) {
@@ -276,6 +278,47 @@ int main(int argc,char**argv) {
         wqn::std_follow_state.status=wqn::AiSessionStatus::kStreaming;wqn::std_follow_state.auto_follow=false;
         CHECK(!wqn::ApplyAiViewportFollow(wqn::std_follow_state.follow_epoch,0,-100,100,false));
     }
+
+    // Flash owns its viewport locally, with the same content expansion and
+    // answer-first-line geometry. A late off-tier snapshot cannot replace Agent.
+    UiRuntime flash_runtime;flash_runtime.state_.ai.tier=wqn::AiTier::kFlash;
+    wqn::FlashUiState flash;flash.status=wqn::FlashStatus::kStreaming;
+    flash.response_in_flight=true;flash.turn_epoch=1;flash.history_after_revision=0;
+    flash.capture_preparing=true;flash_runtime.DispatchFlashSnapshot(flash);
+    CHECK(flash_runtime.state_.ai.status==wqn::AiSessionStatus::kPreparingCapture);
+    flash.capture_preparing=false;flash.finalizing=true;flash_runtime.DispatchFlashSnapshot(flash);
+    CHECK(flash_runtime.state_.ai.status==wqn::AiSessionStatus::kWaitingReply);
+    flash.finalizing=false;flash_runtime.DispatchFlashSnapshot(flash);
+    CHECK(flash_runtime.state_.ai.follow_active);
+    CHECK(wqn::AiHistoryContentExpanded(flash_runtime.state_.ai));
+    wqn::follow_snapshots[1]=working;flash_runtime.DispatchAiViewportFollow();
+    wqn::follow_snapshots[1]=answered;flash_runtime.DispatchAiViewportFollow();
+    CHECK(flash_runtime.state_.ai.scroll_offset_lines==final_top&&flash_runtime.state_.ai.follow_active);
+    flash_runtime.state_.ai.follow_active=false;flash_runtime.state_.ai.user_moved=true;
+    flash_runtime.state_.ai.scroll_offset_lines=17;flash_runtime.DispatchFlashSnapshot(flash);
+    flash_runtime.DispatchAiViewportFollow();CHECK(flash_runtime.state_.ai.scroll_offset_lines==17);
+    ++flash.turn_epoch;flash_runtime.DispatchFlashSnapshot(flash);
+    CHECK(flash_runtime.state_.ai.follow_active&&!flash_runtime.state_.ai.user_moved);
+    flash.response_in_flight=false;flash.playback_active=true;flash_runtime.DispatchFlashSnapshot(flash);
+    flash_runtime.DispatchAiViewportFollow();CHECK(flash_runtime.state_.ai.follow_active);
+    flash.playback_active=false;flash_runtime.DispatchFlashSnapshot(flash);
+    flash_runtime.DispatchAiViewportFollow();CHECK(!flash_runtime.state_.ai.follow_active);
+    flash_runtime.state_.ai.tier=wqn::AiTier::kAgent;
+    flash_runtime.state_.ai.status=wqn::AiSessionStatus::kStreaming;
+    flash.status=wqn::FlashStatus::kError;flash_runtime.DispatchFlashSnapshot(flash);
+    CHECK(flash_runtime.state_.ai.status==wqn::AiSessionStatus::kStreaming);
+    auto flash_parity=std::make_shared<wqn::AiHistorySnapshot>();flash_parity->revision=72;
+    wqn::ChatMessageSnapshot pu,pt,tc,pa;
+    pu.id=71;pu.kind=wqn::ChatMessageKind::kUser;pu.text="明天的学习计划";
+    pt.id=72;pt.kind=wqn::ChatMessageKind::kThinking;pt.text="先核对待办与复习进度";
+    tc.id=73;tc.kind=wqn::ChatMessageKind::kToolResult;tc.tool_name="查询待办";
+    tc.tool_args_json="{}";tc.tool_result_json="找到 3 条学习任务";tc.tool_ok=true;tc.tool_elapsed_ms=8;
+    pa.id=74;pa.kind=wqn::ChatMessageKind::kAssistant;pa.text="**计划已整理**\n- 复习数学错题\n- 完成英语练习";
+    flash_parity->messages={pu,pt,tc,pa};
+    ai.tier=wqn::AiTier::kAgent;ai.expand_content=false;
+    RenderAiHistoryViewport(ai,flash_parity,0,0);const auto flash_agent_pixels=wqn::pixels;
+    ai.tier=wqn::AiTier::kFlash;RenderAiHistoryViewport(ai,flash_parity,0,0);
+    CHECK(flash_agent_pixels==wqn::pixels);Save(folder,"flash-agent-content-parity");
 
     const auto* font=AiNativeFont();
     auto english=WrapAiNativeText("alpha beta gamma",wqn::MeasureTextWithFont(font,"alpha beta"),font,10);

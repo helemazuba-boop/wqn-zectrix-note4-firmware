@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 #include <string>
 #include "runtime/fault_diagnostics.h"
@@ -36,6 +37,10 @@ void Log(const char*, const char*, ...) {}
 std::vector<std::string> calls;
 int journal_error = ESP_OK, recovery_error = ESP_OK, storage_error = ESP_OK;
 int journal_reads = 0, mutex_creations = 0;
+uint8_t outbox_hold = 0;
+int outbox_delivery_error = ESP_OK;
+bool preservation_requested = false, published_preservation = false;
+int preservation_check = ESP_OK;
 bool journal_loaded = false, fail_mutex = false, fail_timer = false, fail_task = false;
 void* g_sync_journal_mutex = nullptr;
 StaticSemaphore_t g_sync_journal_mutex_storage;
@@ -75,7 +80,8 @@ void esp_restart() { calls.push_back("restart"); throw RestartStop{}; }
 void uart_wait_tx_idle_polling(int) {}
 void LogTokenState() {}
 void LogWifiCredentialState() {}
-void ConfirmRunningApp() { calls.push_back("confirm-app"); }
+int64_t esp_timer_get_time() { return 1000; }
+int ConfirmRunningApp(bool) { calls.push_back("confirm-app"); return ESP_OK; }
 
 namespace wqn {
 constexpr int kNote4I2cPort = 0, kNote4I2cSda = 47, kNote4I2cScl = 48, kNote4I2cClockHz = 100000;
@@ -84,19 +90,43 @@ esp_err_t InitPowerHardware(int, int, int, int) { return ESP_OK; }
 void LogWakeupCause() {}
 void PrintBootDiagnostics() {}
 void RefreshUsbPowerSleepPolicy() {}
-esp_err_t InitStorage() { calls.push_back("storage"); return storage_error; }
+esp_err_t nvs_flash_init() { return ESP_OK; }
+esp_err_t InitStoragePartition() { calls.push_back("storage"); return storage_error; }
+esp_err_t RecoverDefaultDeckScopeChange() { calls.push_back("deck-replay"); return ESP_OK; }
+enum class WifiLegacyMigrationResult { kUnchanged, kRetryLater };
+WifiLegacyMigrationResult MigrateLegacyWifiCredentialsIfNeeded() {
+    calls.push_back("wifi-migration"); return WifiLegacyMigrationResult::kUnchanged;
+}
+esp_err_t CleanupPrototypeProblemStorageTransaction(void*) { calls.push_back("cleanup"); return ESP_OK; }
 esp_err_t LoadVolumePercent(int*) { return ESP_OK; }
 void SetPlaybackVolumeCache(int) {}
+bool RunStorageRestartContractSelfTest() { return true; }
 bool RunContractFixtureSelfTest() { return true; }
 esp_err_t InitAiSession() { calls.push_back("ai"); return ESP_OK; }
 esp_err_t InitOpenCodeSession() { calls.push_back("agent"); return ESP_OK; }
 esp_err_t StartDeviceUiIfEnabled() { calls.push_back("ui"); return ESP_OK; }
 esp_err_t RunAudioSelfTestIfEnabled() { return ESP_OK; }
 esp_err_t StartPowerCoordinator() { calls.push_back("power"); return ESP_OK; }
-esp_err_t ShowStorageRecoveryUi(int error) {
+esp_err_t ShowStorageRecoveryUi(int error, bool preservation_only = false) {
+    if (preservation_only) calls.push_back("preservation-ui");
     calls.push_back("recovery-ui"); recovery_error = error; return ESP_OK;
 }
 namespace runtime {
+enum class SleepBlocker { kStorage };
+bool lease_allowed = true;
+int lease_depth = 0;
+struct SleepLease {
+    bool active = lease_allowed;
+    SleepLease() { if (active) ++lease_depth; }
+    ~SleepLease() { if (active) --lease_depth; }
+    SleepLease(const SleepLease&) = delete;
+    SleepLease& operator=(const SleepLease&) = delete;
+    static SleepLease TryAcquire(SleepBlocker, const char*) { return {}; }
+    explicit operator bool() const { return active; }
+};
+esp_err_t CheckStoragePreservationBoot(bool* out) { calls.push_back("boot-key"); *out=preservation_requested; return preservation_check; }
+esp_err_t EnterStorageEvidenceBootRecovery(int, uint32_t) { calls.push_back("recovery-publication"); return ESP_OK; }
+esp_err_t EnterStorageEvidenceBootPreservation(int) { calls.push_back("preservation-publication"); published_preservation=true; return ESP_OK; }
 int fault_code = 0;
 uint32_t fault_generation = 0;
 BootPhase fault_boot_phase = BootPhase::kPlatform;
@@ -121,13 +151,25 @@ esp_err_t InitSleepCoordinator() { return ESP_OK; }
 // journal/startup gates rather than the diagnostic worker implementation.
 void InitMemoryDiagnostics() {}
 struct WakeContext { bool deep_sleep_resume = false; };
-const WakeContext& GetWakeContext() { static WakeContext wake; return wake; }
+WakeContext wake;
+const WakeContext& GetWakeContext() { return wake; }
+struct RecoverySessionSourceBudget { int64_t deadline; bool (*cancelled)(void*); void* context; };
+uint8_t ProbeRecoveryJournalBootHoldOnOwner(const RecoverySessionSourceBudget& budget) {
+    if (budget.deadline != 1501000 || budget.cancelled || budget.context) std::abort();
+    return outbox_hold;
+}
 }
 namespace power {
 void CaptureWakeContext() {}
 namespace timekeep { void SeedSystemTimeFromBuildTimeIfNeeded() {} }
 }
 namespace services {
+esp_err_t StartStorageService() { return ESP_OK; }
+esp_err_t ExecuteStorageTransactionNamed(esp_err_t (*run)(void*), void* context, const char* name) {
+    if (std::strcmp(name,"boot-study-outbox-probe")!=0) return run(context);
+    calls.push_back("outbox-probe");
+    return outbox_delivery_error==ESP_OK?run(context):outbox_delivery_error;
+}
 esp_err_t StartAudioService() { calls.push_back("audio"); return ESP_OK; }
 bool EvaluateSyncWorkAtBoot() { g_boot_policy_evaluated.store(true); return true; }
 @@PREPARE@@
@@ -135,6 +177,7 @@ bool EvaluateSyncWorkAtBoot() { g_boot_policy_evaluated.store(true); return true
 @@START_SYNC@@
 #endif
 }
+@@INIT_STORAGE@@
 }
 
 @@RECOVERY@@
@@ -147,8 +190,10 @@ void Check(bool result, const char* label) {
 }
 bool Called(const char* name) { return std::find(calls.begin(), calls.end(), name) != calls.end(); }
 void Reset() {
+    preservation_requested = published_preservation = false; preservation_check = ESP_OK;
     calls.clear(); journal_reads = mutex_creations = 0;
     journal_error = recovery_error = storage_error = ESP_OK;
+    outbox_hold = 0; outbox_delivery_error = ESP_OK; wqn::runtime::wake = {};
     journal_loaded = fail_mutex = fail_timer = fail_task = false;
     g_sync_journal_mutex = g_sync_service_task = g_word_outbox_timer = nullptr;
     g_boot_policy_evaluated.store(false);
@@ -158,9 +203,12 @@ void Reset() {
     wqn::runtime::schema_result = {};
     wqn::runtime::fault_code = 0; wqn::runtime::fault_generation = 0;
     wqn::runtime::fault_boot_phase = wqn::runtime::BootPhase::kPlatform;
+    wqn::runtime::lease_allowed = true;
+    if (wqn::runtime::lease_depth != 0) std::abort();
 }
 bool BootRecovers() {
     try { app_main(); } catch (RecoveryStop&) { return true; }
+    catch (RestartStop&) { return false; } catch (Abort&) { return false; }
     return false;
 }
 bool NoBusiness() {
@@ -168,6 +216,15 @@ bool NoBusiness() {
         !Called("ui") && !Called("sync-task") && !Called("power");
 }
 int main() {
+    for (int error : {ESP_OK, ESP_ERR_INVALID_STATE}) {
+        Reset(); preservation_requested = error == ESP_OK; preservation_check = error;
+        // Even a previously authorized reset must not execute before capture.
+        wqn::runtime::schema_result.action = wqn::runtime::StorageSchemaBootAction::kRestartRequired;
+        Check(BootRecovers() && NoBusiness() && !Called("schema") && !Called("storage") && !Called("journal") && !Called("confirm-app"),
+              "physical preservation/error precedes every storage/reset/OTA gate");
+        Check(Called("boot-key") && Called("preservation-ui") && published_preservation && recovery_error == error,
+              "manual preservation publishes the one-way context and reaches its UI");
+    }
     for (int error : {ESP_ERR_INVALID_CRC, ESP_ERR_INVALID_STATE}) {
         Reset();
         wqn::runtime::schema_result.action = wqn::runtime::StorageSchemaBootAction::kRecoveryRequired;
@@ -188,6 +245,20 @@ int main() {
           std::find(calls.begin(), calls.end(), "confirm-app") <
           std::find(calls.begin(), calls.end(), "restart"),
           "completed authorized reset confirms app and restarts before business");
+    for (uint8_t domain : {1, 2, 3}) {
+        Reset(); outbox_hold = domain;
+        Check(BootRecovers() && NoBusiness() && Called("storage") && Called("outbox-probe") &&
+            !Called("deck-replay") && !Called("wifi-migration") && !Called("cleanup") &&
+            !Called("journal") && recovery_error == ESP_ERR_INVALID_CRC && !published_preservation,
+            "definite unavailable study outbox enters mounted recovery before any replay or business");
+    }
+    Reset(); outbox_hold = 3; outbox_delivery_error = ESP_ERR_NO_MEM;
+    app_main();
+    Check(Called("outbox-probe") && Called("ui") && !Called("recovery-ui"),
+        "uncertain probe delivery does not become a corruption finding");
+    Reset(); outbox_hold = 3; wqn::runtime::wake.deep_sleep_resume = true;
+    app_main();
+    Check(!Called("outbox-probe") && Called("ui"), "automatic deep-sleep resume skips startup scan");
 #if CONFIG_WQN_WIFI_STA_ENABLE
     for (int error : {ESP_ERR_INVALID_CRC, ESP_FAIL}) {
         Reset(); journal_error = error;

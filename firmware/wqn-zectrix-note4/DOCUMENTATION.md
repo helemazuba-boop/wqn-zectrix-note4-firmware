@@ -144,8 +144,33 @@ by code, `AGENTS.md`, and the architecture/product references above.
   cleanup decisions.
 - `docs/engineering/SYNC_V3_REPAIR.md` — sync repair findings, host checks, and
   remaining device verification.
+- `docs/engineering/STORAGE_RECOVERY_20261105.md` — boot recovery diagnostics,
+  physically confirmed reset intent and remaining storage/device acceptance.
+- `docs/engineering/OUTBOX_CANDIDATE_INPUT_RECHECK_20261111.md` — recheck all pinned
+  candidate inputs after native work and before publishing a success manifest.
+- `docs/engineering/RECOVERY_EXPORT_IDENTITY_20261111.md` — full device/export
+  identity and saved digest display; candidate publication/rollback remains pending.
+- `docs/engineering/OUTBOX_RECOVERY_20261105.md` — ongoing R-08 offline raw
+  preservation, native CRC inspection, pinned receipt collection/review plans,
+  and remaining controlled repair/device work.
+- `docs/engineering/PROBLEM_OUTBOX_PRESERVATION_20261108.md` - R-09 raw source
+  retention before Problem repair, bounded slots, export compatibility and HIL.
+- `docs/engineering/RAW_FLASH_OFFLINE_IMPORT_20261107.md` - pinned raw images,
+  read-only SDK import, forensic/receipt bridge and unresolved repair context.
+- `docs/engineering/OFFLINE_NVS_CONTEXT_20261107.md` - pinned raw NVS context,
+  SDK read-only interpretation and ambiguity handling.
+- `docs/engineering/OFFLINE_NVS_PLAN_20261108.md` - source-bound NVS plan/native
+  candidate integration, pause precedence and remaining installation/HIL work.
+- `docs/engineering/NVS_TYPED_PRESENCE_20261107.md` - actual SDK typed lookup
+  folding, runtime presence/type guards, legacy volume support and device acceptance.
+- `docs/engineering/PRESERVATION_BOOT_ENTRY_20261107.md` - pre-NVS manual boot
+  preservation, raw-only policy and pending physical acceptance.
+- `docs/engineering/RECOVERY_DEVICE_EXPORT_20261107.md` - physically confirmed
+  recovery export, bounded USB transport, durable host ACK and remaining HIL.
 - `docs/engineering/WIFI_CONNECTIVITY_REPAIR.md` — provisioning and network
   switching repair record.
+
+- `docs/engineering/WORD_UPLOAD_BATCH_BOUNDARY_20261109.md` - separate 64-ID upload selection from 10-record journal writes and defer local selection faults.
 
 ## Release
 
@@ -161,6 +186,8 @@ versioned contract so the scope is unambiguous.
 
 - `contracts/agent-gateway-v0/README.md` — Agent Gateway v0 wire contract.
 - `contracts/word-study-v1/README.md` — Word Study v1 wire contract.
+- `contracts/outbox-reconciliation-v1/README.md` — device-authenticated,
+  read-only receipt evidence for ongoing R-08 investigation.
 - `components/qr_code/README.md` — QR component usage and scope.
 - `components/wqn_wifi_provision/README.md` — Wi-Fi provisioning component;
   its `assets/*.html` files are captive-portal pages served by the firmware.

@@ -245,8 +245,11 @@ void WordHome(const wqn::WordAppSnapshot& word)
 
 void WordComplete(const wqn::WordAppSnapshot& word)
 {
-    WordText(kWordLeft, 44, word.review_complete_empty ? "今天没有到期单词" : "本轮复习完成", 24);
-    if (word.review_complete_empty) {
+    WordText(kWordLeft, 44, word.review_queue_unavailable ? "到期队列暂不可用" : word.review_complete_empty ? "今天没有到期单词" : "本轮复习完成", 24);
+    if (word.review_queue_unavailable) {
+        WordText(kWordLeft, 94, "联网后更新到期队列。");
+        WordText(kWordLeft, 120, "也可以继续顺序过词库。");
+    } else if (word.review_complete_empty) {
         WordText(kWordLeft, 94, "当前词库到期 0 词。");
         WordText(kWordLeft, 120, "可以继续顺序学习，或稍后再来。");
     } else {

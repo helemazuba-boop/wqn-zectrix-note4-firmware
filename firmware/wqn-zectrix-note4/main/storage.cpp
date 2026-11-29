@@ -1,4 +1,6 @@
 #include "storage.h"
+#include "runtime/recovery_journal_source.h"
+#include "runtime/wake_context.h"
 
 #include <algorithm>
 #include <atomic>
@@ -16,10 +18,13 @@
 
 #include "cJSON.h"
 #include "device_protocol/json_depth_guard.h"
+#include "device_protocol/json_syntax_probe.h"
 #include "config.h"
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_spiffs.h"
+#include "mbedtls/sha256.h"
+#include "runtime/pack_stream_path_lease.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -29,6 +34,8 @@
 #include "services/sync_service.h"
 #include "runtime/sleep_coordinator.h"
 #include "runtime/storage_schema.h"
+#include "runtime/storage_evidence.h"
+#include "runtime/nvs_typed_value.h"
 #include "runtime/storage_temp_file_lease.h"
 #include "services/storage_service.h"
 #include "sdkconfig.h"
@@ -260,18 +267,25 @@ esp_err_t LoadStringFromNvs(const char* key, std::string* value)
     }
     ESP_RETURN_ON_ERROR(result, kTag, "open NVS namespace");
 
-    size_t required_size = 0;
-    result = nvs_get_str(nvs.handle, key, nullptr, &required_size);
-    if (result == ESP_ERR_NVS_NOT_FOUND) {
+    bool present = false;
+    ESP_RETURN_ON_ERROR(
+        wqn::runtime::ReadNvsTypedPresence(nvs.handle, key, NVS_TYPE_STR, &present),
+        kTag, "check NVS string type");
+    if (!present) {
         value->clear();
         return ESP_OK;
     }
+    size_t required_size = 0;
+    result = nvs_get_str(nvs.handle, key, nullptr, &required_size);
     ESP_RETURN_ON_ERROR(result, kTag, "measure NVS string");
+    if (required_size == 0) return ESP_ERR_INVALID_SIZE;
 
     std::vector<char> buffer(required_size);
+    const size_t measured_size = required_size;
     ESP_RETURN_ON_ERROR(nvs_get_str(nvs.handle, key, buffer.data(), &required_size), kTag, "read NVS string");
-
-    *value = std::string(buffer.data());
+    if (required_size != measured_size || buffer.back() != '\0' ||
+        std::memchr(buffer.data(), '\0', measured_size - 1) != nullptr) return ESP_ERR_INVALID_SIZE;
+    value->assign(buffer.data(), measured_size - 1);
     return ESP_OK;
 }
 
@@ -319,11 +333,15 @@ esp_err_t LoadU64FromNvs(const char* key, uint64_t* value, bool* found)
     }
     ESP_RETURN_ON_ERROR(result, kTag, "open NVS namespace");
 
-    result = nvs_get_u64(nvs.handle, key, value);
-    if (result == ESP_ERR_NVS_NOT_FOUND) {
-        return ESP_OK;
-    }
+    bool present = false;
+    ESP_RETURN_ON_ERROR(
+        wqn::runtime::ReadNvsTypedPresence(nvs.handle, key, NVS_TYPE_U64, &present),
+        kTag, "check NVS u64 type");
+    if (!present) return ESP_OK;
+    uint64_t internal = 0;
+    result = nvs_get_u64(nvs.handle, key, &internal);
     ESP_RETURN_ON_ERROR(result, kTag, "read NVS u64");
+    *value = internal;
     *found = true;
     return ESP_OK;
 }
@@ -371,18 +389,26 @@ esp_err_t LoadBlobFromNvs(const char* key, std::string* value)
     }
     ESP_RETURN_ON_ERROR(result, kTag, "open NVS namespace");
 
-    size_t required_size = 0;
-    result = nvs_get_blob(nvs.handle, key, nullptr, &required_size);
-    if (result == ESP_ERR_NVS_NOT_FOUND) {
+    bool present = false;
+    ESP_RETURN_ON_ERROR(
+        wqn::runtime::ReadNvsTypedPresence(nvs.handle, key, NVS_TYPE_BLOB, &present),
+        kTag, "check NVS blob type");
+    if (!present) {
         value->clear();
         return ESP_OK;
     }
+    size_t required_size = 0;
+    result = nvs_get_blob(nvs.handle, key, nullptr, &required_size);
     ESP_RETURN_ON_ERROR(result, kTag, "measure NVS blob");
 
     std::vector<char> buffer(required_size);
-    ESP_RETURN_ON_ERROR(nvs_get_blob(nvs.handle, key, buffer.data(), &required_size), kTag, "read NVS blob");
-
-    value->assign(buffer.data(), required_size);
+    const size_t measured_size = required_size;
+    char empty = 0;
+    void* destination = buffer.empty() ? static_cast<void*>(&empty) : buffer.data();
+    ESP_RETURN_ON_ERROR(nvs_get_blob(nvs.handle, key, destination, &required_size), kTag, "read NVS blob");
+    if (required_size != measured_size) return ESP_ERR_INVALID_SIZE;
+    if (buffer.empty()) value->clear();
+    else value->assign(buffer.data(), required_size);
     return ESP_OK;
 }
 
@@ -467,7 +493,11 @@ esp_err_t InitStoragePartition()
     config.format_if_mount_failed = false;
 
     esp_err_t result = esp_vfs_spiffs_register(&config);
-    if (result == ESP_ERR_INVALID_STATE) {
+    // IDF also returns INVALID_STATE for exhausted mount slots and unsupported
+    // encrypted partitions. Only a mounted instance of OUR partition is an
+    // idempotent success; otherwise preserve the error for boot recovery.
+    if (result == ESP_ERR_INVALID_STATE &&
+        esp_spiffs_mounted(kStoragePartitionLabel)) {
         return ESP_OK;
     }
     ESP_RETURN_ON_ERROR(result, kTag, "mount storage SPIFFS");
@@ -573,10 +603,38 @@ esp_err_t ReadStorageTextFile(const char* path, std::string* output)
     return std::fclose(file) == 0 ? ESP_OK : ESP_FAIL;
 }
 
+// Raw zero bytes retain the existing corrupt-frame policy. Active or malformed
+// Unicode escapes that cJSON would collapse must preserve their durable source.
+bool SyncJournalHasUnrepresentableStrings(const std::string& payload)
+{
+    return payload.find('\0') == std::string::npos &&
+        !wqn::protocol::JsonStringsRepresentable(payload.data(), payload.size());
+}
+
 esp_err_t ParseSyncJournalPayload(const std::string& payload, wqn::SyncJournal* journal);
 
 esp_err_t WriteSyncJournalFileAtomic(const std::string& payload)
 {
+    // Classify durable sources before creating/truncating a staging file.
+    // Unsupported strings and decode OOM are not permission to remove a
+    // checkpoint, fall back to an older identity, or overwrite its backup.
+    std::string previous_payload;
+    wqn::SyncJournal previous;
+    const esp_err_t read_result = ReadStorageTextFile(kSyncJournalPath, &previous_payload);
+    const esp_err_t parse_result = read_result == ESP_OK
+        ? ParseSyncJournalPayload(previous_payload, &previous) : read_result;
+    if (parse_result == ESP_ERR_NOT_SUPPORTED || parse_result == ESP_ERR_NO_MEM) return parse_result;
+    if (read_result != ESP_OK && read_result != ESP_ERR_NOT_FOUND &&
+        read_result != ESP_ERR_INVALID_STATE) return ESP_FAIL;
+    const bool primary_valid = parse_result == ESP_OK;
+    std::string backup_payload;
+    const esp_err_t backup_read = ReadStorageTextFile(kSyncJournalBackupPath, &backup_payload);
+    if (backup_read == ESP_OK && SyncJournalHasUnrepresentableStrings(backup_payload)) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    if (backup_read != ESP_OK && backup_read != ESP_ERR_NOT_FOUND &&
+        backup_read != ESP_ERR_INVALID_STATE) return ESP_FAIL;
+
     FILE* file = std::fopen(kSyncJournalTempPath, "wb");
     if (file == nullptr) {
         return ESP_FAIL;
@@ -587,19 +645,6 @@ esp_err_t WriteSyncJournalFileAtomic(const std::string& payload)
         ::fsync(fileno(file)) == 0;
     const bool closed = std::fclose(file) == 0;
     if (!complete || !flushed || !closed) {
-        std::remove(kSyncJournalTempPath);
-        return ESP_FAIL;
-    }
-    // Never rotate a corrupt primary over the valid backup we recovered from.
-    // Until the new primary is published, retain at least the previous valid
-    // source. API-call fault seams verify this ordering, not NOR power safety.
-    std::string previous_payload;
-    wqn::SyncJournal previous;
-    const esp_err_t read_result = ReadStorageTextFile(kSyncJournalPath, &previous_payload);
-    const bool primary_valid = read_result == ESP_OK &&
-        ParseSyncJournalPayload(previous_payload, &previous) == ESP_OK;
-    if (read_result != ESP_OK && read_result != ESP_ERR_NOT_FOUND &&
-        read_result != ESP_ERR_INVALID_STATE) {
         std::remove(kSyncJournalTempPath);
         return ESP_FAIL;
     }
@@ -820,10 +865,13 @@ esp_err_t ParseSyncJournalPayload(
     if (payload.empty() || payload.find('\0') != std::string::npos) {
         return ESP_ERR_INVALID_STATE;
     }
-    cJSON* root = wqn::protocol::JsonNestingWithinLimit(
-                      payload.data(), payload.size())
-        ? cJSON_ParseWithOpts(payload.c_str(), nullptr, true)
-        : nullptr;
+    if (SyncJournalHasUnrepresentableStrings(payload)) return ESP_ERR_NOT_SUPPORTED;
+    if (!wqn::protocol::JsonNestingWithinLimit(payload.data(), payload.size())) return ESP_ERR_INVALID_STATE;
+    cJSON* root = cJSON_ParseWithOpts(payload.c_str(), nullptr, true);
+    if (root == nullptr) {
+        return wqn::protocol::JsonSyntaxProbe(payload).Complete()
+            ? ESP_ERR_NO_MEM : ESP_ERR_INVALID_STATE;
+    }
     if (!cJSON_IsObject(root)) {
         cJSON_Delete(root);
         return ESP_ERR_INVALID_STATE;
@@ -947,6 +995,21 @@ bool IsValidAccessToken(const std::string& token)
     return true;
 }
 
+esp_err_t MountStorageForPendingRepairOnOwner()
+{
+    runtime::StorageEvidenceBootContext boot;
+    auto error=runtime::ReadStorageEvidenceBootContextOnOwner(&boot);
+    if (error!=ESP_OK) return error;
+    if (boot.preservation_only || boot.observed_generation!=runtime::kStorageSchemaGeneration)
+        return ESP_ERR_INVALID_STATE;
+    runtime::StorageRecoverySnapshot snapshot;
+    error=runtime::InspectStorageRecovery(&snapshot);
+    if (error!=ESP_OK) return error;
+    if (snapshot.repair.phase==runtime::StorageRepairPhase::kNone ||
+        snapshot.repair.phase==runtime::StorageRepairPhase::kUnreadable) return ESP_ERR_INVALID_STATE;
+    return InitStoragePartition();
+}
+
 esp_err_t InitStorage()
 {
     // EnsureStorageSchema() has already initialized and validated default NVS.
@@ -961,6 +1024,21 @@ esp_err_t InitStorage()
     ESP_LOGI(kTag, "NVS ready");
     ESP_RETURN_ON_ERROR(InitStoragePartition(), kTag, "init storage partition");
     ESP_RETURN_ON_ERROR(services::StartStorageService(), kTag, "start storage service");
+    // Determine definite, unrecoverable CRC damage before any ordinary
+    // migration or session cleanup can change the sources for export.
+    if (!runtime::GetWakeContext().deep_sleep_resume) {
+        uint8_t journal_hold = 0;
+        const auto outbox_probe = services::ExecuteStorageTransactionNamed(
+            [](void* output) -> esp_err_t {
+                *static_cast<uint8_t*>(output) = runtime::ProbeRecoveryJournalBootHoldOnOwner(
+                    {esp_timer_get_time() + 1500000, nullptr, nullptr});
+                return ESP_OK;
+            }, &journal_hold, "boot-study-outbox-probe");
+        if (outbox_probe == ESP_OK && journal_hold != 0) {
+            ESP_LOGW(kTag, "study outbox has no usable copy: domains=%u", static_cast<unsigned>(journal_hold));
+            return ESP_ERR_INVALID_CRC;
+        }
+    }
     // [deck-scope] Replay an interrupted default-deck change and seed the
     // scope-generation cache BEFORE any word session can be loaded. A failure
     // here MUST abort startup into the existing storage recovery mode: the
@@ -1048,24 +1126,30 @@ bool ReadStorageCapacitySnapshot(StorageCapacitySnapshot* snapshot)
 // the existing error and retry behavior.
 esp_err_t SaveWordSessionCursorNvs(const char* key, const void* record, size_t size)
 {
+    if (key == nullptr || record == nullptr || size == 0) return ESP_ERR_INVALID_ARG;
     NvsHandle nvs;
     ESP_RETURN_ON_ERROR(
         nvs_open(WQN_NVS_NAMESPACE, NVS_READWRITE, &nvs.handle), kTag, "open NVS namespace");
 
+    bool present = false;
+    ESP_RETURN_ON_ERROR(
+        runtime::ReadNvsTypedPresence(nvs.handle, key, NVS_TYPE_BLOB, &present),
+        kTag, "check existing word session cursor type");
     size_t existing_size = 0;
-    esp_err_t result = nvs_get_blob(nvs.handle, key, nullptr, &existing_size);
-    if (result == ESP_ERR_NVS_NOT_FOUND) {
-        existing_size = 0;
-    } else {
+    esp_err_t result = ESP_OK;
+    if (present) {
+        result = nvs_get_blob(nvs.handle, key, nullptr, &existing_size);
         ESP_RETURN_ON_ERROR(result, kTag, "measure existing word session cursor");
+        if (existing_size != size) return ESP_ERR_INVALID_SIZE;
     }
 
-    bool changed = existing_size != size;
+    bool changed = !present;
     if (!changed) {
         std::vector<uint8_t> existing(size);
         ESP_RETURN_ON_ERROR(
             nvs_get_blob(nvs.handle, key, existing.data(), &existing_size), kTag,
             "read existing word session cursor");
+        if (existing_size != size) return ESP_ERR_INVALID_SIZE;
         changed = std::memcmp(existing.data(), record, size) != 0;
     }
 
@@ -1092,6 +1176,7 @@ esp_err_t SaveWordSessionCursorNvs(const char* key, const void* record, size_t s
 // NOT_FOUND is success: clearing a mode that never had a cursor is normal.
 esp_err_t ClearWordSessionCursorNvs(const char* key)
 {
+    if (key == nullptr) return ESP_ERR_INVALID_ARG;
     NvsHandle nvs;
     esp_err_t result = nvs_open(WQN_NVS_NAMESPACE, NVS_READWRITE, &nvs.handle);
     if (result == ESP_ERR_NVS_NOT_FOUND) {
@@ -1099,10 +1184,12 @@ esp_err_t ClearWordSessionCursorNvs(const char* key)
     }
     ESP_RETURN_ON_ERROR(result, kTag, "open NVS namespace");
 
+    bool present = false;
+    ESP_RETURN_ON_ERROR(
+        runtime::ReadNvsTypedPresence(nvs.handle, key, NVS_TYPE_BLOB, &present),
+        kTag, "check word cursor type before clear");
+    if (!present) return ESP_OK;
     result = nvs_erase_key(nvs.handle, key);
-    if (result == ESP_ERR_NVS_NOT_FOUND) {
-        return ESP_OK;
-    }
     if (result != ESP_OK) {
         return result;
     }
@@ -1112,7 +1199,7 @@ esp_err_t ClearWordSessionCursorNvs(const char* key)
 
 esp_err_t LoadWordSessionCursorNvs(const char* key, void* record, size_t size, bool* found)
 {
-    if (found == nullptr || record == nullptr) {
+    if (found == nullptr || record == nullptr || key == nullptr || size == 0) {
         return ESP_ERR_INVALID_ARG;
     }
     *found = false;
@@ -1124,22 +1211,24 @@ esp_err_t LoadWordSessionCursorNvs(const char* key, void* record, size_t size, b
     }
     ESP_RETURN_ON_ERROR(result, kTag, "open NVS namespace");
 
+    bool present = false;
+    ESP_RETURN_ON_ERROR(
+        runtime::ReadNvsTypedPresence(nvs.handle, key, NVS_TYPE_BLOB, &present),
+        kTag, "check word session cursor type");
+    if (!present) return ESP_OK;
     size_t stored_size = 0;
     result = nvs_get_blob(nvs.handle, key, nullptr, &stored_size);
-    if (result == ESP_ERR_NVS_NOT_FOUND) {
-        return ESP_OK;
-    }
     ESP_RETURN_ON_ERROR(result, kTag, "measure word session cursor");
     if (stored_size != size) {
-        // A size change means a different schema generation of the cursor
-        // record. Treat it as absent rather than as corrupt: the legacy
-        // .cur file below is a better source than a half-shaped NVS value.
-        ESP_LOGW(kTag, "word session cursor size %u != %u, ignoring", (unsigned)stored_size,
+        // Present unknown bytes are not absence. A stale legacy cursor cannot
+        // establish the disposition of a newer/corrupt NVS value.
+        ESP_LOGW(kTag, "word session cursor size %u != %u, preserving", (unsigned)stored_size,
                  (unsigned)size);
-        return ESP_OK;
+        return ESP_ERR_INVALID_SIZE;
     }
     ESP_RETURN_ON_ERROR(
         nvs_get_blob(nvs.handle, key, record, &stored_size), kTag, "read word session cursor");
+    if (stored_size != size) return ESP_ERR_INVALID_SIZE;
     *found = true;
     return ESP_OK;
 }
@@ -1246,6 +1335,10 @@ esp_err_t LoadSyncJournal(SyncJournal* journal)
         primary_result = ParseSyncJournalPayload(payload, journal);
         if (primary_result == ESP_OK) {
             return ESP_OK;
+        }
+        if (primary_result == ESP_ERR_NOT_SUPPORTED || primary_result == ESP_ERR_NO_MEM) {
+            ESP_LOGW(kTag, "primary sync journal requires preservation: %s", esp_err_to_name(primary_result));
+            return primary_result;
         }
         ESP_LOGW(kTag, "primary sync journal invalid; trying backup");
     } else if (primary_result != ESP_ERR_NOT_FOUND) {
@@ -1565,23 +1658,6 @@ esp_err_t SaveAgentDetailLevelForeground(uint8_t level)
         SaveU64Transaction, &context, "save-agent-detail");
 }
 
-esp_err_t LoadDefaultWordDeckId(std::string* deck_id)
-{
-    if (deck_id == nullptr) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    deck_id->clear();
-    // LoadStringFromNvs maps a missing key to ESP_OK + empty (unset = all
-    // decks).
-    const esp_err_t result = LoadStringFromNvs(kDefaultWordDeckKey, deck_id);
-    if (result == ESP_OK && !deck_id->empty() && deck_id->size() != 36) {
-        // Anything but a UUID is treated as unset rather than poisoning the
-        // word scope forever.
-        deck_id->clear();
-    }
-    return result;
-}
-
 esp_err_t LoadWordSequentialCursor(uint32_t* cursor)
 {
     if (cursor == nullptr) {
@@ -1618,8 +1694,12 @@ esp_err_t SaveWordSequentialCursor(uint32_t cursor)
         return ESP_ERR_INVALID_STATE;
     }
     U64WriteContext context = {kWordSequentialCursorKey, cursor};
+    const auto save = [](void* opaque) -> esp_err_t {
+        if (!IsWordDeckScopeReady()) return ESP_ERR_INVALID_STATE;
+        return SaveU64Transaction(opaque);
+    };
     return services::ExecuteForegroundStorageTransaction(
-        SaveU64Transaction, &context, "word-sequential-cursor");
+        save, &context, "word-sequential-cursor");
 }
 
 namespace {
@@ -1634,12 +1714,80 @@ namespace {
 constexpr const char* kDeckScopeMarkerKey = "word_deck_chg";
 constexpr const char* kDeckScopeGenKey = "word_deck_gen";
 std::atomic<uint32_t> g_deck_scope_generation{0};
+std::atomic<bool> g_deck_scope_ready{false};
+bool g_deck_scope_tail_active = false;  // Storage owner only; never read off-owner.
+
+struct DeckScopeTailGuard {
+    bool previous = g_deck_scope_tail_active;
+    DeckScopeTailGuard() { g_deck_scope_tail_active = true; }
+    ~DeckScopeTailGuard() { g_deck_scope_tail_active = previous; }
+};
+
+struct DeckScopeRecoveryContext {
+    bool hold_unready = false;
+    bool replayed = false;
+    std::array<char, 37> deck{};
+    size_t deck_size = 0;
+};
+
+bool IsDeckScopeId(const char* value, size_t size)
+{
+    if (size == 0) return true;  // All decks.
+    if (value == nullptr || size != 36) return false;
+    for (size_t i = 0; i < size; ++i) {
+        const char c = value[i];
+        const bool separator = i == 8 || i == 13 || i == 18 || i == 23;
+        const bool hyphen = separator && c == '-';
+        const bool hex = !separator && ((c >= '0' && c <= '9') ||
+            (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'));
+        if (!hyphen && !hex) return false;
+    }
+    return true;
+}
+
+struct DeckScopeText {
+    // 10 decimal u32 digits + separator + 36 UUID characters + NUL.
+    std::array<char, 48> bytes{};
+    size_t size = 0;
+    bool found = false;
+};
+
+// Storage owner only. Keep present-empty, malformed and missing distinguishable;
+// never allocate from an untrusted NVS length or accept only its C-string prefix.
+esp_err_t LoadDeckScopeTextLocked(const char* key, DeckScopeText* value)
+{
+    *value = {};
+    NvsHandle nvs;
+    esp_err_t result = nvs_open(WQN_NVS_NAMESPACE, NVS_READONLY, &nvs.handle);
+    if (result == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
+    ESP_RETURN_ON_ERROR(result, kTag, "deck scope: open metadata");
+    bool present = false;
+    ESP_RETURN_ON_ERROR(
+        wqn::runtime::ReadNvsTypedPresence(nvs.handle, key, NVS_TYPE_STR, &present),
+        kTag, "deck scope: check metadata type");
+    if (!present) return ESP_OK;
+    size_t measured = 0;
+    result = nvs_get_str(nvs.handle, key, nullptr, &measured);
+    ESP_RETURN_ON_ERROR(result, kTag, "deck scope: measure metadata");
+    value->found = true;
+    if (measured == 0 || measured > value->bytes.size()) return ESP_ERR_INVALID_SIZE;
+    std::array<char, 48> raw{};  // NVS output stays on the owner's internal stack.
+    size_t actual = measured;
+    ESP_RETURN_ON_ERROR(nvs_get_str(nvs.handle, key, raw.data(), &actual),
+                        kTag, "deck scope: read metadata");
+    if (actual != measured || raw[measured - 1] != '\0' ||
+        std::memchr(raw.data(), '\0', measured - 1) != nullptr) return ESP_ERR_INVALID_SIZE;
+    value->bytes = raw;
+    value->size = measured - 1;
+    return ESP_OK;
+}
 
 // Replays the tail of the change protocol. Idempotent: session-file removal
 // tolerates ENOENT, NVS writes overwrite. STORAGE TASK ONLY (the direct
 // ClearPersistedWordSession calls rely on the service-task passthrough).
 esp_err_t ApplyDeckScopeChangeLocked(uint32_t target_generation, const std::string& deck_id)
 {
+    DeckScopeTailGuard cleanup;
     // [word-modes-v2] Every resumable word session mode must be dropped here:
     // a session pinned to the old deck scope can never be resumed, and leaving
     // the file behind only confuses boot recovery.
@@ -1664,6 +1812,18 @@ esp_err_t ApplyDeckScopeChangeLocked(uint32_t target_generation, const std::stri
     }
     ESP_RETURN_ON_ERROR(SaveU64ToNvsRaw(kDeckScopeGenKey, target_generation),
                         kTag, "deck change: save scope generation");
+    // [deck-scope] The library walk's cursor indexes the scoped library, so a
+    // default-deck change must reset it too. Use the SAME raw NVS helper the
+    // foreground SaveWordSequentialCursor writes through (kWordSequentialCursorKey
+    // is a u64 slot), inside this one StorageService transaction -- opening a
+    // second foreground transaction here would break the marker protocol's
+    // "one recoverable tail" property. Placed before the marker clear so a
+    // failure at any step leaves the marker present: boot recovery replays this
+    // whole idempotent tail, including the cursor reset, covering the window
+    // where the cursor write failed. Matches WordSessionScopeResetTransaction.
+    ESP_RETURN_ON_ERROR(
+        SaveU64ToNvsRaw(kWordSequentialCursorKey, 0), kTag,
+        "deck change: clear sequential cursor");
     ESP_RETURN_ON_ERROR(ClearNvsKeyRaw(kDeckScopeMarkerKey), kTag,
                         "deck change: clear marker");
     g_deck_scope_generation.store(target_generation, std::memory_order_release);
@@ -1674,11 +1834,101 @@ struct DeckScopeChangeContext {
     const std::string* deck_id;
 };
 
+esp_err_t RecoverDeckScopeTransaction(void* opaque)
+{
+    g_deck_scope_ready.store(false, std::memory_order_release);
+    auto* recovery = static_cast<DeckScopeRecoveryContext*>(opaque);
+    // Unknown/future scope bytes must survive for maintenance, not be narrowed
+    // into a known generation. Publish the cache only after evidence is valid.
+    uint64_t committed = 0;
+    bool found = false;
+    ESP_RETURN_ON_ERROR(LoadU64FromNvs(kDeckScopeGenKey, &committed, &found),
+                        kTag, "deck recover: load generation");
+    if (found && committed > UINT32_MAX) {
+        ESP_LOGW(kTag, "deck recover: unsupported committed generation preserved");
+        return ESP_ERR_INVALID_STATE;
+    }
+    const uint32_t committed_generation = found ? static_cast<uint32_t>(committed) : 0;
+    DeckScopeText marker;
+    ESP_RETURN_ON_ERROR(LoadDeckScopeTextLocked(kDeckScopeMarkerKey, &marker),
+                        kTag, "deck recover: load marker");
+    DeckScopeText saved_deck;
+    ESP_RETURN_ON_ERROR(LoadDeckScopeTextLocked(kDefaultWordDeckKey, &saved_deck),
+                        kTag, "deck recover: load committed deck");
+    if (!IsDeckScopeId(saved_deck.bytes.data(), saved_deck.size)) return ESP_ERR_INVALID_STATE;
+    if (!marker.found) {
+        g_deck_scope_generation.store(committed_generation, std::memory_order_release);
+        if (recovery == nullptr || !recovery->hold_unready)
+            g_deck_scope_ready.store(true, std::memory_order_release);
+        return ESP_OK;  // no interrupted change
+    }
+    size_t split = 0;
+    while (split < marker.size && marker.bytes[split] != '|') ++split;
+    uint32_t target_generation = 0;
+    bool parsed_ok = split > 0 && split <= 10 && split < marker.size;
+    for (size_t i = 0; parsed_ok && i < split; ++i) {
+        const char c = marker.bytes[i];
+        if (c < '0' || c > '9' ||
+            target_generation > (UINT32_MAX - static_cast<uint32_t>(c - '0')) / 10) {
+            parsed_ok = false;
+        } else {
+            target_generation = target_generation * 10 + static_cast<uint32_t>(c - '0');
+        }
+    }
+    const size_t deck_size = split < marker.size ? marker.size - split - 1 : 0;
+    const char* deck = marker.bytes.data() + std::min(split + 1, marker.size);
+    uint32_t successor = committed_generation + 1;
+    if (successor == 0) successor = 1;
+    const bool deck_ok = IsDeckScopeId(deck, deck_size);
+    const bool generation_ok = parsed_ok && target_generation != 0 &&
+        (target_generation == committed_generation || target_generation == successor);
+    if (!deck_ok || !generation_ok) {
+        ESP_LOGW(kTag, "deck recover: malformed marker preserved");
+        return ESP_ERR_INVALID_STATE;  // Preserve unknown marker bytes.
+    }
+    if (target_generation == committed_generation) {
+        // The tail saves the deck BEFORE the generation. A same-generation
+        // marker with a different deck cannot come from a legal interrupted tail.
+        if (!IsDeckScopeId(saved_deck.bytes.data(), saved_deck.size) ||
+            saved_deck.size != deck_size ||
+            std::memcmp(saved_deck.bytes.data(), deck, deck_size) != 0) {
+            ESP_LOGW(kTag, "deck recover: conflicting committed deck preserved");
+            return ESP_ERR_INVALID_STATE;
+        }
+    }
+    const std::string deck_id(deck, deck_size);
+    ESP_LOGW(kTag,
+             "deck recover: replaying interrupted change: gen=%u deck=%s",
+             static_cast<unsigned>(target_generation),
+             deck_id.empty() ? "all" : deck_id.c_str());
+    const esp_err_t result = ApplyDeckScopeChangeLocked(target_generation, deck_id);
+    if (result != ESP_OK) return result;
+    if (recovery != nullptr) {
+        recovery->replayed = true;
+        recovery->deck_size = deck_size;
+        std::memcpy(recovery->deck.data(), deck, deck_size);
+    }
+    if (recovery == nullptr || !recovery->hold_unready)
+        g_deck_scope_ready.store(true, std::memory_order_release);
+    return ESP_OK;
+}
+
 esp_err_t DeckScopeChangeTransaction(void* opaque)
 {
     auto* context = static_cast<DeckScopeChangeContext*>(opaque);
     if (context == nullptr || context->deck_id == nullptr) {
         return ESP_ERR_INVALID_ARG;
+    }
+    // Never overwrite an unresolved marker. Finish its validated tail first,
+    // keeping business work fenced through a possible second, new switch.
+    g_deck_scope_ready.store(false, std::memory_order_release);
+    DeckScopeRecoveryContext recovery;
+    recovery.hold_unready = true;
+    ESP_RETURN_ON_ERROR(RecoverDeckScopeTransaction(&recovery), kTag, "deck change: recover prior tail");
+    if (recovery.replayed && recovery.deck_size == context->deck_id->size() &&
+        std::memcmp(recovery.deck.data(), context->deck_id->data(), recovery.deck_size) == 0) {
+        g_deck_scope_ready.store(true, std::memory_order_release);
+        return ESP_OK;  // This retry has completed its original durable intent.
     }
     const uint32_t committed_generation =
         g_deck_scope_generation.load(std::memory_order_acquire);
@@ -1694,68 +1944,9 @@ esp_err_t DeckScopeChangeTransaction(void* opaque)
             kDeckScopeMarkerKey,
             std::to_string(target_generation) + "|" + *context->deck_id),
         kTag, "deck change: write marker");
-    return ApplyDeckScopeChangeLocked(target_generation, *context->deck_id);
-}
-
-esp_err_t RecoverDeckScopeTransaction(void*)
-{
-    // Seed the generation cache from the committed value first.
-    uint64_t committed = 0;
-    bool found = false;
-    ESP_RETURN_ON_ERROR(LoadU64FromNvs(kDeckScopeGenKey, &committed, &found),
-                        kTag, "deck recover: load generation");
-    g_deck_scope_generation.store(
-        found ? static_cast<uint32_t>(committed) : 0, std::memory_order_release);
-
-    std::string marker;
-    ESP_RETURN_ON_ERROR(LoadStringFromNvs(kDeckScopeMarkerKey, &marker),
-                        kTag, "deck recover: load marker");
-    if (marker.empty()) {
-        return ESP_OK;  // no interrupted change
-    }
-    const size_t split = marker.find('|');
-    uint32_t target_generation = 0;
-    bool parsed_ok = false;
-    if (split != std::string::npos && split > 0) {
-        const std::string generation_text = marker.substr(0, split);
-        errno = 0;
-        char* end = nullptr;
-        const unsigned long parsed =
-            std::strtoul(generation_text.c_str(), &end, 10);
-        // Full consumption and no overflow (ERANGE surfaces via errno; on this
-        // 32-bit target unsigned long IS uint32). 0 stays the sentinel.
-        if (errno == 0 && end != nullptr && *end == '\0' &&
-            end != generation_text.c_str() && parsed != 0) {
-            target_generation = static_cast<uint32_t>(parsed);
-            parsed_ok = true;
-        }
-    }
-    const std::string deck_id =
-        split == std::string::npos ? std::string() : marker.substr(split + 1);
-    // The deck must be empty (all decks) or a UUID, and the target generation
-    // must be the committed one (crash after the generation save) or its
-    // successor (crash before it, accounting for the wrap-skip over 0).
-    uint32_t successor =
-        g_deck_scope_generation.load(std::memory_order_acquire) + 1;
-    if (successor == 0) {
-        successor = 1;
-    }
-    const bool deck_ok = deck_id.empty() || deck_id.size() == 36;
-    const bool generation_ok = parsed_ok &&
-        (target_generation == g_deck_scope_generation.load(std::memory_order_acquire) ||
-         target_generation == successor);
-    if (!deck_ok || !generation_ok) {
-        // Corrupt marker: drop it rather than replaying garbage as a switch.
-        // The committed deck/generation stay as-is; sessions may already be
-        // cleared, which is safe (they are only browse cursors).
-        ESP_LOGW(kTag, "deck recover: malformed marker '%s' dropped", marker.c_str());
-        return ClearNvsKeyRaw(kDeckScopeMarkerKey);
-    }
-    ESP_LOGW(kTag,
-             "deck recover: replaying interrupted change: gen=%u deck=%s",
-             static_cast<unsigned>(target_generation),
-             deck_id.empty() ? "all" : deck_id.c_str());
-    return ApplyDeckScopeChangeLocked(target_generation, deck_id);
+    const esp_err_t result = ApplyDeckScopeChangeLocked(target_generation, *context->deck_id);
+    if (result == ESP_OK) g_deck_scope_ready.store(true, std::memory_order_release);
+    return result;
 }
 
 }  // namespace
@@ -1766,7 +1957,7 @@ esp_err_t ChangeDefaultWordDeckForeground(const std::string& deck_id)
     if (!write) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (!deck_id.empty() && deck_id.size() != 36) {
+    if (!IsDeckScopeId(deck_id.data(), deck_id.size())) {
         return ESP_ERR_INVALID_ARG;
     }
     DeckScopeChangeContext context{&deck_id};
@@ -1789,6 +1980,7 @@ esp_err_t ChangeDefaultWordDeckForeground(const std::string& deck_id)
 
 esp_err_t WordSessionScopeResetTransaction(void*)
 {
+    if (!IsWordDeckScopeReady()) return ESP_ERR_INVALID_STATE;
     const uint32_t committed = g_deck_scope_generation.load(std::memory_order_acquire);
     uint32_t target_generation = committed + 1;
     if (target_generation == 0) {
@@ -1847,6 +2039,192 @@ esp_err_t ResetWordSessionScope()
 uint32_t GetDeckScopeGeneration()
 {
     return g_deck_scope_generation.load(std::memory_order_acquire);
+}
+
+bool IsWordDeckScopeReady()
+{
+    return g_deck_scope_ready.load(std::memory_order_acquire);
+}
+
+bool IsDeckScopeCleanupOnStorageOwner()
+{
+    return services::IsStorageServiceTask() && g_deck_scope_tail_active;
+}
+
+esp_err_t LoadDefaultWordDeckId(std::string* deck_id)
+{
+    if (deck_id == nullptr) return ESP_ERR_INVALID_ARG;
+    deck_id->clear();
+    const auto load = [](void* opaque) -> esp_err_t {
+        if (!IsWordDeckScopeReady()) return ESP_ERR_INVALID_STATE;
+        auto* out = static_cast<std::string*>(opaque);
+        DeckScopeText deck;
+        esp_err_t result = LoadDeckScopeTextLocked(kDefaultWordDeckKey, &deck);
+        if (result == ESP_OK && !IsDeckScopeId(deck.bytes.data(), deck.size)) result = ESP_ERR_INVALID_STATE;
+        if (result != ESP_OK) {
+            g_deck_scope_ready.store(false, std::memory_order_release);
+            return result;
+        }
+        out->assign(deck.bytes.data(), deck.size);
+        return ESP_OK;
+    };
+    return services::ExecuteStorageTransactionNamed(load, deck_id, "load-default-word-deck");
+}
+
+esp_err_t InspectWordRecoveryNvsOnStorageOwner(WordRecoveryNvsSnapshot* snapshot)
+{
+    if (snapshot == nullptr) return ESP_ERR_INVALID_ARG;
+    *snapshot = {};
+    if (!services::IsStorageServiceTask()) {
+        snapshot->error = ESP_ERR_INVALID_STATE;
+        return snapshot->error;
+    }
+    snapshot->cached_scope_generation_before = GetDeckScopeGeneration();
+    NvsHandle nvs;
+    esp_err_t result = nvs_open(WQN_NVS_NAMESPACE, NVS_READONLY, &nvs.handle);
+    snapshot->namespace_error = result;
+    if (result == ESP_ERR_NVS_NOT_FOUND) {
+        snapshot->namespace_error = snapshot->scope_error = snapshot->pending_marker_error = ESP_OK;
+        for (auto& cursor : snapshot->cursors) cursor.error = ESP_OK;
+        result = ESP_OK;
+    } else if (result == ESP_OK) {
+        snapshot->namespace_found = true;
+        // Flash-backed NVS writes into internal-stack scratch only, even when
+        // the caller's POD output lives in PSRAM.
+        uint64_t scope = 0;
+        snapshot->scope_error = runtime::ReadNvsTypedPresence(
+            nvs.handle, kDeckScopeGenKey, NVS_TYPE_U64, &snapshot->scope_found);
+        if (snapshot->scope_error == ESP_OK && snapshot->scope_found) {
+            snapshot->scope_error = nvs_get_u64(nvs.handle, kDeckScopeGenKey, &scope);
+            if (snapshot->scope_error == ESP_OK)
+                snapshot->committed_scope_generation = scope;  // Preserve all 64 bits.
+        }
+        if (snapshot->scope_error != ESP_OK) result = snapshot->scope_error;
+        size_t pending_size = 0;
+        snapshot->pending_marker_error = runtime::ReadNvsTypedPresence(
+            nvs.handle, kDeckScopeMarkerKey, NVS_TYPE_STR, &snapshot->pending_marker_found);
+        if (snapshot->pending_marker_error == ESP_OK && snapshot->pending_marker_found) {
+            snapshot->pending_marker_error = nvs_get_str(nvs.handle, kDeckScopeMarkerKey, nullptr, &pending_size);
+            if (snapshot->pending_marker_error == ESP_OK)
+                snapshot->pending_marker_bytes = pending_size;
+        }
+        if (result == ESP_OK && snapshot->pending_marker_error != ESP_OK) result = snapshot->pending_marker_error;
+        constexpr const char* keys[] = {"cur_seq", "cur_rnd", "cur_dic", "cur_rev", "cur_int", "cur_shf", "cur_mis"};
+        static_assert(sizeof(keys) / sizeof(keys[0]) == 7);
+        for (size_t i = 0; i < snapshot->cursors.size(); ++i) {
+            auto& cursor = snapshot->cursors[i];
+            size_t measured = 0;
+            cursor.error = runtime::ReadNvsTypedPresence(
+                nvs.handle, keys[i], NVS_TYPE_BLOB, &cursor.found);
+            if (cursor.error == ESP_OK && cursor.found) {
+                cursor.error = nvs_get_blob(nvs.handle, keys[i], nullptr, &measured);
+                if (cursor.error == ESP_OK) cursor.stored_bytes = measured;
+                if (cursor.error == ESP_OK && measured > cursor.bytes.size()) {
+                    cursor.error = ESP_ERR_INVALID_SIZE;
+                } else if (cursor.error == ESP_OK) {
+                    std::array<uint8_t, 64> raw{};
+                    size_t copied = measured;
+                    cursor.error = nvs_get_blob(nvs.handle, keys[i], raw.data(), &copied);
+                    if (cursor.error == ESP_OK && copied != measured) cursor.error = ESP_ERR_INVALID_SIZE;
+                    if (cursor.error == ESP_OK) {
+                        std::memcpy(cursor.bytes.data(), raw.data(), copied);
+                        cursor.copied_bytes = copied;
+                    }
+                }
+            }
+            if (result == ESP_OK && cursor.error != ESP_OK) result = cursor.error;
+        }
+    }
+    snapshot->cached_scope_generation_after = GetDeckScopeGeneration();
+    if (result == ESP_OK && snapshot->cached_scope_generation_before != snapshot->cached_scope_generation_after) {
+        result = ESP_ERR_INVALID_STATE;
+    }
+    snapshot->error = result;
+    snapshot->read_complete = result == ESP_OK;
+    return result;
+}
+
+esp_err_t InspectStorageRecoveryDomainContextOnOwner(bool include_word_scope,
+    StorageRecoveryDomainContext* output)
+{
+    if(output==nullptr)return ESP_ERR_INVALID_ARG;
+    *output={};output->word_scope_requested=include_word_scope;
+    const auto fail=[&](esp_err_t error){
+        output->read_complete=false;output->pairing_binding_found=false;
+        output->pairing_binding={};return output->error=error;
+    };
+    if(!services::IsStorageServiceTask())return fail(ESP_ERR_INVALID_STATE);
+    runtime::StorageEvidenceBootContext boot;
+    esp_err_t result=runtime::ReadStorageEvidenceBootContextOnOwner(&boot);
+    if(result!=ESP_OK)return fail(result);
+    if(boot.preservation_only||boot.observed_generation!=runtime::kStorageSchemaGeneration||
+       !esp_spiffs_mounted("storage")||runtime::HasActiveStorageTempFileLease()||
+       runtime::HasActivePackStreamPath())return fail(ESP_ERR_INVALID_STATE);
+    NvsHandle nvs;
+    result=nvs_open(WQN_NVS_NAMESPACE,NVS_READONLY,&nvs.handle);
+    if(result==ESP_ERR_NVS_NOT_FOUND){output->read_complete=true;return output->error=ESP_OK;}
+    if(result!=ESP_OK)return fail(result);
+    output->namespace_found=true;
+    const auto text=[&](const char* key,char* raw,size_t capacity,bool* found)->esp_err_t {
+        *found=false;
+        auto error=runtime::ReadNvsTypedPresence(nvs.handle,key,NVS_TYPE_STR,found);
+        if(error!=ESP_OK||!*found)return error;
+        size_t measured=0;
+        error=nvs_get_str(nvs.handle,key,nullptr,&measured);
+        if(error!=ESP_OK)return error;
+        if(measured==0||measured>capacity)return ESP_ERR_INVALID_SIZE;
+        size_t copied=measured;
+        error=nvs_get_str(nvs.handle,key,raw,&copied);
+        if(error!=ESP_OK)return error;
+        if(copied!=measured||raw[measured-1]!=0||std::memchr(raw,0,measured-1)!=nullptr)
+            return ESP_ERR_INVALID_SIZE;
+        return ESP_OK;
+    };
+    if(include_word_scope){
+        std::array<char,37> deck{}; // SDK destinations stay on the internal owner stack.
+        result=text(kDefaultWordDeckKey,deck.data(),deck.size(),&output->default_deck_found);
+        if(result!=ESP_OK)return fail(result);
+        const size_t length=std::strlen(deck.data());
+        if(!IsDeckScopeId(deck.data(),length))return fail(ESP_ERR_INVALID_RESPONSE);
+        output->default_deck=deck;
+        result=runtime::ReadNvsTypedPresence(nvs.handle,kDeckScopeGenKey,NVS_TYPE_U64,
+            &output->scope_generation_found);
+        if(result!=ESP_OK)return fail(result);
+        if(output->scope_generation_found){
+            uint64_t generation=0;
+            result=nvs_get_u64(nvs.handle,kDeckScopeGenKey,&generation);
+            if(result!=ESP_OK)return fail(result);
+            output->scope_generation=generation;
+        }
+        result=runtime::ReadNvsTypedPresence(nvs.handle,kDeckScopeMarkerKey,NVS_TYPE_STR,
+            &output->pending_marker_found);
+        if(result!=ESP_OK)return fail(result);
+        if(output->pending_marker_found){
+            size_t size=0;result=nvs_get_str(nvs.handle,kDeckScopeMarkerKey,nullptr,&size);
+            if(result!=ESP_OK)return fail(result);
+            output->pending_marker_bytes=size;
+        }
+    }
+    struct Secret {
+        std::array<char,65> bytes{};
+        ~Secret(){volatile char* p=bytes.data();for(size_t i=0;i<bytes.size();++i)p[i]=0;}
+    } token;
+    bool found=false;
+    result=text(WQN_NVS_ACCESS_TOKEN_KEY,token.bytes.data(),token.bytes.size(),&found);
+    if(result!=ESP_OK)return fail(result);
+    if(found){
+        // Same byte policy as IsValidAccessToken, without constructing a string.
+        if(std::strlen(token.bytes.data())!=kAccessTokenLength)return fail(ESP_ERR_INVALID_RESPONSE);
+        for(size_t i=0;i<kAccessTokenLength;++i){const char c=token.bytes[i];
+            if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')||(c>='A'&&c<='F')))
+                return fail(ESP_ERR_INVALID_RESPONSE);
+        }
+        std::array<uint8_t,32> digest{};
+        if(mbedtls_sha256(reinterpret_cast<const uint8_t*>(token.bytes.data()),kAccessTokenLength,
+            digest.data(),0)!=0)return fail(ESP_FAIL);
+        output->pairing_binding=digest;output->pairing_binding_found=true;
+    }
+    output->read_complete=true;return output->error=ESP_OK;
 }
 
 std::string AutoSyncIntervalLabel(uint32_t minutes)
@@ -1916,23 +2294,33 @@ esp_err_t LoadVolumePercent(int* percent)
         return ESP_ERR_INVALID_ARG;
     }
     int v = kVolumeDefaultPercent;
-    nvs_handle_t h = 0;
-    esp_err_t ret = nvs_open(kAudioNamespace, NVS_READONLY, &h);
-    if (ret == ESP_OK) {
-        int32_t i32v = 0;
-        esp_err_t gr = nvs_get_i32(h, kVolumeNvsKey, &i32v);
-        if (gr == ESP_ERR_NVS_TYPE_MISMATCH) {
-            // Origin firmware may have stored it as u8.
-            uint8_t u8v = 0;
-            gr = nvs_get_u8(h, kVolumeNvsKey, &u8v);
-            if (gr == ESP_OK) v = static_cast<int>(u8v);
-        } else if (gr == ESP_OK) {
-            v = static_cast<int>(i32v);
-        }
-        nvs_close(h);
-    } else if (ret == ESP_ERR_NVS_NOT_FOUND) {
+    NvsHandle nvs;
+    esp_err_t ret = nvs_open(kAudioNamespace, NVS_READONLY, &nvs.handle);
+    if (ret == ESP_ERR_NVS_NOT_FOUND) {
         // Namespace doesn't exist yet (first boot) - use default.
-        ret = ESP_OK;
+        *percent = v;
+        return ESP_OK;
+    }
+    ESP_RETURN_ON_ERROR(ret, kTag, "open volume namespace");
+    nvs_type_t type = NVS_TYPE_ANY;
+    ret = nvs_find_key(nvs.handle, kVolumeNvsKey, &type);
+    if (ret == ESP_ERR_NVS_NOT_FOUND) {
+        *percent = v;
+        return ESP_OK;
+    }
+    ESP_RETURN_ON_ERROR(ret, kTag, "check volume type");
+    if (type == NVS_TYPE_I32) {
+        int32_t value = 0;
+        ESP_RETURN_ON_ERROR(nvs_get_i32(nvs.handle, kVolumeNvsKey, &value), kTag, "read i32 volume");
+        v = static_cast<int>(value);
+    } else if (type == NVS_TYPE_U8) {
+        // Explicitly supported origin-firmware format. A typed NOT_FOUND is
+        // insufficient to decide which format exists.
+        uint8_t value = 0;
+        ESP_RETURN_ON_ERROR(nvs_get_u8(nvs.handle, kVolumeNvsKey, &value), kTag, "read legacy volume");
+        v = static_cast<int>(value);
+    } else {
+        return ESP_ERR_NVS_TYPE_MISMATCH;
     }
     if (v < 0) v = 0;
     if (v > 100) v = 100;
@@ -1943,7 +2331,7 @@ esp_err_t LoadVolumePercent(int* percent)
     // failed-awaiting-retry; writing the old durable value back here silently
     // rolled the audible volume back under the user. Boot explicitly seeds the
     // cache via SetPlaybackVolumeCache (main.cpp).
-    return ret;
+    return ESP_OK;
 }
 
 esp_err_t SaveVolumePercentForeground(int percent)
@@ -2125,6 +2513,65 @@ esp_err_t LoadWifiCredentialStore(WifiCredentialStore* store)
         }
         ESP_LOGW(kTag, "wifi credential blob failed validation; store treated as empty");
     }
+    return ESP_OK;
+}
+
+esp_err_t LoadStorageRecoveryNetworkCredentialsOnOwner(
+    StorageRecoveryNetworkCredentials* credentials)
+{
+    if (credentials == nullptr) return ESP_ERR_INVALID_ARG;
+    *credentials = {};
+    runtime::StorageEvidenceBootContext boot;
+    ESP_RETURN_ON_ERROR(runtime::ReadStorageEvidenceBootContextOnOwner(&boot), kTag, "recovery network admission");
+    if (boot.preservation_only || boot.observed_generation != runtime::kStorageSchemaGeneration)
+        return ESP_ERR_INVALID_STATE;
+
+    NvsHandle nvs;
+    ESP_RETURN_ON_ERROR(nvs_open(WQN_NVS_NAMESPACE, NVS_READONLY, &nvs.handle), kTag, "open recovery credentials");
+    const auto read_string = [&](const char* key, char* output, size_t capacity) -> esp_err_t {
+        bool present = false;
+        ESP_RETURN_ON_ERROR(runtime::ReadNvsTypedPresence(nvs.handle, key, NVS_TYPE_STR, &present), kTag, "recovery credential type");
+        if (!present) return ESP_ERR_NOT_FOUND;
+        size_t size = 0;
+        ESP_RETURN_ON_ERROR(nvs_get_str(nvs.handle, key, nullptr, &size), kTag, "recovery credential length");
+        if (size == 0 || size > capacity) return ESP_ERR_INVALID_SIZE;
+        const size_t expected = size;
+        ESP_RETURN_ON_ERROR(nvs_get_str(nvs.handle, key, output, &size), kTag, "read recovery credential");
+        if (size != expected || output[size - 1] != '\0' ||
+            std::memchr(output, '\0', size - 1) != nullptr) return ESP_ERR_INVALID_SIZE;
+        return ESP_OK;
+    };
+    StorageRecoveryNetworkCredentials candidate;
+    ESP_RETURN_ON_ERROR(read_string(WQN_NVS_ACCESS_TOKEN_KEY, candidate.access_token,
+        sizeof(candidate.access_token)), kTag, "read recovery device credential");
+    if (!IsValidAccessToken(candidate.access_token)) return ESP_ERR_INVALID_RESPONSE;
+
+    bool blob_present = false;
+    ESP_RETURN_ON_ERROR(runtime::ReadNvsTypedPresence(nvs.handle, kWifiCredsBlobKey,
+        NVS_TYPE_BLOB, &blob_present), kTag, "recovery WiFi store type");
+    if (blob_present) {
+        size_t size = 0;
+        ESP_RETURN_ON_ERROR(nvs_get_blob(nvs.handle, kWifiCredsBlobKey, nullptr, &size), kTag, "recovery WiFi store size");
+        if (size != sizeof(candidate.wifi)) return ESP_ERR_INVALID_SIZE;
+        ESP_RETURN_ON_ERROR(nvs_get_blob(nvs.handle, kWifiCredsBlobKey, &candidate.wifi, &size), kTag, "read recovery WiFi store");
+        if (size != sizeof(candidate.wifi)) return ESP_ERR_INVALID_SIZE;
+        const uint8_t count = candidate.wifi.count;
+        const uint8_t preferred = candidate.wifi.preferred;
+        if (!ValidateWifiCredentialStore(&candidate.wifi, true) ||
+            candidate.wifi.count != count || candidate.wifi.preferred != preferred)
+            return ESP_ERR_INVALID_RESPONSE;
+    } else {
+        candidate.wifi = EmptyWifiCredentialStore();
+        ESP_RETURN_ON_ERROR(read_string(kWifiSsidKey, candidate.wifi.slots[0].ssid,
+            sizeof(candidate.wifi.slots[0].ssid)), kTag, "read legacy recovery WiFi");
+        const esp_err_t password = read_string(kWifiPasswordKey, candidate.wifi.slots[0].password,
+            sizeof(candidate.wifi.slots[0].password));
+        if (password != ESP_OK && password != ESP_ERR_NOT_FOUND) return password;
+        candidate.wifi.count = 1;
+    }
+    if (candidate.wifi.count == 0 || candidate.wifi.slots[0].ssid[0] == '\0')
+        return ESP_ERR_NOT_FOUND;
+    *credentials = candidate;
     return ESP_OK;
 }
 
@@ -2377,7 +2824,7 @@ esp_err_t LoadWifiCredentials(std::string* ssid, std::string* password)
     return ESP_OK;
 }
 
-esp_err_t PrepareStorageForSleep(int64_t deadline_us)
+esp_err_t PrepareStorageForSleep(int64_t deadline_us, uint32_t generation)
 {
     if (deadline_us > 0 && esp_timer_get_time() >= deadline_us) {
         return ESP_ERR_TIMEOUT;
@@ -2385,7 +2832,7 @@ esp_err_t PrepareStorageForSleep(int64_t deadline_us)
     if (runtime::ActiveSleepBlockerCount(runtime::SleepBlocker::kStorage) != 0) {
         return ESP_ERR_INVALID_STATE;
     }
-    return PrepareWordObservationOutboxForSleep(deadline_us);
+    return PrepareWordObservationOutboxForSleep(deadline_us, generation);
 }
 
 void RollbackStorageAfterSleepAbort()

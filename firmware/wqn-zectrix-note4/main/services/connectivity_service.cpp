@@ -17,6 +17,7 @@
 #include "services/sync_service.h"
 #include "provision_manager.h"
 #include "runtime/sleep_coordinator.h"
+#include "runtime/storage_evidence.h"
 #include "storage.h"
 #include "wifi_manager.h"
 
@@ -124,6 +125,9 @@ QueueSetHandle_t g_work_set = nullptr;
 TaskHandle_t g_task = nullptr;
 portMUX_TYPE g_start_lock = portMUX_INITIALIZER_UNLOCKED;
 bool g_starting = false;
+std::atomic<bool> g_recovery_network{false};
+// Immutable after g_recovery_network's release publication, before task start.
+wqn::WifiCredentialStore g_recovery_wifi;
 uint32_t g_next_request_id = 1;
 
 std::atomic<wqn::services::ConnectivityState> g_state{
@@ -504,6 +508,10 @@ void PublishSnapshotIdentity()
 // [wifi-redundancy] Reloads the credential store from NVS into task state.
 void ReloadCredStoreFromNvs()
 {
+    if (g_recovery_network.load(std::memory_order_acquire)) {
+        g_cred_store = g_recovery_wifi;
+        return;
+    }
     const esp_err_t result = wqn::LoadWifiCredentialStore(&g_cred_store);
     if (result != ESP_OK) {
         ESP_LOGW(kTag, "load wifi credential store failed: %s", esp_err_to_name(result));
@@ -525,6 +533,7 @@ void ReloadCredStoreFromNvs()
 // attempt is retried on the next entry.
 void RetryLegacyWifiMigrationIfNeeded()
 {
+    if (g_recovery_network.load(std::memory_order_acquire)) return;
     if (g_legacy_wifi_migration_attempted.load(std::memory_order_acquire)) {
         return;
     }
@@ -551,7 +560,8 @@ esp_err_t KickConnectFromStore()
     g_slot_fail_count[0] = g_slot_fail_count[1] = 0;
     PublishSnapshotIdentity();
     const wqn::WifiCredentialSlot& slot = g_cred_store.slots[g_active_slot];
-    return wqn::StartWifiWithCredentials(slot.ssid, slot.password);
+    return wqn::StartWifiWithCredentials(slot.ssid, slot.password,
+        g_recovery_network.load(std::memory_order_acquire));
 }
 
 // [wifi-redundancy] Switches to the backup credential after the active slot
@@ -574,7 +584,8 @@ bool TryPivotToBackupSlot()
     g_active_slot = backup;
     ESP_LOGI(kTag, "pivot to backup WiFi slot %u (SSID=%s)", static_cast<unsigned>(backup), slot.ssid);
     PublishSnapshotIdentity();
-    const esp_err_t result = wqn::StartWifiWithCredentials(slot.ssid, slot.password);
+    const esp_err_t result = wqn::StartWifiWithCredentials(slot.ssid, slot.password,
+        g_recovery_network.load(std::memory_order_acquire));
     if (result != ESP_OK) {
         ESP_LOGW(kTag, "pivot connect failed: %s", esp_err_to_name(result));
         g_slot_fail_count[backup] = kPerSlotAttemptLimit;
@@ -634,7 +645,9 @@ void ProvisionDone(const std::string& ssid, const std::string& password)
     CopyCredential(command.ssid, sizeof(command.ssid), ssid.c_str());
     CopyCredential(command.password, sizeof(command.password), password.c_str());
     if (!PostAsyncCommand(command)) {
-        wqn::ReportProvisioningConnectionResult(false);
+        if (!g_recovery_network.load(std::memory_order_acquire)) {
+            wqn::ReportProvisioningConnectionResult(false);
+        }
     }
 }
 #endif
@@ -687,7 +700,8 @@ esp_err_t BeginConnectionAttempt()
 
 void ScheduleBackoff(wqn::services::ConnectivityWaitResult failure)
 {
-    wqn::ReportProvisioningConnectionResult(false);
+    if (!g_recovery_network.load(std::memory_order_acquire))
+        wqn::ReportProvisioningConnectionResult(false);
     if (g_wifi_switch_active) {
         CompleteWifiSwitch(wqn::services::WifiSwitchState::kFailed, ESP_FAIL);
     }
@@ -781,6 +795,7 @@ void RecordAttemptFailure(const char* cause, bool credential_failure)
 
 esp_err_t BeginProvisioning()
 {
+    if (g_recovery_network.load(std::memory_order_acquire)) return ESP_ERR_INVALID_STATE;
 #if defined(CONFIG_WQN_WIFI_STA_ENABLE) && defined(CONFIG_WQN_PROVISION_ENABLE)
     if (g_wifi_switch_pending.load(std::memory_order_acquire)) {
         return ESP_ERR_INVALID_STATE;
@@ -888,6 +903,8 @@ esp_err_t StartConfiguredConnectivity(bool force_backoff = false)
     esp_err_t result = ESP_ERR_NOT_FOUND;
     if (g_cred_store.count > 0) {
         result = KickConnectFromStore();
+    } else if (g_recovery_network.load(std::memory_order_acquire)) {
+        result = ESP_ERR_NOT_FOUND;
     } else if (wqn::IsWifiStationInitialized()) {
         result = wqn::StartWifiStationRadio();
     } else {
@@ -951,6 +968,10 @@ void HandleDemandPolicyChanged()
     const wqn::services::ConnectivityState state =
         g_state.load(std::memory_order_acquire);
     if (current.count == 0) {
+        if (g_recovery_network.load(std::memory_order_acquire)) {
+            ESP_ERROR_CHECK_WITHOUT_ABORT(StopRadioAndSetOff("recovery-demand-empty"));
+            return;
+        }
         if (HasPendingUserConnection()) {
             return;  // The bounded provisioning handoff owns its connect lease.
         }
@@ -1016,6 +1037,7 @@ void HandleDemandPolicyChanged()
 
 esp_err_t StartWithCredentials(const ConnectivityCommand& command)
 {
+    if (g_recovery_network.load(std::memory_order_acquire)) return ESP_ERR_INVALID_STATE;
 #if !CONFIG_WQN_WIFI_STA_ENABLE
     (void)command;
     return ESP_ERR_NOT_SUPPORTED;
@@ -1084,6 +1106,7 @@ esp_err_t StartWithCredentials(const ConnectivityCommand& command)
 
 esp_err_t SwitchStoredNetwork(const ConnectivityCommand& command)
 {
+    if (g_recovery_network.load(std::memory_order_acquire)) return ESP_ERR_INVALID_STATE;
     using wqn::services::ConnectivityState;
     using wqn::services::WifiSwitchState;
     if (!g_wifi_switch_pending.load(std::memory_order_acquire) ||
@@ -1305,12 +1328,14 @@ esp_err_t HandleCommand(const ConnectivityCommand& command)
             }
             // [wifi-roles] Association changes the active link, never the
             // configured primary/backup identities or their durable priority.
-            wqn::ReportProvisioningConnectionResult(true);
+            if (!g_recovery_network.load(std::memory_order_acquire))
+                wqn::ReportProvisioningConnectionResult(true);
             // Connectivity is readiness, not a synchronization intent. The
             // sync scheduler wakes and runs only if a manual/periodic/retry/
             // outbox reason is already pending; reconnecting by itself must
             // not turn every 60-second RTC wake into a full sync.
-            wqn::services::NotifySyncConnectivityAvailable();
+            if (!g_recovery_network.load(std::memory_order_acquire))
+                wqn::services::NotifySyncConnectivityAvailable();
             return ESP_OK;
         case CommandType::kWifiDisconnected:
             SetOnline(false);
@@ -1448,6 +1473,8 @@ void HandleScheduledAction()
             esp_err_t result = ESP_ERR_NOT_FOUND;
             if (g_cred_store.count > 0) {
                 result = KickConnectFromStore();
+            } else if (g_recovery_network.load(std::memory_order_acquire)) {
+                result = ESP_ERR_NOT_FOUND;
             } else if (wqn::IsWifiStationInitialized()) {
                 result = wqn::StartWifiStationRadio();
             } else {
@@ -1534,6 +1561,8 @@ void ConnectivityTask(void*)
 
 esp_err_t EnsureServiceStarted()
 {
+    if (wqn::runtime::IsStorageEvidenceBootModeActive() &&
+        !g_recovery_network.load(std::memory_order_acquire)) return ESP_ERR_INVALID_STATE;
     // Cold boot can dispatch sync, cloud and AI work nearly together. Exactly
     // one caller creates the owner task; concurrent callers wait for that
     // bounded operation instead of reporting a spurious network failure.
@@ -1893,6 +1922,8 @@ ConnectivityDemand AcquireConnectivityDemand(
     if (owner == nullptr || file == nullptr) {
         return {};
     }
+    if (g_recovery_network.load(std::memory_order_acquire) &&
+        reason != ConnectivityDemandReason::kCloudInteractive) return {};
     if (EnsureServiceStarted() != ESP_OK) {
         return {};
     }
@@ -2008,8 +2039,26 @@ int GetConnectivityRssi()
     return g_rssi.load(std::memory_order_acquire);
 }
 
+esp_err_t ConfigureStorageRecoveryConnectivityOnOwner()
+{
+    wqn::StorageRecoveryNetworkCredentials credentials;
+    ESP_RETURN_ON_ERROR(wqn::LoadStorageRecoveryNetworkCredentialsOnOwner(&credentials),
+        kTag, "read recovery network credentials");
+    taskENTER_CRITICAL(&g_start_lock);
+    if (g_task != nullptr || g_starting ||
+        g_recovery_network.load(std::memory_order_acquire)) {
+        taskEXIT_CRITICAL(&g_start_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    g_recovery_wifi = credentials.wifi;
+    g_recovery_network.store(true, std::memory_order_release);
+    taskEXIT_CRITICAL(&g_start_lock);
+    return ESP_OK;
+}
+
 uint32_t RequestWifiNetworkSwitch(WifiNetworkRole role)
 {
+    if (g_recovery_network.load(std::memory_order_acquire)) return 0;
 #if CONFIG_WQN_WIFI_STA_ENABLE
     if ((role != WifiNetworkRole::kPrimary && role != WifiNetworkRole::kBackup) ||
         EnsureServiceStarted() != ESP_OK) {
@@ -2068,6 +2117,7 @@ WifiSwitchSnapshot GetWifiSwitchSnapshot()
 
 void SetConnectivityProvisioning()
 {
+    if (g_recovery_network.load(std::memory_order_acquire)) return;
     ConnectivityCommand command;
     command.type = CommandType::kBeginProvisioning;
     const esp_err_t start_result = EnsureServiceStarted();

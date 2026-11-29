@@ -5,6 +5,8 @@ idf_component_register(
         "word_study.cpp"
         "note_study.cpp"
         "problem_study.cpp"
+        "outbox_receipts.cpp"
+        "outbox_recovery_context.cpp"
     INCLUDE_DIRS "include"
     REQUIRES
         esp_system
@@ -39,6 +41,9 @@ set(WQN_WORD_STUDY_SCHEMA
     "${WQN_WORD_STUDY_CONTRACT_DIR}/word-study-v1.schema.json")
 set(WQN_WORD_STUDY_MANIFEST
     "${WQN_WORD_STUDY_CONTRACT_DIR}/manifest.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${WQN_WORD_STUDY_SCHEMA}"
+    "${WQN_WORD_STUDY_MANIFEST}")
 file(SHA256 "${WQN_WORD_STUDY_SCHEMA}" WQN_WORD_STUDY_SCHEMA_SHA256)
 file(READ "${WQN_WORD_STUDY_MANIFEST}" WQN_WORD_STUDY_MANIFEST_JSON)
 string(JSON WQN_WORD_STUDY_MANIFEST_SHA256
@@ -129,3 +134,39 @@ target_compile_definitions(
     ${COMPONENT_LIB}
     PUBLIC WQN_AGENT_GATEWAY_SCHEMA_SHA256="${WQN_AGENT_GATEWAY_SCHEMA_SHA256}"
 )
+
+set(WQN_OUTBOX_DIR "${CMAKE_CURRENT_LIST_DIR}/../../contracts/outbox-reconciliation-v1")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${WQN_OUTBOX_DIR}/manifest.json"
+    "${WQN_OUTBOX_DIR}/outbox-reconciliation-v1.schema.json"
+    "${WQN_OUTBOX_DIR}/http-source-binding-fixtures.json")
+file(READ "${WQN_OUTBOX_DIR}/manifest.json" WQN_OUTBOX_MANIFEST)
+file(SHA256 "${WQN_OUTBOX_DIR}/outbox-reconciliation-v1.schema.json" WQN_OUTBOX_SCHEMA_SHA256)
+string(JSON WQN_OUTBOX_EXPECTED GET "${WQN_OUTBOX_MANIFEST}" schema_sha256)
+if(NOT WQN_OUTBOX_SCHEMA_SHA256 STREQUAL WQN_OUTBOX_EXPECTED)
+    message(FATAL_ERROR "outbox receipt schema hash mismatch")
+endif()
+file(SHA256 "${WQN_OUTBOX_DIR}/http-source-binding-fixtures.json" WQN_OUTBOX_HTTP_SHA256)
+string(JSON WQN_OUTBOX_HTTP_EXPECTED GET "${WQN_OUTBOX_MANIFEST}"
+    optional_http_profiles outbox-source-mac-v1 fixtures_sha256)
+if(NOT WQN_OUTBOX_HTTP_SHA256 STREQUAL WQN_OUTBOX_HTTP_EXPECTED)
+    message(FATAL_ERROR "outbox receipt source binding fixture hash mismatch")
+endif()
+target_compile_definitions(${COMPONENT_LIB}
+    PUBLIC WQN_OUTBOX_RECEIPTS_SCHEMA_SHA256="${WQN_OUTBOX_SCHEMA_SHA256}")
+
+set(WQN_RECOVERY_CONTEXT_DIR
+    "${CMAKE_CURRENT_LIST_DIR}/../../contracts/outbox-recovery-context-v1")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${WQN_RECOVERY_CONTEXT_DIR}/manifest.json"
+    "${WQN_RECOVERY_CONTEXT_DIR}/request.schema.json"
+    "${WQN_RECOVERY_CONTEXT_DIR}/data.schema.json"
+    "${WQN_RECOVERY_CONTEXT_DIR}/pages.json")
+file(READ "${WQN_RECOVERY_CONTEXT_DIR}/manifest.json" WQN_RECOVERY_CONTEXT_MANIFEST)
+foreach(file IN ITEMS request.schema.json data.schema.json pages.json)
+    file(SHA256 "${WQN_RECOVERY_CONTEXT_DIR}/${file}" actual)
+    string(JSON expected GET "${WQN_RECOVERY_CONTEXT_MANIFEST}" "${file}")
+    if(NOT actual STREQUAL expected)
+        message(FATAL_ERROR "outbox recovery context contract hash mismatch: ${file}")
+    endif()
+endforeach()

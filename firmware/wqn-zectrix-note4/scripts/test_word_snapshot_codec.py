@@ -27,7 +27,7 @@ def main():
     pieces = {
         '@@STRUCTS@@': section(header, 'struct StoredWordDeckId {', '\n// [ui-gates] Validates'),
         '@@CODEC@@': section(source, 'template <typename T>\nvoid AppendScalar(', '\nclass PayloadReader {') +
-            section(source, 'bool EncodeSession(', '\nbool DecodeSession(') +
+            section(source, 'template <typename Session, typename Output>\nbool EncodeSessionInto(', '\nbool DecodeSession(') +
             section(source, 'bool SameEncodedSessionSnapshot(', '\nesp_err_t SaveSessionProgressProtected('),
         '@@LIMITS@@': '\n'.join(line for line in source.splitlines() if
             line.startswith(('constexpr size_t kMaxSessionPayloadBytes =', 'constexpr size_t kMaxSessionCursorBytes ='))),
@@ -43,7 +43,7 @@ def main():
         unit, binary = Path(directory) / 'codec.cpp', Path(directory) / 'codec'
         unit.write_text(fixture, encoding='utf-8')
         (Path(directory) / 'esp_err.h').write_text('#pragma once\nusing esp_err_t = int;\n', encoding='utf-8')
-        subprocess.run([compiler, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I'+directory,
+        subprocess.run([compiler, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I'+directory, '-I'+str(root / 'main'),
             '-I'+str(root / 'components/device_protocol/include'),
             '-DWQN_WORD_STUDY_SCHEMA_SHA256="host-fixture"', '-DWQN_DEVICE_CONTROL_SCHEMA_SHA256="host-fixture"',
             str(unit), '-o', str(binary)], check=True, timeout=30)

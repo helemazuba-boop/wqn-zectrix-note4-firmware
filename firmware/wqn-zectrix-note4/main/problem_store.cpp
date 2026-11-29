@@ -18,7 +18,9 @@
 
 #include "cJSON.h"
 #include "device_protocol/json_depth_guard.h"
+#include "device_protocol/json_syntax_probe.h"
 #include "esp_log.h"
+#include "esp_rom_crc.h"
 #include "runtime/sleep_coordinator.h"
 #include "services/storage_service.h"
 
@@ -36,9 +38,13 @@ constexpr char kRejectedPath[] = "/storage/po_rejected.jsonl";
 // the parked verdicts (server rejects them again) rather than lose data.
 constexpr char kParkedPath[] = "/storage/po_parked.jsonl";
 constexpr size_t kMaxRejectedRecords = 50;
+constexpr unsigned kProblemEvidenceSlots = 4;
+constexpr size_t kMaxProblemEvidenceBytes = 128 * 1024;
 constexpr size_t kMaxParkedRecords = wqn::kProblemObservationOutboxCapacity;
 constexpr size_t kMaxLineBytes = 512;
 constexpr size_t kMaxParkedLineBytes = 96;
+constexpr size_t kMaxParkedJournalBytes =
+    kMaxParkedRecords * (kMaxParkedLineBytes + 2);
 
 // Owner-task-only negative cache, not a count of uploadable records. Publish
 // only after successful reads of both journals find no payload bytes. Parked
@@ -46,6 +52,11 @@ constexpr size_t kMaxParkedLineBytes = 96;
 // Every payload/marker write primitive invalidates this BEFORE attempting I/O,
 // including failures that may already have appended partial bytes.
 bool g_empty_problem_outbox_known = false;
+// Storage-owner only. An append/flush/sync/close failure may leave complete
+// bytes behind. Reading those bytes cannot confirm the failed transaction.
+// Reconfirm the existing file without truncation before publishing any IDs.
+// Malformed tails remain errors and require separately controlled recovery.
+bool g_problem_park_sync_pending = false;
 
 bool IsValidRequestId(const std::string& value)
 {
@@ -102,7 +113,8 @@ bool IsValidObservation(const wqn::DurableProblemObservation& observation)
 {
     return IsValidRequestId(observation.request_id) &&
         IsUuid(observation.problem_id) && !observation.occurred_at.empty() &&
-        observation.occurred_at.size() <= 40;
+        observation.occurred_at.size() <= 40 &&
+        observation.occurred_at.find('\0') == std::string::npos;
 }
 
 std::string EncodeObservationLine(const wqn::DurableProblemObservation& observation)
@@ -128,154 +140,25 @@ std::string EncodeObservationLine(const wqn::DurableProblemObservation& observat
     return line;
 }
 
-enum class ObservationDecode { kValid, kMalformed, kUnavailable };
+enum class ObservationDecode { kValid, kMalformed, kUnavailable, kPreserved };
 
-// cJSON reports the same null result for malformed JSON and allocation failure.
-// Only run this allocation-free syntax probe after failure: a complete document
-// may have failed for lack of memory and must never be dropped during repair.
-// Fixed container states bound stack use; no recursion or global allocator hooks.
-// Match cJSON's whitespace, BOM, raw string bytes and permissive number forms.
-class ObservationJsonSyntax {
-public:
-    explicit ObservationJsonSyntax(const std::string& text) : text_(text) {}
-    bool Complete()
-    {
-        enum State : unsigned char {
-            kValue, kDone, kArrayFirst, kArrayNext, kArrayAfter,
-            kObjectFirst, kObjectNext, kObjectColon, kObjectAfter,
-        };
-        State states[wqn::protocol::kMaxJsonNestingDepth + 1] = {kValue};
-        size_t depth = 0;
-        if (text_.compare(0, 3, "\xef\xbb\xbf") == 0) position_ = 3;
-        while (true) {
-            while (position_ < text_.size() &&
-                   static_cast<unsigned char>(text_[position_]) <= 32) ++position_;
-            const char ch = position_ < text_.size() ? text_[position_] : '\0';
-            State& state = states[depth];
-            if (state == kDone) return position_ == text_.size();
-            if ((state == kArrayFirst && ch == ']') ||
-                (state == kObjectFirst && ch == '}')) {
-                ++position_; --depth; continue;
-            }
-            if (state == kArrayAfter || state == kObjectAfter) {
-                if (ch == (state == kArrayAfter ? ']' : '}')) {
-                    ++position_; --depth; continue;
-                }
-                if (ch != ',') return false;
-                state = state == kArrayAfter ? kArrayNext : kObjectNext;
-                ++position_; continue;
-            }
-            if (state == kObjectFirst || state == kObjectNext) {
-                if (!String()) return false;
-                state = kObjectColon; continue;
-            }
-            if (state == kObjectColon) {
-                if (ch != ':') return false;
-                ++position_; state = kValue; continue;
-            }
-            state = depth == 0 ? kDone :
-                (state == kArrayFirst || state == kArrayNext ? kArrayAfter : kObjectAfter);
-            if (ch == '[' || ch == '{') {
-                if (depth == wqn::protocol::kMaxJsonNestingDepth) return false;
-                states[++depth] = ch == '[' ? kArrayFirst : kObjectFirst;
-                ++position_;
-            } else if (ch == '"') {
-                if (!String()) return false;
-            } else if (ch == '-' || (ch >= '0' && ch <= '9')) {
-                if (!Number()) return false;
-            } else if (text_.compare(position_, 4, "null") == 0 ||
-                       text_.compare(position_, 4, "true") == 0) {
-                position_ += 4;
-            } else if (text_.compare(position_, 5, "false") == 0) {
-                position_ += 5;
-            } else return false;
-        }
-    }
-private:
-    bool String()
-    {
-        if (position_ >= text_.size() || text_[position_++] != '"') return false;
-        size_t end = position_;
-        while (end < text_.size() && text_[end] != '"') {
-            if (text_[end] == '\\') ++end;
-            ++end;
-        }
-        if (end >= text_.size()) return false;
-        while (position_ < end) {
-            const char ch = text_[position_++];
-            if (ch != '\\') continue;
-            if (position_ == text_.size()) return false;
-            const char escaped = text_[position_++];
-            if (escaped == 'u') {
-                unsigned first = 0;
-                if (!Unicode(&first, end) || (first >= 0xdc00 && first <= 0xdfff)) return false;
-                if (first >= 0xd800 && first <= 0xdbff) {
-                    if (text_.compare(position_, 2, "\\u") != 0) return false;
-                    position_ += 2;
-                    unsigned second = 0;
-                    if (!Unicode(&second, end) || second < 0xdc00 || second > 0xdfff) return false;
-                }
-            } else if (escaped != '"' && escaped != '\\' && escaped != '/' &&
-                       escaped != 'b' && escaped != 'f' && escaped != 'n' &&
-                       escaped != 'r' && escaped != 't') return false;
-        }
-        position_ = end + 1;
-        return true;
-    }
-    bool Unicode(unsigned* value, size_t end)
-    {
-        if (position_ > end || end - position_ < 4) return false;
-        bool hex = true;
-        for (unsigned i = 0; i < 4; ++i) {
-            const unsigned char ch = text_[position_++];
-            *value <<= 4;
-            if (ch >= '0' && ch <= '9') *value += ch - '0';
-            else if (ch >= 'a' && ch <= 'f') *value += ch - 'a' + 10;
-            else if (ch >= 'A' && ch <= 'F') *value += ch - 'A' + 10;
-            else hex = false;
-        }
-        // cJSON's parse_hex4 maps non-hex sequences to zero too. Keeping that
-        // compatibility prevents discarding an older readable record on OOM.
-        if (!hex) *value = 0;
-        return true;
-    }
-    bool Number()
-    {
-        if (text_[position_] == '-') ++position_;
-        const size_t integer = position_;
-        while (Digit()) ++position_;
-        bool digits = position_ != integer;
-        if (position_ < text_.size() && text_[position_] == '.') {
-            const size_t fraction = ++position_;
-            while (Digit()) ++position_;
-            digits = digits || position_ != fraction;
-        }
-        if (!digits) return false;
-        if (position_ < text_.size() && (text_[position_] == 'e' || text_[position_] == 'E')) {
-            ++position_;
-            if (position_ < text_.size() && (text_[position_] == '+' || text_[position_] == '-')) ++position_;
-            const size_t exponent = position_;
-            while (Digit()) ++position_;
-            if (position_ == exponent) return false;
-        }
-        return true;
-    }
-    bool Digit() const
-    {
-        return position_ < text_.size() && text_[position_] >= '0' && text_[position_] <= '9';
-    }
-    const std::string& text_;
-    size_t position_ = 0;
-};
+using ObservationJsonSyntax = wqn::protocol::JsonSyntaxProbe;
 
 ObservationDecode DecodeObservationLine(
     const std::string& line, wqn::DurableProblemObservation* observation)
 {
-    if (observation == nullptr || line.find('\0') != std::string::npos ||
+    if (observation == nullptr) return ObservationDecode::kMalformed;
+    *observation = {};
+    if (line.find('\0') != std::string::npos ||
         !wqn::protocol::JsonNestingWithinLimit(line.data(), line.size())) {
         return ObservationDecode::kMalformed;
     }
-    *observation = {};
+    // cJSON loses decoded string lengths. Keep complete, unrepresentable
+    // records opaque: never bind them to a prefix ID or drop them on rewrite.
+    if (!wqn::protocol::JsonStringsRepresentable(line.data(), line.size())) {
+        return ObservationJsonSyntax(line).Complete()
+            ? ObservationDecode::kPreserved : ObservationDecode::kMalformed;
+    }
     cJSON* root = cJSON_ParseWithOpts(line.c_str(), nullptr, true);
     if (root == nullptr) {
         return ObservationJsonSyntax(line).Complete()
@@ -304,9 +187,136 @@ ObservationDecode DecodeObservationLine(
         ? ObservationDecode::kValid : ObservationDecode::kMalformed;
 }
 
-// Reads every journal line (bounded); malformed lines are dropped so one
-// corrupt record cannot wedge the queue forever. Only newline-framed, fully
-// decoded records are eligible for idempotence or a later rewrite.
+// Reads every journal line (bounded); only healthy frames are uploadable.
+// A lossy rewrite first preserves the complete source, using an
+// owner-scoped proof and bounded, non-overwriting evidence slots.
+// The read proof detects drift within one owner transaction. Its SDK CRC is
+// not an identity/authentication claim; preservation also compares all bytes.
+struct OutboxReadProof {
+    bool present = false;
+    bool needs_repair = false;
+    size_t bytes = 0;
+    size_t discarded_frames = 0;
+    uint32_t crc = 0;
+};
+
+esp_err_t SameEvidenceSource(const char* evidence, const OutboxReadProof& proof)
+{
+    FILE* source = std::fopen(kOutboxPath, "rb");
+    if (source == nullptr) return ESP_FAIL;
+    FILE* saved = std::fopen(evidence, "rb");
+    if (saved == nullptr) { std::fclose(source); return ESP_FAIL; }
+    uint8_t left[256], right[256];
+    size_t total = 0;
+    uint32_t crc = UINT32_MAX;
+    bool equal = true;
+    while (equal) {
+        const size_t a = std::fread(left, 1, sizeof(left), source);
+        const size_t b = std::fread(right, 1, sizeof(right), saved);
+        if (a != b || total + a > kMaxProblemEvidenceBytes ||
+            std::memcmp(left, right, a) != 0) { equal = false; break; }
+        total += a;
+        crc = esp_rom_crc32_le(crc, left, a);
+        if (a == 0) break;
+    }
+    bool ok = std::ferror(source) == 0 && std::ferror(saved) == 0;
+    if (std::fclose(source) != 0) ok = false;
+    if (std::fclose(saved) != 0) ok = false;
+    if (!ok) return ESP_FAIL;
+    if (!equal || total != proof.bytes || (crc ^ UINT32_MAX) != proof.crc) return ESP_ERR_INVALID_STATE;
+    return ESP_OK;
+}
+
+esp_err_t EvidenceSlotState(const char* path, bool* exists, size_t* bytes)
+{
+    struct stat info = {};
+#ifdef ESP_PLATFORM
+    // Flat SPIFFS has no links/lstat. Host checks reject links explicitly.
+    const int result = ::stat(path, &info);
+#else
+    const int result = ::lstat(path, &info);
+#endif
+    if (result != 0) {
+        if (errno != ENOENT) return ESP_FAIL;
+        *exists = false; *bytes = 0; return ESP_OK;
+    }
+    if (!S_ISREG(info.st_mode) || info.st_size < 0) return ESP_ERR_INVALID_STATE;
+    *exists = true; *bytes = static_cast<size_t>(info.st_size);
+    return ESP_OK;
+}
+
+esp_err_t PreserveOutboxSource(
+    const OutboxReadProof& proof, char* selected, size_t capacity)
+{
+    if (!proof.present || proof.bytes == 0 || proof.bytes > kMaxProblemEvidenceBytes)
+        return ESP_ERR_INVALID_STATE;
+    char path[sizeof(kOutboxPath) + 16], temporary[sizeof(kOutboxPath) + 16];
+    unsigned free_slot = kProblemEvidenceSlots;
+    for (unsigned slot = 0; slot < kProblemEvidenceSlots; ++slot) {
+        std::snprintf(path, sizeof(path), "%s.raw%u", kOutboxPath, slot);
+        std::snprintf(temporary, sizeof(temporary), "%s.raw%u.tmp", kOutboxPath, slot);
+        bool final_exists = false, temp_exists = false; size_t bytes = 0, temp_bytes = 0;
+        esp_err_t result = EvidenceSlotState(path, &final_exists, &bytes);
+        if (result != ESP_OK) return result;
+        result = EvidenceSlotState(temporary, &temp_exists, &temp_bytes);
+        if (result != ESP_OK) return result;
+        if (final_exists && bytes == proof.bytes) {
+            // Equality, never length alone, authorizes reuse after a failed
+            // publication. A different/opaque generation remains untouched.
+            result = SameEvidenceSource(path, proof);
+            if (result == ESP_OK) {
+                std::snprintf(selected, capacity, "%s", path);
+                return ESP_OK;
+            }
+            if (result != ESP_ERR_INVALID_STATE) return result;
+        }
+        if (!final_exists && !temp_exists && free_slot == kProblemEvidenceSlots) free_slot = slot;
+    }
+    if (free_slot == kProblemEvidenceSlots) {
+        ESP_LOGW(kTag, "problem repair held: evidence slots full; export retained originals");
+        return ESP_ERR_INVALID_STATE;
+    }
+    std::snprintf(path, sizeof(path), "%s.raw%u", kOutboxPath, free_slot);
+    std::snprintf(temporary, sizeof(temporary), "%s.raw%u.tmp", kOutboxPath, free_slot);
+    FILE* source = std::fopen(kOutboxPath, "rb");
+    if (source == nullptr) return ESP_FAIL;
+    // Never replace a pre-existing or newly raced staging file. Interrupted
+    // stages occupy their slot and are not automatically promoted/deleted.
+    FILE* destination = std::fopen(temporary, "wbx");
+    if (destination == nullptr) { std::fclose(source); return ESP_FAIL; }
+    uint8_t buffer[256]; size_t total = 0;
+    uint32_t crc = UINT32_MAX; bool ok = true;
+    while (ok) {
+        const size_t count = std::fread(buffer, 1, sizeof(buffer), source);
+        if (count == 0) break;
+        if (total + count > kMaxProblemEvidenceBytes) { ok = false; break; }
+        total += count;
+        crc = esp_rom_crc32_le(crc, buffer, count);
+        ok = std::fwrite(buffer, 1, count, destination) == count;
+    }
+    ok = std::ferror(source) == 0 && ok;
+    if (std::fclose(source) != 0) ok = false;
+    if (total != proof.bytes || (crc ^ UINT32_MAX) != proof.crc) ok = false;
+    ok = ok && std::fflush(destination) == 0 && ::fsync(fileno(destination)) == 0;
+    if (std::fclose(destination) != 0) ok = false;
+    if (!ok) return ESP_FAIL;  // Leave this attempt's uncertain copy intact.
+    esp_err_t result = SameEvidenceSource(temporary, proof);
+    if (result != ESP_OK) return result;
+    // Recheck the destination before the owner-only rename as well. SPIFFS
+    // has one writer; no external task may publish a competing generation.
+    bool exists = false; size_t bytes = 0;
+    result = EvidenceSlotState(path, &exists, &bytes);
+    if (result != ESP_OK || exists) return result == ESP_OK ? ESP_ERR_INVALID_STATE : result;
+    if (std::rename(temporary, path) != 0) return ESP_FAIL;
+    result = SameEvidenceSource(path, proof);
+    if (result != ESP_OK) return result;
+    std::snprintf(selected, capacity, "%s", path);
+    ESP_LOGW(kTag, "problem repair preserved: slot=%u source_bytes=%u discarded_frames=%u",
+        free_slot, static_cast<unsigned>(proof.bytes), static_cast<unsigned>(proof.discarded_frames));
+    return ESP_OK;
+}
+
+// Recovery publication remains independent of evidence-slot selection.
 esp_err_t RecoverOutboxPublication()
 {
     struct stat info = {};
@@ -323,11 +333,11 @@ esp_err_t RecoverOutboxPublication()
 
 esp_err_t ReadOutboxLines(
     std::vector<std::string>* lines, bool* physically_empty = nullptr,
-    bool* needs_repair = nullptr)
+    OutboxReadProof* proof = nullptr)
 {
     if (lines == nullptr) return ESP_ERR_INVALID_ARG;
     if (physically_empty != nullptr) *physically_empty = false;
-    if (needs_repair != nullptr) *needs_repair = false;
+    if (proof != nullptr) *proof = {};
     lines->clear();
     const esp_err_t recovery = RecoverOutboxPublication();
     if (recovery != ESP_OK) return recovery;
@@ -339,9 +349,17 @@ esp_err_t ReadOutboxLines(
     std::string line;
     line.reserve(kMaxLineBytes);
     bool saw_bytes = false, discard_line = false, repair = false;
+    size_t source_bytes = 0, discarded_frames = 0;
+    uint32_t source_crc = UINT32_MAX;
     char chunk[128];
     size_t read = 0;
     while ((read = std::fread(chunk, 1, sizeof(chunk), file)) > 0) {
+        if (source_bytes + read > kMaxProblemEvidenceBytes) {
+            std::fclose(file); lines->clear(); return ESP_ERR_INVALID_SIZE;
+        }
+        source_bytes += read;
+        if (proof != nullptr)
+            source_crc = esp_rom_crc32_le(source_crc, reinterpret_cast<const uint8_t*>(chunk), read);
         for (size_t index = 0; index < read; ++index) {
             const unsigned char ch = static_cast<unsigned char>(chunk[index]);
             saw_bytes = true;
@@ -353,7 +371,8 @@ esp_err_t ReadOutboxLines(
                 }
                 continue;
             }
-            if (!line.empty() && line.back() == '\r') line.pop_back();
+            const bool had_cr = !line.empty() && line.back() == '\r';
+            if (had_cr) line.pop_back();
             if (!discard_line && !line.empty()) {
                 wqn::DurableProblemObservation parsed;
                 const auto decoded = line.size() <= kMaxLineBytes
@@ -363,9 +382,13 @@ esp_err_t ReadOutboxLines(
                     lines->clear();
                     return ESP_ERR_NO_MEM;
                 }
-                if (decoded == ObservationDecode::kValid) lines->push_back(line);
-                else repair = true;
-            }
+                if (decoded == ObservationDecode::kValid ||
+                    decoded == ObservationDecode::kPreserved) {
+                    // Preserve opaque payload bytes and their CRLF framing.
+                    if (decoded == ObservationDecode::kPreserved && had_cr) line.push_back('\r');
+                    lines->push_back(line);
+                } else { repair = true; ++discarded_frames; }
+            } else { repair = true; ++discarded_frames; }
             line.clear();
             discard_line = false;
             if (lines->size() > wqn::kProblemObservationOutboxCapacity + 8) {
@@ -374,20 +397,28 @@ esp_err_t ReadOutboxLines(
             }
         }
     }
-    repair = repair || discard_line || !line.empty();
+    if (discard_line || !line.empty()) { repair = true; ++discarded_frames; }
     const bool read_ok = std::ferror(file) == 0;
     const bool closed = std::fclose(file) == 0;
     if (!read_ok || !closed) return ESP_FAIL;
     if (physically_empty != nullptr) *physically_empty = !saw_bytes;
-    if (needs_repair != nullptr) *needs_repair = repair;
+    if (proof != nullptr) {
+        proof->present = true; proof->needs_repair = repair; proof->bytes = source_bytes;
+        proof->crc = source_crc ^ UINT32_MAX; proof->discarded_frames = discarded_frames;
+    }
     return ESP_OK;
 }
 
-esp_err_t WriteOutboxLines(const std::vector<std::string>& lines)
+esp_err_t WriteOutboxLines(const std::vector<std::string>& lines, const OutboxReadProof& proof)
 {
     g_empty_problem_outbox_known = false;
     const esp_err_t recovery = RecoverOutboxPublication();
     if (recovery != ESP_OK) return recovery;
+    char evidence[sizeof(kOutboxPath) + 16] = {};
+    if (proof.needs_repair) {
+        const esp_err_t retained = PreserveOutboxSource(proof, evidence, sizeof(evidence));
+        if (retained != ESP_OK) return retained;
+    }
     // An empty file is a committed empty generation. Removing it would allow
     // an interrupted cleanup's backup to resurrect already-acknowledged data.
     FILE* file = std::fopen(kOutboxTempPath, "wb");
@@ -402,6 +433,13 @@ esp_err_t WriteOutboxLines(const std::vector<std::string>& lines)
     if (!ok) {
         std::remove(kOutboxTempPath);
         return ESP_FAIL;
+    }
+    if (proof.needs_repair) {
+        const esp_err_t retained = SameEvidenceSource(evidence, proof);
+        if (retained != ESP_OK) {
+            std::remove(kOutboxTempPath);
+            return retained;
+        }
     }
     struct stat info = {};
     const bool had_primary = ::stat(kOutboxPath, &info) == 0;
@@ -430,54 +468,113 @@ esp_err_t WriteOutboxLines(const std::vector<std::string>& lines)
     return ESP_OK;
 }
 
-// Reads the parked request_ids from the park journal (bounded). A missing
-// file means nothing is parked.
-esp_err_t ReadParkedRequestIds(std::vector<std::string>* request_ids)
+// Confirm an uncertain in-boot append against the complete validated read.
+// CRC detects drift during this confirmation; it is not an on-disk checksum
+// or authentication for legacy park markers. No create/truncate is allowed.
+esp_err_t SyncParkedJournal(size_t expected_bytes, uint32_t expected_crc)
+{
+    FILE* file = std::fopen(kParkedPath, "r+b");
+    if (file == nullptr) return ESP_FAIL;
+    // Confirmation must reread storage after fsync, not a stdio read buffer.
+    const bool unbuffered = std::setvbuf(file, nullptr, _IONBF, 0) == 0;
+    const auto matches = [&]() {
+        uint8_t buffer[128];
+        size_t total = 0;
+        uint32_t crc = UINT32_MAX;
+        size_t count = 0;
+        while ((count = std::fread(buffer, 1, sizeof(buffer), file)) != 0) {
+            if (count > kMaxParkedJournalBytes - total) return false;
+            total += count;
+            crc = esp_rom_crc32_le(crc, buffer, count);
+        }
+        return std::ferror(file) == 0 && total == expected_bytes &&
+            (crc ^ UINT32_MAX) == expected_crc;
+    };
+    const bool confirmed = unbuffered && matches() &&
+        ::fsync(fileno(file)) == 0 && std::fseek(file, 0, SEEK_SET) == 0 &&
+        matches();
+    const bool closed = std::fclose(file) == 0;
+    return confirmed && closed ? ESP_OK : ESP_FAIL;
+}
+
+// Validate every physical frame before publishing any parked identity. Legacy
+// LF, CRLF and complete EOF records remain supported; a torn/unknown frame
+// holds upload admission rather than silently reviving a suspended verdict.
+esp_err_t ReadParkedRequestIds(
+    std::vector<std::string>* request_ids, size_t* physical_records = nullptr)
 {
     if (request_ids == nullptr) return ESP_ERR_INVALID_ARG;
     request_ids->clear();
+    if (physical_records != nullptr) *physical_records = 0;
+    bool exists = false;
+    size_t stored_bytes = 0;
+    esp_err_t result = EvidenceSlotState(kParkedPath, &exists, &stored_bytes);
+    if (result != ESP_OK) return result;
+    if (stored_bytes > kMaxParkedJournalBytes) return ESP_ERR_INVALID_SIZE;
     FILE* file = std::fopen(kParkedPath, "rb");
     if (file == nullptr) {
-        return errno == ENOENT ? ESP_OK : ESP_FAIL;
+        if (errno != ENOENT) return ESP_FAIL;
+        return !exists && !g_problem_park_sync_pending
+            ? ESP_OK : ESP_ERR_INVALID_STATE;
     }
-    while (true) {
+    size_t records = 0, bytes = 0;
+    uint32_t crc = UINT32_MAX;
+    while (result == ESP_OK) {
         std::string line;
-        bool overlong = false;
         bool saw_byte = false;
         int ch = 0;
         while ((ch = std::fgetc(file)) != EOF) {
             saw_byte = true;
-            if (ch == '\n') break;
-            if (ch == '\r') continue;
-            if (line.size() < kMaxParkedLineBytes) {
-                line.push_back(static_cast<char>(ch));
-            } else {
-                overlong = true;
+            if (++bytes > kMaxParkedJournalBytes) {
+                result = ESP_ERR_INVALID_SIZE;
+                break;
             }
+            if (g_problem_park_sync_pending) {
+                const uint8_t byte = static_cast<uint8_t>(ch);
+                crc = esp_rom_crc32_le(crc, &byte, 1);
+            }
+            if (ch == '\n') break; // park frame boundary
+            if (line.size() >= kMaxParkedLineBytes + 1) {
+                result = ESP_ERR_INVALID_SIZE;
+                break;
+            }
+            line.push_back(static_cast<char>(ch));
         }
-        if (!saw_byte && ch == EOF) break;
+        if (result != ESP_OK || (!saw_byte && ch == EOF)) break;
+        if (++records > kMaxParkedRecords) {
+            result = ESP_ERR_INVALID_SIZE;
+            break;
+        }
+        if (ch == '\n' && !line.empty() && line.back() == '\r')
+            line.pop_back();
         std::string request_id;
-        if (!overlong && DecodeParkedLine(line, &request_id) &&
-            std::find(request_ids->begin(), request_ids->end(), request_id) ==
-                request_ids->end()) {
-            // A valid EOF-terminated final record is accepted. An incomplete
-            // crash tail fails DecodeParkedLine and is ignored.
-            request_ids->push_back(request_id);
-        } else if (!line.empty()) {
-            ESP_LOGW(kTag, "ignoring malformed problem park marker");
+        if (!DecodeParkedLine(line, &request_id)) {
+            result = ESP_ERR_INVALID_RESPONSE;
+            break;
         }
-        if (request_ids->size() > kMaxParkedRecords) {
-            std::fclose(file);
-            return ESP_ERR_INVALID_SIZE;
-        }
+        if (std::find(request_ids->begin(), request_ids->end(), request_id) ==
+            request_ids->end()) request_ids->push_back(request_id);
         if (ch == EOF) break;
     }
     const bool read_ok = std::ferror(file) == 0;
     const bool closed = std::fclose(file) == 0;
-    return read_ok && closed ? ESP_OK : ESP_FAIL;
+    if (!read_ok || !closed) result = ESP_FAIL;
+    if (result == ESP_OK && bytes != stored_bytes) result = ESP_ERR_INVALID_STATE;
+    if (result == ESP_OK && g_problem_park_sync_pending) {
+        result = SyncParkedJournal(bytes, crc ^ UINT32_MAX);
+        if (result == ESP_OK) g_problem_park_sync_pending = false;
+    }
+    if (result != ESP_OK) {
+        request_ids->clear();
+        ESP_LOGW(kTag, "problem park journal unavailable: bytes=%u frames=%u",
+                 static_cast<unsigned>(bytes), static_cast<unsigned>(records));
+        return result;
+    }
+    if (physical_records != nullptr) *physical_records = records;
+    return ESP_OK;
 }
 
-// Best-effort bounded append of one park marker. Returns ESP_ERR_NO_MEM when
+// Bounded durable append of one park marker. Returns ESP_ERR_NO_MEM when
 // the journal is full so the caller can fail the park transaction instead of
 // silently losing the marker (the verdict then keeps its queue place).
 esp_err_t AppendParkedEntry(
@@ -489,12 +586,13 @@ esp_err_t AppendParkedEntry(
         return ESP_ERR_INVALID_ARG;
     }
     std::vector<std::string> parked;
-    const esp_err_t read_result = ReadParkedRequestIds(&parked);
+    size_t physical_records = 0;
+    const esp_err_t read_result = ReadParkedRequestIds(&parked, &physical_records);
     if (read_result != ESP_OK) return read_result;
     if (std::find(parked.begin(), parked.end(), request_id) != parked.end()) {
         return ESP_OK;
     }
-    if (parked.size() >= kMaxParkedRecords) {
+    if (physical_records >= kMaxParkedRecords) {
         return ESP_ERR_NO_MEM;
     }
     bool needs_separator = false;
@@ -521,12 +619,13 @@ esp_err_t AppendParkedEntry(
             }
             needs_separator = last != '\n';
         }
-        std::fclose(probe);
+        if (std::fclose(probe) != 0) return ESP_FAIL; // park separator
     } else if (errno != ENOENT) {
         return ESP_FAIL;
     }
     FILE* journal = std::fopen(kParkedPath, "ab");
     if (journal == nullptr) return ESP_FAIL;
+    g_problem_park_sync_pending = true;
     const std::string entry = request_id + ' ' + reason_name;
     const bool separated = !needs_separator || std::fputc('\n', journal) != EOF;
     const bool ok = separated &&
@@ -535,6 +634,7 @@ esp_err_t AppendParkedEntry(
         std::fputc('\n', journal) != EOF && std::fflush(journal) == 0 &&
         ::fsync(fileno(journal)) == 0;
     if (std::fclose(journal) != 0 || !ok) return ESP_FAIL;
+    g_problem_park_sync_pending = false;
     return ESP_OK;
 }
 
@@ -549,7 +649,11 @@ esp_err_t ReadOutboxForQuery(
     esp_err_t result = ReadOutboxLines(lines, &physically_empty);
     if (result != ESP_OK) return result;
     result = ReadParkedRequestIds(parked);
-    if (result != ESP_OK) return result;
+    if (result != ESP_OK) {
+        lines->clear();
+        parked->clear();
+        return result;
+    }
     g_empty_problem_outbox_known = physically_empty;
     ESP_LOGI(
         kTag, "problem outbox query read: lines=%u parked=%u empty_cached=%u",
@@ -570,8 +674,8 @@ esp_err_t CommitTransaction(void* opaque)
     // hide that storage error behind the older successful empty probe.
     g_empty_problem_outbox_known = false;
     std::vector<std::string> lines;
-    bool needs_repair = false;
-    esp_err_t result = ReadOutboxLines(&lines, nullptr, &needs_repair);
+    OutboxReadProof proof;
+    esp_err_t result = ReadOutboxLines(&lines, nullptr, &proof);
     if (result != ESP_OK) return result;
     for (const std::string& line : lines) {
         wqn::DurableProblemObservation parsed;
@@ -593,8 +697,8 @@ esp_err_t CommitTransaction(void* opaque)
     if (encoded.size() > kMaxLineBytes) {
         return ESP_ERR_INVALID_SIZE;
     }
-    if (needs_repair) {
-        result = WriteOutboxLines(lines);
+    if (proof.needs_repair) {
+        result = WriteOutboxLines(lines, proof);
         if (result != ESP_OK) return result;
     }
     FILE* file = std::fopen(kOutboxPath, "ab");
@@ -621,10 +725,9 @@ esp_err_t PeekTransaction(void* opaque)
     for (const std::string& line : lines) {
         const auto decoded = DecodeObservationLine(line, observation);
         if (decoded == ObservationDecode::kUnavailable) return ESP_ERR_NO_MEM;
-        if (decoded != ObservationDecode::kValid) {
-            ESP_LOGW(kTag, "skipping malformed problem outbox head");
-            continue;
-        }
+        // Preserved records are visible in the suspended count. Do not flood
+        // the serial log once per retained record on every queue probe.
+        if (decoded != ObservationDecode::kValid) continue;
         const bool is_parked = std::find(
             parked.begin(), parked.end(), observation->request_id) !=
             parked.end();
@@ -645,8 +748,12 @@ esp_err_t RemoveTransaction(void* opaque)
 {
     auto* context = static_cast<RequestIdContext*>(opaque);
     g_empty_problem_outbox_known = false;
+    std::vector<std::string> parked;
+    esp_err_t result = ReadParkedRequestIds(&parked); // ACK admission
+    if (result != ESP_OK) return result;
     std::vector<std::string> lines;
-    esp_err_t result = ReadOutboxLines(&lines);
+    OutboxReadProof proof;
+    result = ReadOutboxLines(&lines, nullptr, &proof);
     if (result != ESP_OK) return result;
     std::vector<std::string> retained;
     retained.reserve(lines.size());
@@ -655,6 +762,10 @@ esp_err_t RemoveTransaction(void* opaque)
         wqn::DurableProblemObservation parsed;
         const auto decoded = DecodeObservationLine(line, &parsed);
         if (decoded == ObservationDecode::kUnavailable) return ESP_ERR_NO_MEM;
+        if (decoded == ObservationDecode::kPreserved) {
+            retained.push_back(line);
+            continue;
+        }
         if (decoded != ObservationDecode::kValid) {
             // Malformed lines are dropped as part of any rewrite.
             continue;
@@ -687,7 +798,7 @@ esp_err_t RemoveTransaction(void* opaque)
             }
         }
     }
-    return WriteOutboxLines(retained);
+    return WriteOutboxLines(retained, proof);
 }
 
 esp_err_t SnapshotTransaction(void* opaque)
@@ -703,6 +814,10 @@ esp_err_t SnapshotTransaction(void* opaque)
         wqn::DurableProblemObservation parsed;
         const auto decoded = DecodeObservationLine(line, &parsed);
         if (decoded == ObservationDecode::kUnavailable) return ESP_ERR_NO_MEM;
+        if (decoded == ObservationDecode::kPreserved) {
+            ++suspended;
+            continue;
+        }
         if (decoded != ObservationDecode::kValid) continue;
         const bool is_parked =
             std::find(parked.begin(), parked.end(), parsed.request_id) !=

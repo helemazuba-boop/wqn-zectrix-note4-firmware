@@ -321,20 +321,40 @@ static RefreshSchedule ReduceSettingsButtonEvent(const wqn::ButtonEvent& event, 
             return RefreshSchedule::kConfig;
         }
         if (short_press && event.button == wqn::ButtonId::kConfirm) {
+            if (settings.word_deck_save_op_id != 0) {
+                settings.notice = "正在保存，请稍后切换";
+                return RefreshSchedule::kConfig;
+            }
+            const bool word_observations_busy =
+                wqn::HasBufferedWordObservations(state->word_app) ||
+                state->word_app.session.commit_state ==
+                    wqn::WordObservationCommitState::kPersisting;
+            // [deck-autorepair] An auto repair IN FLIGHT (op_id) or one that
+            // still owes a failed accepted transaction's marker tail
+            // (must_complete) owns the scope: a manual Confirm must not reserve
+            // the slot or race the recovery, so defer (user retries). A merely
+            // *pending* UNSUBMITTED auto intent is NOT a blocker: the user's
+            // explicit switch always wins and cancels it below (gap 2/3).
+            const bool auto_repair_in_flight =
+                state->word_app.default_deck_repair.op_id != 0 ||
+                state->word_app.default_deck_repair.must_complete;
             if (settings.word_deck_selected < settings.word_deck_options.size() &&
-                (wqn::HasBufferedWordObservations(state->word_app) ||
-                 state->word_app.session.commit_state == wqn::WordObservationCommitState::kPersisting)) {
+                (word_observations_busy || auto_repair_in_flight)) {
                 state->word_app.session.batch_flush_requested = true;
                 // A word answer is still pending (kPersisting spans Prepare ->
                 // worker Apply, so it also covers the Prepare->reserve gap where
-                // persist-busy is briefly false but the effect is still armed):
-                // the deck switch clears both session files inside its worker
-                // transaction and must not race the in-flight commit's session
-                // save. Defer; user retries.
+                // persist-busy is briefly false but the effect is still armed),
+                // or an auto repair holds the worker slot: the deck switch
+                // clears both session files inside its worker transaction and
+                // must not race an in-flight commit/repair. Defer; user retries.
                 settings.notice = "正在保存，请稍后切换";
             } else if (settings.word_deck_selected < settings.word_deck_options.size()) {
                 const wqn::WordDeckInfo& option =
                     settings.word_deck_options[settings.word_deck_selected];
+                // [deck-autorepair] Manual ALWAYS priority: drop any armed (not
+                // yet submitted) auto intent before committing the user's
+                // choice. Its durable ACK would otherwise race this switch.
+                wqn::CancelDefaultDeckRepair(&state->word_app);
                 // [deck-scope] Async switch via the worker's recoverable marker
                 // protocol (c5). Arm the choice first (a rejected submit or a
                 // failed transaction keeps it for a re-Confirm); NOTHING is
@@ -344,11 +364,14 @@ static RefreshSchedule ReduceSettingsButtonEvent(const wqn::ButtonEvent& event, 
                 settings.pending_word_deck_id = option.deck_id;
                 settings.pending_word_deck_title = option.title;
                 settings.word_deck_pending_valid = true;
+                const bool previous_manual_pending = state->word_app.default_deck_manual_pending;
+                state->word_app.default_deck_manual_pending = true;
                 const uint32_t op_id = SubmitDefaultDeckChange(option.deck_id);
                 if (op_id != 0) {
                     settings.word_deck_save_op_id = op_id;
                     settings.notice = "正在保存…";
                 } else {
+                    state->word_app.default_deck_manual_pending = previous_manual_pending;
                     settings.word_deck_save_op_id = 0;
                     settings.notice =
                         IsPersistKindBusy(PersistKind::kSettingsDefaultDeck)
@@ -1422,7 +1445,8 @@ RefreshSchedule ApplyButtonEvent(
     if (navigation == wqn::NavigationAction::kConsumed) return RefreshSchedule::kNone;
 
     // [shell] Status-bar edit mode intercepts all input on the AI page.
-    if (state->screen == wqn::UiScreen::kAi && state->status_edit.active) {
+    if (state->screen == wqn::UiScreen::kAi && state->status_edit.active &&
+        !StdAiInteractionOwnsInput(*state)) {
         return ApplyStatusBarEditEvent(event, event_time_ms, state);
     }
 
@@ -1857,6 +1881,24 @@ RefreshSchedule ApplyButtonEvent(
             ? wqn::AiHistoryChannel::kFlash
             : wqn::AiHistoryChannel::kStdPro;
         auto snapshot = wqn::GetAiHistorySnapshot(channel);
+
+        if (state->ai.tier == wqn::AiTier::kFlash) {
+            int32_t min_scroll = 0, max_scroll = 0;
+            if (snapshot && !snapshot->messages.empty()) {
+                device_ui_internal::GetAiScrollBounds(snapshot, true, 0, &min_scroll, &max_scroll);
+                const int32_t previous = state->ai.scroll_offset_lines;
+                const bool older = event.button == wqn::ButtonId::kUp;
+                state->ai.scroll_offset_lines = std::clamp<int32_t>(
+                    previous + (older ? kScrollStepRows : -kScrollStepRows), min_scroll, max_scroll);
+                const bool resumed = !older && state->ai.auto_follow &&
+                    state->ai.scroll_offset_lines == min_scroll && !AnswerBodyStarted(state->ai, snapshot);
+                if (!older && previous == min_scroll && !state->ai.follow_active)
+                    state->ai.scroll_no_op_hint_ms = event_time_ms;
+                state->ai.follow_active = resumed;
+                state->ai.user_moved = true;
+            }
+            return RefreshSchedule::kAi;
+        }
 
         // [follow] Whether the viewport is currently following this turn. Read
         // before the scroll: a viewport the follow is holding at the tail must

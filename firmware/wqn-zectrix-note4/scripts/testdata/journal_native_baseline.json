@@ -1,0 +1,27 @@
+{
+  "commit": "b3ce42a7e9f4601675ff6d4a640bd3ec78687530",
+  "files": {
+    "journal_native_baseline_word.cpp": {
+      "source": "firmware/wqn-zectrix-note4/main/word_study_store.cpp",
+      "source_sha256": "45fa05c2cedf2898bf5775f9b05a50d8df1e48be7b0c5331e6f3edbae716c9cc",
+      "fixture_sha256": "e732b14ab387041b504a2f40d7e38d97896018f7401117e9c1f2353e6d148174"
+    },
+    "journal_native_baseline_note.cpp": {
+      "source": "firmware/wqn-zectrix-note4/main/note_store.cpp",
+      "source_sha256": "c4cae720be2bf5bfb20c1126c7286446d0534b16e5209d9e8059cc85fe3a94ea",
+      "fixture_sha256": "5576e0e5344a90a6f63db12662e8543b77742d04a975e8c8e40f2b4953580e87"
+    }
+  },
+  "dependencies": {
+    "main/word_study_store.h": "ad4e12988148730eed45af1826ade5f469ecd954197ee38c637d538cb831c435",
+    "main/note_store.h": "6d0eac37c538f96d4144127407cc7206e4c18f73e1340c7de3d116f8edf5915a",
+    "main/outbox_suspend_reason.h": "162e01af7c1149ded99f5906c7d2fcd96de0c485b4838dc4bb8f097abe1f2a52",
+    "components/device_protocol/include/device_protocol/word_study.h": "be71cb3087be877dccbda2fc41ae209924453062c3c3755a18c07f70a7111fe9",
+    "components/device_protocol/include/device_protocol/note_study.h": "332a227d91bc2cc37666ac3618bfade4cf43d91afe5a8619f8e7246b51423b03",
+    "components/device_protocol/include/device_protocol/v3.h": "4e8476195a41c42c52e8f6fa5078511f2d16c23fd04e3a0e2b9188edf2704208"
+  },
+  "SDK_dependencies": {
+    "components/esp_rom/linux/esp_rom_crc.c": "a16c4d0eb8614370288bf2ef9c3362376ecb020037051b019b8943d115cb52cc",
+    "components/esp_common/include/esp_err.h": "dcea6a47531d34026f988052a143fd3a9a9af4b176dbc86931dc3c519275afad"
+  }
+}

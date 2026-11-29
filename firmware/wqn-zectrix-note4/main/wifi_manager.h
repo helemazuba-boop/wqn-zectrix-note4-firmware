@@ -18,7 +18,9 @@ enum class WifiStationEvent : uint8_t {
 using WifiStationEventSink = void (*)(WifiStationEvent event, int reason, int rssi, uint32_t generation);
 
 esp_err_t StartWifiStationIfEnabled();
-esp_err_t StartWifiWithCredentials(const char* ssid, const char* password);
+// memory_only is used by boot recovery; driver NVS is disabled before init
+// and configuration storage is RAM. The policy cannot change after startup.
+esp_err_t StartWifiWithCredentials(const char* ssid, const char* password, bool memory_only = false);
 esp_err_t ConnectWifiStationNow();
 esp_err_t DisconnectWifiStationNow();
 esp_err_t StopWifiStationRadio();

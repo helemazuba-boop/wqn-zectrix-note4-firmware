@@ -29,6 +29,11 @@ constexpr char kTag[] = "wqn_wifi";
 constexpr EventBits_t kWifiConnectedBit = BIT0;
 
 std::atomic<bool> g_initialized{false};
+std::atomic<esp_netif_t*> g_station_netif{nullptr};
+std::atomic<bool> g_driver_initialized{false};
+std::atomic<bool> g_volatile_configuration{false};
+std::atomic<bool> g_wifi_handler_registered{false};
+std::atomic<bool> g_ip_handler_registered{false};
 std::atomic<uint32_t> g_station_generation{0};
 std::atomic<bool> g_wifi_associated{false};
 std::atomic<bool> g_wifi_connected{false};
@@ -268,14 +273,20 @@ void WifiEventHandler(void*, esp_event_base_t event_base, int32_t event_id, void
 
 esp_err_t RegisterHandlers()
 {
-    ESP_RETURN_ON_ERROR(
-        esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &WifiEventHandler, nullptr, nullptr),
-        kTag,
-        "register WiFi event handler");
-    ESP_RETURN_ON_ERROR(
-        esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &WifiEventHandler, nullptr, nullptr),
-        kTag,
-        "register IP event handler");
+    if (!g_wifi_handler_registered.load(std::memory_order_acquire)) {
+        ESP_RETURN_ON_ERROR(
+            esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &WifiEventHandler, nullptr, nullptr),
+            kTag,
+            "register WiFi event handler");
+        g_wifi_handler_registered.store(true, std::memory_order_release);
+    }
+    if (!g_ip_handler_registered.load(std::memory_order_acquire)) {
+        ESP_RETURN_ON_ERROR(
+            esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &WifiEventHandler, nullptr, nullptr),
+            kTag,
+            "register IP event handler");
+        g_ip_handler_registered.store(true, std::memory_order_release);
+    }
     return ESP_OK;
 }
 #endif
@@ -284,7 +295,7 @@ esp_err_t RegisterHandlers()
 
 namespace wqn {
 
-esp_err_t StartWifiWithCredentials(const char* ssid, const char* password)
+esp_err_t StartWifiWithCredentials(const char* ssid, const char* password, bool memory_only)
 {
 #if CONFIG_WQN_WIFI_STA_ENABLE
     if (g_sleep_quiescing.load(std::memory_order_acquire)) {
@@ -301,6 +312,10 @@ esp_err_t StartWifiWithCredentials(const char* ssid, const char* password)
         return ESP_ERR_INVALID_ARG;
     }
 
+    if (g_driver_initialized.load(std::memory_order_acquire) &&
+        memory_only != g_volatile_configuration.load(std::memory_order_acquire)) {
+        return ESP_ERR_INVALID_STATE;
+    }
     if (g_initialized.load(std::memory_order_acquire)) {
         ESP_LOGI(kTag, "WiFi already initialized, switching to new credentials");
         // [slot-pivot] The radio may be stopped when the connectivity service
@@ -326,29 +341,43 @@ esp_err_t StartWifiWithCredentials(const char* ssid, const char* password)
             xEventGroupClearBits(g_wifi_event_group, kWifiConnectedBit);
         }
     } else {
-        // [reconfig-fix] first-time-only init. esp_netif_init/esp_wifi_init
-        // return INVALID_STATE on second call; esp_netif_create_default_wifi_sta
-        // would leak a duplicate netif. Reconfigs skip this block.
+        // Keep completed initialization across failures in later steps. The
+        // default STA helper asserts if its interface key already exists;
+        // provisioning may also have created that interface before handoff.
         ESP_RETURN_ON_ERROR(esp_netif_init(), kTag, "init esp-netif");
         esp_err_t event_loop_result = esp_event_loop_create_default();
         if (event_loop_result != ESP_OK && event_loop_result != ESP_ERR_INVALID_STATE) {
             ESP_RETURN_ON_ERROR(event_loop_result, kTag, "create default event loop");
         }
-        if (esp_netif_create_default_wifi_sta() == nullptr) {
-            return ESP_ERR_NO_MEM;
+        if (g_station_netif.load(std::memory_order_acquire) == nullptr) {
+            esp_netif_t* station = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+            if (station == nullptr) station = esp_netif_create_default_wifi_sta();
+            if (station == nullptr) return ESP_ERR_NO_MEM;
+            g_station_netif.store(station, std::memory_order_release);
         }
         wifi_init_config_t init_config = WIFI_INIT_CONFIG_DEFAULT();
+        if (memory_only) init_config.nvs_enable = 0;
         // [prov-handoff] WiFi 驱动全程只 init 一次、常驻不 deinit（官方
         // esp-wifi-connect 范式）。配网（provision_manager::StartSoftAp）已
         // 在 APSTA 模式下调过 esp_wifi_init()，这里会返回
         // ESP_ERR_INVALID_STATE —— 复用活着的驱动即可，不要重 init。
         // 无配网路径下返回 ESP_OK，行为不变。
-        const esp_err_t init_ret = esp_wifi_init(&init_config);
-        if (init_ret != ESP_OK && init_ret != ESP_ERR_INVALID_STATE) {
-            ESP_RETURN_ON_ERROR(init_ret, kTag, "init WiFi");
+        if (!g_driver_initialized.load(std::memory_order_acquire)) {
+            const esp_err_t init_ret = esp_wifi_init(&init_config);
+            if (init_ret != ESP_OK && init_ret != ESP_ERR_INVALID_STATE) {
+                ESP_RETURN_ON_ERROR(init_ret, kTag, "init WiFi");
+            }
+            // Recovery may only use a driver whose NVS-disabled initialization
+            // this owner completed. An unknown live driver is not admissible.
+            if (memory_only && init_ret != ESP_OK) return ESP_ERR_INVALID_STATE;
+            g_volatile_configuration.store(memory_only, std::memory_order_release);
+            g_driver_initialized.store(true, std::memory_order_release);
         }
         ESP_RETURN_ON_ERROR(RegisterHandlers(), kTag, "register WiFi handlers");
     }
+
+    if (memory_only)
+        ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), kTag, "set volatile WiFi storage");
 
     // [prov-handoff] A reused driver may still be in APSTA mode after portal
     // teardown. Restore STA on every handoff, including re-provisioning.
@@ -388,6 +417,7 @@ esp_err_t StartWifiWithCredentials(const char* ssid, const char* password)
 #else
     (void)ssid;
     (void)password;
+    (void)memory_only;
     ESP_LOGI(kTag, "WiFi station disabled by CONFIG_WQN_WIFI_STA_ENABLE");
     return ESP_OK;
 #endif

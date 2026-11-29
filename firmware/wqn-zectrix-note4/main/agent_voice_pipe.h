@@ -27,8 +27,8 @@ namespace wqn {
 // updating its own accumulation state.
 void AgentVoiceRegisterDeltaCallback(WqnAiSseCallback cb, void* ctx);
 
-// Ensure the transport is connected, arm the one-shot preroll replay and start
-// a tier=agent turn. Failures are reported so the caller can fall back to the
+// Ensure the transport is connected and start a tier=agent turn. The transport
+// commits capture replay with the turn. Failures let the caller fall back to the
 // batch endpoint; they are never fatal.
 esp_err_t AgentVoiceTurnStart(const std::string& token,
                               const std::string& request_id,
@@ -40,6 +40,8 @@ esp_err_t AgentVoiceTurnStart(const std::string& token,
 // means no turn was established or FINAL never left the device: the caller
 // must use the batch endpoint. A soft cancel returns ESP_OK with an empty
 // transcript; the caller checks AgentVoiceCancelRequested() to discard it.
+// A matching transport terminal without ASR returns ESP_ERR_INVALID_RESPONSE
+// promptly. Sent/ambiguous FINAL never permits a second HTTP submission.
 esp_err_t AgentVoiceTurnFinalize(int duration_ms, uint32_t timeout_ms,
                                  std::string* out_transcript);
 

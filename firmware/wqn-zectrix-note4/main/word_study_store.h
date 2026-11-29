@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
@@ -10,8 +11,23 @@
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "outbox_suspend_reason.h"
+#include "runtime/session_codec_storage.h"
 
 namespace wqn {
+
+// Upload selection is read-only and may span a full protocol batch. Journal
+// appends/ACK writes remain small, independently bounded storage operations.
+inline constexpr size_t kWordOutboxReadExclusionCapacity = 64;
+inline constexpr size_t kWordOutboxJournalBatchCapacity = 10;
+
+// Allocation-free, strict retained cursor decoding for recovery verification.
+// Uses the production cursor layout/version/CRC; does no I/O or migration.
+struct RetainedWordCursor {
+    std::array<char, 37> session_id{};
+    bool paused = false;
+};
+bool IsRetainedWordSessionId(const std::array<char, 37>& session_id);
+esp_err_t DecodeRetainedWordCursor(const uint8_t* bytes, size_t size, RetainedWordCursor* cursor);
 
 enum class WordPresentationPhase : uint8_t {
     kFront = 0,
@@ -116,6 +132,22 @@ esp_err_t ExtendPersistedWordSessionWithPage(
     const PersistedWordSession& persisted,
     const protocol::word_study_v1::CandidatePageData& page,
     PersistedWordSession* updated);
+// Legacy container codec/oracle. Its vectors/strings retain their allocation
+// policy, including abort on PSRAM exhaustion. Maintenance uses the bounded
+// scratch API below. Pure: no storage I/O, overlays or backup repair; output
+// is unchanged on failure.
+// INVALID_STATE holds future/reserved/noncanonical data; decoding alone grants
+// no pack/scope/actor/replay/receipt validity or repair authority.
+esp_err_t DecodeRetainedWordSessionBytes(const uint8_t* bytes, size_t size,
+    PersistedWordSession* output);
+// No allocations. Large caller-provided scratch is discardable and may be
+// modified on failure; only ESP_OK grants decoded/canonical bytes, not repair.
+struct BoundedWordSession;
+esp_err_t DecodeBoundedRetainedWordSessionBytes(const uint8_t* bytes, size_t size,
+    BoundedWordSession* scratch);
+size_t RetainedWordSessionMaxBytes();
+const char* RetainedWordSessionPath(protocol::word_study_v1::Mode mode, bool backup);
+
 esp_err_t CompactWordSessionData(
     const protocol::word_study_v1::SessionData& source,
     StoredWordSessionData* destination);
@@ -151,7 +183,21 @@ struct WordOutboxSnapshot {
 // A separate physical-byte bound reserves their terminal-marker slots. New
 // submissions can return INVALID_SIZE under unreclaimed space pressure; no
 // accepted observation is silently evicted to make room.
-inline constexpr size_t kWordObservationOutboxCapacity = 1000;
+//
+// 8192 (was 1000): a 3507-word local round can produce 7014 durable ~200 B
+// observations (reveal + judgment), in addition to terminal markers. Physical
+// budget (derived below in the .cpp, NOT a guarantee of free space):
+//   kOutboxMaxRecords = 2*8192 + 64 = 16448 records
+//   kOutboxMaxBytes   = 16448 * 200 = 3,289,600 B (~3.14 MiB) per journal
+// A compaction briefly holds primary + backup + temp (up to ~3x that), and the
+// 8 MiB SPIFFS partition also holds a full ~4 MiB pack and other journals.  The
+// partition is NOT guaranteed to fit all of that: under genuine ENOSPC / flush
+// / fsync / close / rename pressure the write fails with ESP_FAIL / ENOSPC and
+// the caller must RETRY, preserving every accepted fact (pending + suspended,
+// plus the descriptor and original journal).  Nothing is evicted or deleted to
+// make room, and a storage error is never reinterpreted as a deletable proof.
+// The v1 200 B record layout and CRC are unchanged, so old journals still read.
+inline constexpr size_t kWordObservationOutboxCapacity = 8192;
 
 // Every resumable word mode (sequential, review, shuffle, mistakes) has its own
 // durable slot. This is part of the product contract: changing entry mode must
@@ -165,6 +211,8 @@ esp_err_t SavePersistedWordSession(const PersistedWordSession& session);
 // value is overlaid on load after outbox reconciliation.
 esp_err_t SaveWordSessionCursor(const PersistedWordSession& session);
 esp_err_t ClearPersistedWordSession(protocol::word_study_v1::Mode mode);
+esp_err_t ClearPersistedWordSessionIfMatches(protocol::word_study_v1::Mode mode,
+    const std::string& session_id, uint32_t generation);
 
 // A normal new observation durably includes the advanced position/phase/sequence
 // in its outbox record; it does not rewrite the complete candidate snapshot or
@@ -182,8 +230,9 @@ esp_err_t CommitWordObservations(
     const std::vector<DurableWordObservation>& observations,
     const PersistedWordSession& advanced_session);
 esp_err_t PeekPendingWordObservation(DurableWordObservation* observation);
-// Skip only the bounded list already accepted by the server in this upload
-// round. They remain durable pending records until the batch ACK succeeds.
+// Read-only selection skips at most kWordOutboxReadExclusionCapacity identities
+// already selected or accepted in this upload round. They stay durable pending
+// records until their separately bounded journal ACK succeeds.
 esp_err_t PeekPendingWordObservationExcluding(
     const std::vector<std::string>& request_ids, DurableWordObservation* observation);
 // Advisory admission for routine maintenance only. StorageService invokes
@@ -215,6 +264,6 @@ esp_err_t SuspendPendingWordObservation(
     const std::string& request_id,
     OutboxSuspendReason reason);
 esp_err_t ReadWordOutboxSnapshot(WordOutboxSnapshot* snapshot);
-esp_err_t PrepareWordObservationOutboxForSleep(int64_t deadline_us);
+esp_err_t PrepareWordObservationOutboxForSleep(int64_t deadline_us, uint32_t generation);
 
 }  // namespace wqn

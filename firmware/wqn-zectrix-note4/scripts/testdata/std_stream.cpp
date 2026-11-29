@@ -5,6 +5,9 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <fstream>
+#include <iterator>
+#include "sse_chunk.h"
 #include "ai_history.h"
 #include "wqn_api.h"
 #include "agent_round_policy.h"
@@ -12,8 +15,8 @@
 #include "esp_log.h"
 
 void HostLog(const char*,const char*,...) {}
-int checks=0;
-#define CHECK(c) do { ++checks;if(!(c)){std::fprintf(stderr,"FAIL %d: %s\n",__LINE__,#c);std::abort();} } while(0)
+int checks=0,failures=0;
+#define CHECK(c) do { ++checks;if(!(c)){++failures;std::fprintf(stderr,"FAIL std-stream: %d: %s\n",__LINE__,#c);} } while(0)
 int64_t now_ms=1000;
 int64_t esp_timer_get_time() {return now_ms*1000;}
 namespace wqn {
@@ -50,7 +53,7 @@ std::vector<std::string> text_of(wqn::ChatMessageKind kind) {
     return result;
 }
 }
-int main() {
+int main(int argc, char** argv) {
     using M=wqn::ChatMessageKind;
     begin();emit(Kind::kThinkingStart);emit(Kind::kThinkingDelta,"first");
     CHECK(text_of(M::kThinking)==std::vector<std::string>{"first"});
@@ -105,5 +108,71 @@ int main() {
     begin();emit(Kind::kTextStart);emit(Kind::kTextDelta,"partial");
     now_ms-=59;emit(Kind::kTextDelta," tail");emit(Kind::kError,{},"failed");
     CHECK(text_of(M::kAssistant).back()=="partial tail");
-    std::printf("STD production SSE/history: %d assertions passed\n",checks);
+    // A bounded thinking preview must keep changing after the first 2 KiB.
+    begin();emit(Kind::kReady);emit(Kind::kThinkingStart);
+    emit(Kind::kThinkingDelta,std::string(3000,'a'));
+    const auto first_preview=text_of(M::kThinking).back();
+    emit(Kind::kThinkingDelta,"最新进展🚀");
+    CHECK(text_of(M::kThinking).back()!=first_preview);
+    CHECK(text_of(M::kThinking).back().substr(text_of(M::kThinking).back().size()-16)=="最新进展🚀");
+    CHECK(g_state.toast_label=="思考中");
+    emit(Kind::kThinkingDone);
+    // More than one segment, with multibyte boundaries and an empty terminal snapshot.
+    std::string answer(kMaxStreamingAnswerBytes-1,'x');
+    for(int i=0;i<9000;++i) answer+="中🚀";
+    begin();emit(Kind::kReady);emit(Kind::kTextStart);
+    for(size_t i=0;i<answer.size();) {
+        const size_t count=wqn::Utf8SafePrefixBytes(std::string_view(answer).substr(i),997);
+        emit(Kind::kTextDelta,answer.substr(i,count));i+=count;
+        CHECK(g_state.assistant_partial.size()<=1);
+    }
+    auto joined=[]() {std::string s;for(const auto& t:text_of(M::kAssistant))s+=t;return s;};
+    CHECK(joined()==answer);
+    for(const auto& t:text_of(M::kAssistant)) {
+        CHECK(t.size()<=kMaxStreamingAnswerBytes);
+        CHECK(t.empty()||(static_cast<unsigned char>(t[0])&0xc0)!=0x80);
+    }
+    CHECK(g_state.toast_label=="正在回复");
+    emit(Kind::kTextEnd);g_state.scroll_offset_lines=-11;g_state.user_moved=true;
+    emit(Kind::kFinal,{},answer);
+    CHECK(joined()==answer);
+    CHECK(g_state.status==wqn::AiSessionStatus::kReplyReady);
+    CHECK(!g_state.toast_visible&&g_state.scroll_offset_lines==-11&&g_state.user_moved);
+    // Long segments still precede the tool receipt; post-tool text is never replayed by final.
+    begin();emit(Kind::kTextStart);emit(Kind::kTextDelta,answer);emit(Kind::kTextEnd);
+    emit(Kind::kToolStart);emit(Kind::kToolResult);emit(Kind::kTextStart);
+    emit(Kind::kTextDelta,"after tool");emit(Kind::kTextEnd);emit(Kind::kFinal);
+    CHECK(joined()==answer+"after tool");
+    snapshot=wqn::GetAiHistorySnapshot(wqn::AiHistoryChannel::kStdPro);
+    CHECK(snapshot->messages.back().kind==M::kAssistant);
+    CHECK(snapshot->messages[snapshot->messages.size()-2].kind==M::kToolResult);
+    // A final-only answer just above the segment bound is preserved too.
+    begin();emit(Kind::kFinal,{},std::string(13000,'f'));CHECK(joined()==std::string(13000,'f'));
+    // Replay bytes emitted by the actual cloud writer through the actual device parser/consumer.
+    if(argc==2) {
+        std::ifstream input(argv[1],std::ios::binary);CHECK(input.good());
+        const std::string wire((std::istreambuf_iterator<char>(input)),{});
+        for(size_t fragment: {size_t(1),size_t(17),size_t(997)}) {
+            begin();wqn::SseFrameBuffer parser;
+            std::string thinking,received;int finals=0,tools=0;
+            for(size_t offset=0;offset<wire.size();offset+=fragment) {
+                CHECK(parser.feed(wire.data()+offset,std::min(fragment,wire.size()-offset)));
+                std::string name,json;uint64_t id;
+                while(parser.extract(&name,&id,&json)==wqn::SseFrameBuffer::FrameState::kComplete) {
+                    wqn::WqnAiSseEvent event;CHECK(wqn::DecodeSseEvent(name,id,json,&event));
+                    CHECK(!parser.overflowed());now_ms+=60;OnSseEvent(event);
+                    if(event.kind==Kind::kThinkingDelta)thinking+=event.delta;
+                    if(event.kind==Kind::kTextDelta)received+=event.delta;
+                    if(event.kind==Kind::kFinal)++finals;
+                    if(event.kind==Kind::kToolResult)++tools;
+                }
+            }
+            CHECK(finals==1&&tools==1&&!parser.overflowed());
+            CHECK(joined()==received&&received.size()>250000);
+            CHECK(g_state.status==wqn::AiSessionStatus::kReplyReady);
+            CHECK(text_of(M::kThinking).back()==thinking.substr(thinking.size()-text_of(M::kThinking).back().size()));
+        }
+    }
+    std::printf("STD production SSE/history: %d checks, %d failures (production consumer/history/parser; host ports; NOT HIL)\n",checks,failures);
+    return failures?1:0;
 }

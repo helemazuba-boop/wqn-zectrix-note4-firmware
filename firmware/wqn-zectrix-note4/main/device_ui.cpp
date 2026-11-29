@@ -25,6 +25,7 @@
 #include "runtime/wake_context.h"
 #include "services/sync_service.h"
 #include "ui/persist_worker.h"
+#include "ui/storage_recovery_ui.h"
 #include "ui/ui_internal.h"
 #include "ui/ui_runtime.h"
 #include "ui_model.h"
@@ -474,6 +475,43 @@ wqn::display::WaveformRequirement RequestedWaveform(
     return wqn::display::WaveformRequirement::kAuto;
 }
 
+void MaybeRecoverDisplayForButton(
+    const wqn::ButtonEvent& event,
+    device_ui_internal::UiRuntime* runtime,
+    DisplayTrackingState* tracking,
+    RefreshSchedule* schedule)
+{
+    if (event.type != wqn::ButtonEventType::kPress || event.repeat ||
+        !device_ui_internal::RequestDisplayRecovery(event.occurred_at_ms)) return;
+    const auto update = runtime->DispatchDisplayRecovery();
+    *schedule = StrongerSchedule(*schedule, update.refresh);
+    tracking->force_next_submission = true;
+}
+
+void ApplyDisplayRecoveryGate(
+    device_ui_internal::UiRuntime* runtime,
+    DisplayTrackingState* tracking,
+    RefreshSchedule* schedule)
+{
+    if (!device_ui_internal::CopyDisplayRecoveryStatus().CanQueue(esp_timer_get_time() / 1000)) {
+        if (*schedule != RefreshSchedule::kNone) tracking->force_next_submission = true;
+        *schedule = RefreshSchedule::kNone;
+    } else if (tracking->force_next_submission && *schedule == RefreshSchedule::kNone) {
+        // A completed manual probe can reopen a display whose latest state
+        // changed while submissions were paused. Use fresh pixels/revision.
+        *schedule = runtime->DispatchDisplayRecovery().refresh;
+    }
+}
+
+TickType_t DisplayRecoveryPollDelay(const DisplayTrackingState& tracking, TickType_t fallback)
+{
+    const auto recovery = device_ui_internal::CopyDisplayRecoveryStatus();
+    if (tracking.force_next_submission && recovery.HasPendingRetry()) {
+        return std::min(fallback, DelayMsToTicks(recovery.retry_at_ms - esp_timer_get_time() / 1000));
+    }
+    return fallback;
+}
+
 void DrainDisplayResults(
     device_ui_internal::UiRuntime* runtime,
     DisplayTrackingState* tracking,
@@ -779,6 +817,7 @@ void TrackHeldCloudResult(device_ui_internal::CloudDomain domain, bool gated)
         }
         if (event.HasEvent()) {
             button_consumed_this_iter = true;
+            MaybeRecoverDisplayForButton(event, &ui_runtime, &display_tracking, &refresh_schedule);
             // [sleep-race] The activity generation/timestamp were already
             // published at PRODUCTION (PushButtonEvent -> NoteUserActivityAtMs,
             // before the event entered the ring); consuming must not publish
@@ -847,6 +886,9 @@ void TrackHeldCloudResult(device_ui_internal::CloudDomain domain, bool gated)
                 wqn::HasBufferedWordObservations(state.word_app) ||
                 state.word_app.session.commit_state ==
                 wqn::WordObservationCommitState::kPersisting ||
+                state.word_app.session.cursor_intent_armed ||
+                device_ui_internal::IsPersistDomainBusy(
+                    device_ui_internal::PersistDomain::kWord) ||
                 // [deck-scope] A default-deck switch in flight wipes and
                 // re-scopes the word sessions; hold Word cloud results until
                 // its ACK so a stale session/page result cannot apply against
@@ -1037,6 +1079,23 @@ void TrackHeldCloudResult(device_ui_internal::CloudDomain domain, bool gated)
                 device_ui_internal::AckPersistResult(
                     device_ui_internal::PersistKind::kWordObservation,
                     word_persist.generation, word_persist.operation_id);
+            }
+        }
+
+        // [persist-worker] Drain the typed Word pause/resume cursor ACK.
+        {
+            device_ui_internal::PersistResultReceipt cursor_receipt;
+            if (device_ui_internal::TakePersistResultToApply(
+                    device_ui_internal::PersistKind::kWordSessionCursor,
+                    &cursor_receipt)) {
+                const device_ui_internal::UiUpdate cursor_update =
+                    ui_runtime.DispatchWordSessionCursorResult(
+                        cursor_receipt.result, cursor_receipt.operation_id);
+                refresh_schedule = StrongerSchedule(
+                    refresh_schedule, cursor_update.refresh);
+                device_ui_internal::AckPersistResult(
+                    device_ui_internal::PersistKind::kWordSessionCursor,
+                    cursor_receipt.generation, cursor_receipt.operation_id);
             }
         }
 
@@ -1237,6 +1296,9 @@ wqn::AiStreamingStatusView streaming_view{};
             const device_ui_internal::UiUpdate update =
                 ui_runtime.DispatchAiStreamingSnapshot(streaming_view);
             refresh_schedule = StrongerSchedule(refresh_schedule, update.refresh);
+            // Preserve waveform safety independently from schedule merging.
+            // The display path retains this across throttle/rejected submits.
+            display_tracking.force_next_submission |= update.force_full_refresh;
         }
 
 #if CONFIG_WQN_AI_ENABLE
@@ -1383,6 +1445,9 @@ wqn::AiStreamingStatusView streaming_view{};
         // lease is acquired before acceptance; durable work stays off UI.
         refresh_schedule = StrongerSchedule(refresh_schedule,
             device_ui_internal::PumpWordObservationCommit(&ui_runtime));
+        refresh_schedule = StrongerSchedule(refresh_schedule,
+            device_ui_internal::PumpWordSessionCursor(&ui_runtime));
+        ApplyDisplayRecoveryGate(&ui_runtime, &display_tracking, &refresh_schedule);
         if (refresh_schedule != RefreshSchedule::kNone &&
             state.screen == wqn::UiScreen::kNote &&
             (wqn::NoteImageLoadingGraceActive(
@@ -1549,6 +1614,11 @@ wqn::AiStreamingStatusView streaming_view{};
         if (problem_bulk_completed) {
             FinishProblemCloudRequest(device_ui_internal::CloudDomain::kProblemBulk);
         }
+        // [deck-autorepair] Drive the independent auto-repair intent AFTER the
+        // persist-result dispatch (an ACK clears attribution first) and BEFORE
+        // the session/page pumps, so a pending repair blocks a cross-scope
+        // session start and the worker submit sees the current gate state.
+        ui_runtime.PumpDefaultDeckAutoRepair(now_ms);
         // Result reducers can arm the next intake/sequential stage. Dispatch
         // only after the previous cloud result has released its busy/lease.
         device_ui_internal::PumpWordSessionStart(&ui_runtime);
@@ -1641,6 +1711,7 @@ wqn::AiStreamingStatusView streaming_view{};
         // nearest real deadline. Before retained standby the short timeout
         // preserves legacy pump/tick behavior; in retained standby the wait is
         // minute/retry/notification driven and may be indefinite.
+        poll_delay = DisplayRecoveryPollDelay(display_tracking, poll_delay);
         ulTaskNotifyTake(pdTRUE, poll_delay);
     }
 }
@@ -1722,7 +1793,7 @@ esp_err_t StartDeviceUiIfEnabled()
 #endif
 }
 
-esp_err_t ShowStorageRecoveryUi(esp_err_t storage_error)
+esp_err_t ShowStorageRecoveryUi(esp_err_t storage_error, bool preservation_only)
 {
 #if CONFIG_WQN_EPD_UI_ENABLE
     const esp_err_t start_result = EnsureDisplayPipelineStarted();
@@ -1730,52 +1801,9 @@ esp_err_t ShowStorageRecoveryUi(esp_err_t storage_error)
         return start_result;
     }
 
-    char error_line[80] = {};
-    std::snprintf(
-        error_line,
-        sizeof(error_line),
-        "错误：%s (0x%lx)",
-        esp_err_to_name(storage_error),
-        static_cast<unsigned long>(storage_error));
-
-    wqn::UiFrame frame;
-    frame.screen = wqn::UiScreen::kProvisioning;
-    frame.prefer_full_refresh = true;
-    frame.lines = {
-        {wqn::UiTextStyle::kTitle, "存储恢复失败"},
-        {wqn::UiTextStyle::kWarning, "业务服务已安全停止"},
-        {wqn::UiTextStyle::kBody, error_line},
-        {wqn::UiTextStyle::kWrappedBody, "请重启设备；若仍失败，请重新烧录或检查 Flash。"},
-    };
-
-    constexpr wqn::display::DisplayRevision kRecoveryRevision = 1;
-    const wqn::display::DisplaySubmission submission =
-        device_ui_internal::RequestEpdUiRefresh(
-            frame,
-            "m7-storage-recovery",
-            kRecoveryRevision,
-            device_ui_internal::RefreshSchedule::kCommit,
-            wqn::display::WaveformRequirement::kFull);
-    if (!submission.accepted) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    wqn::display::DisplayResult result;
-    if (xQueueReceive(
-            device_ui_internal::g_display_result_queue,
-            &result,
-            pdMS_TO_TICKS(45000)) != pdTRUE) {
-        return ESP_ERR_TIMEOUT;
-    }
-    device_ui_internal::AcknowledgeDisplayResult(result.revision);
-    if (result.status != wqn::display::DisplayStatus::kPresented) {
-        return result.error == ESP_OK ? ESP_FAIL : result.error;
-    }
-
-    // The EPD owner continues running its configured idle deadline even when
-    // app_main enters the inert recovery loop and no normal UI task starts.
-    return ESP_OK;
+    return device_ui_internal::RunStorageRecoveryUi(storage_error, preservation_only);
 #else
+    (void)preservation_only;
     ESP_LOGE(kTag, "storage recovery UI unavailable because EPD UI is disabled");
     return ESP_ERR_NOT_SUPPORTED;
 #endif

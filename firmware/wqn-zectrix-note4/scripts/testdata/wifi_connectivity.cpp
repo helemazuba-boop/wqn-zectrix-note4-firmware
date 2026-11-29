@@ -24,6 +24,7 @@ void Log(const char*,const char*,...) {}
 #define ESP_LOGW(...) Log(__VA_ARGS__)
 #define ESP_LOGE(...) Log(__VA_ARGS__)
 #define ESP_RETURN_ON_ERROR(expression,...) do {const auto error=(expression);if(error!=ESP_OK)return error;}while(0)
+#define ESP_ERROR_CHECK_WITHOUT_ABORT(expression) ((void)(expression))
 const char* esp_err_to_name(int) {return "host-port";}
 int64_t now_us=0;
 int64_t esp_timer_get_time() {return now_us;}
@@ -35,6 +36,9 @@ enum class ProvisionState:uint8_t {kIdle,kStarting,kScanning,kConnecting,kConnec
 std::atomic<wqn::ProvisionState> g_prov_state{wqn::ProvisionState::kIdle};
 wqn::WifiCredentialStore durable{};
 int writes=0;
+int credential_reads=0,migrations=0;
+int recovery_credential_result=ESP_OK;
+bool volatile_driver=false;
 bool read_failure=false,write_failure=false,driver_connected=false,lease_allowed=true;
 bool provisioning_active=false,queue_available=true;
 uint32_t station_generation=0;
@@ -60,26 +64,41 @@ std::vector<std::string> configured;
 namespace wqn {
 constexpr size_t kWifiSsidMaxLen=32,kWifiPasswordMaxLen=64;
 constexpr uint8_t kWifiCredentialStoreVersion=1;
-esp_err_t LoadWifiCredentialStore(WifiCredentialStore* value) {*value=durable;return read_failure?ESP_FAIL:ESP_OK;}
+esp_err_t LoadWifiCredentialStore(WifiCredentialStore* value) {++credential_reads;*value=durable;return read_failure?ESP_FAIL:ESP_OK;}
+esp_err_t LoadStorageRecoveryNetworkCredentialsOnOwner(StorageRecoveryNetworkCredentials* value) {value->wifi=durable;return recovery_credential_result;}
+enum class WifiLegacyMigrationResult {kRetryLater,kDone};
+WifiLegacyMigrationResult MigrateLegacyWifiCredentialsIfNeeded() {++migrations;return WifiLegacyMigrationResult::kDone;}
 esp_err_t SaveWifiCredentialStore(const WifiCredentialStore& value) {if(write_failure)return ESP_FAIL;durable=value;++writes;return ESP_OK;}
 ProvisionState GetProvisioningState() {return g_prov_state.load();}
 bool IsProvisioningActive() {return provisioning_active;}
 uint32_t GetWifiStationGeneration() {return station_generation;}
 @@REPORT@@
 @@STORAGE@@
-esp_err_t StartWifiWithCredentials(const char* ssid,const char*) {++station_generation;configured.emplace_back(ssid);driver_connected=false;return configure_result;}
+esp_err_t StartWifiWithCredentials(const char* ssid,const char*,bool memory_only=false) {volatile_driver=memory_only;++station_generation;configured.emplace_back(ssid);driver_connected=false;return configure_result;}
 esp_err_t ConnectWifiStationNow() {++connect_calls;return connect_result;}
 esp_err_t StopWifiStationRadio() {++stop_calls;driver_connected=false;return ESP_OK;}
+esp_err_t SetWifiStationPowerSaveEnabled(bool) {return ESP_OK;}
+uint32_t GetWifiRadioOnTotalMs() {return 0;}
 bool IsWifiStationConnected() {return driver_connected;}
 int GetWifiRssi() {return -55;}
 bool IsWifiCredentialFailureReason(int reason) {return reason==99;}
 }
 namespace wqn::services {void NotifySyncConnectivityAvailable() {++notifications;}}
 @@CONSTANTS@@
+@@POLICY@@
+DemandPolicySnapshot test_policy{},g_observed_demand_policy{};
+uint32_t g_last_interactive_bypass_generation=0;
+DemandPolicySnapshot SnapshotDemandPolicy() {return test_policy;}
+const char* StateName(wqn::services::ConnectivityState) {return "host-port";}
 std::atomic<wqn::services::ConnectivityState> g_state{wqn::services::ConnectivityState::kOff};
 std::atomic<uint8_t> g_demand_count{0},g_backoff_rounds_view{0};
 std::atomic<bool> g_backoff_suspended_view{false};
 wqn::WifiCredentialStore g_cred_store{};
+std::atomic<bool> g_recovery_network{false},g_legacy_wifi_migration_attempted{false};
+wqn::WifiCredentialStore g_recovery_wifi{};
+void* g_task=nullptr;
+int g_start_lock=0;
+bool g_starting=false;
 uint8_t g_active_slot=0,g_slot_fail_count[2]={0,0};
 bool g_attempt_active=false;
 std::atomic<bool> g_online{false};
@@ -105,8 +124,8 @@ void SetState(wqn::services::ConnectivityState value) {g_state=value;}
 bool HoldConnectivityLease() {return lease_allowed;}
 void ClearFailure() {}
 void PublishFailure(wqn::services::ConnectivityWaitResult value) {last_failure=value;}
-void RetryLegacyWifiMigrationIfNeeded() {}
-void ReloadCredStoreFromNvs() {wqn::LoadWifiCredentialStore(&g_cred_store);}
+void RetryLegacyWifiMigrationIfNeeded();
+void ReloadCredStoreFromNvs();
 void ClearScheduledAction();
 void ScheduleAction(ScheduledAction,int64_t);
 esp_err_t BeginConnectionAttempt();
@@ -117,7 +136,8 @@ void ScheduleBackoff(wqn::services::ConnectivityWaitResult failure=wqn::services
 esp_err_t BeginProvisioning() {return ESP_OK;}
 esp_err_t PrepareForSleep(const wqn::power::PrepareSleepCommand&) {return ESP_OK;}
 esp_err_t RollbackAfterSleepAbort() {return ESP_OK;}
-esp_err_t StopRadioAndSetOff(const char*) {g_state=wqn::services::ConnectivityState::kOff;return wqn::StopWifiStationRadio();}
+esp_err_t StopRadioAndSetOff(const char*);
+esp_err_t StartConfiguredConnectivity(bool=false) {return ESP_OK;}
 @@FUNCTIONS@@
 namespace wqn::services {
 @@PUBLIC_API@@
@@ -221,5 +241,35 @@ int main() {
     CHECK(wqn::services::RequestWifiNetworkSwitch(Target::kPrimary)!=0&&HandleCommand(queued)==ESP_OK&&g_active_slot==1);
     CHECK(got_ip()==ESP_OK&&durable.preferred==1&&writes==saved);
     CHECK(std::string(g_snapshot_primary_ssid)=="Backup"&&std::string(g_snapshot_backup_ssid)=="Primary");
+    g_state=State::kOnline;g_prov_state=wqn::ProvisionState::kIdle;
+    g_observed_demand_policy.count=1;test_policy={};HandleDemandPolicyChanged();
+    CHECK(g_state==State::kOnlineIdleTail&&g_scheduled_action==ScheduledAction::kOnlineIdleTailExpired);
+    g_recovery_wifi=durable;g_recovery_network=true;
+    const auto before_reads=credential_reads,before_migrations=migrations,before_notifications=notifications;
+    durable={};
+    ReloadCredStoreFromNvs();RetryLegacyWifiMigrationIfNeeded();
+    CHECK(g_cred_store.count==2&&g_cred_store.preferred==1&&credential_reads==before_reads&&migrations==before_migrations);
+    CHECK(KickConnectFromStore()==ESP_OK&&volatile_driver&&configured.back()=="Backup");
+    CHECK(TryPivotToBackupSlot()&&volatile_driver&&configured.back()=="Primary");
+    ConnectivityCommand credentials;std::strcpy(credentials.ssid,"Forbidden");
+    CHECK(StartWithCredentials(credentials)==ESP_ERR_INVALID_STATE&&writes==saved);
+    CHECK(SwitchStoredNetwork(credentials)==ESP_ERR_INVALID_STATE&&writes==saved);
+    g_state=State::kConnecting;driver_connected=true;g_prov_state=wqn::ProvisionState::kConnecting;
+    ip.station_generation=station_generation;
+    CHECK(HandleCommand(ip)==ESP_OK&&online&&notifications==before_notifications&&g_prov_state==wqn::ProvisionState::kConnecting);
+    CHECK(wqn::services::RequestWifiNetworkSwitch(Target::kPrimary)==0&&!g_wifi_switch_pending&&switch_leases==0);
+    g_recovery_network=false;recovery_credential_result=ESP_FAIL;
+    CHECK(wqn::services::ConfigureStorageRecoveryConnectivityOnOwner()==ESP_FAIL&&!g_recovery_network);
+    recovery_credential_result=ESP_OK;durable=g_recovery_wifi;g_starting=true;
+    CHECK(wqn::services::ConfigureStorageRecoveryConnectivityOnOwner()==ESP_ERR_INVALID_STATE&&!g_recovery_network);
+    g_starting=false;const auto configurations_before=configured.size();
+    CHECK(wqn::services::ConfigureStorageRecoveryConnectivityOnOwner()==ESP_OK&&g_recovery_network);
+    CHECK(g_task==nullptr&&configured.size()==configurations_before&&g_recovery_wifi.count==2);
+    CHECK(wqn::services::ConfigureStorageRecoveryConnectivityOnOwner()==ESP_ERR_INVALID_STATE);
+    for (const auto state:{State::kOff,State::kConnecting,State::kWaitingIp,State::kBackoff,State::kOnline,State::kOnlineIdleTail}) {
+        g_state=state;g_observed_demand_policy.count=1;test_policy={};
+        const auto stopped_before=stop_calls;HandleDemandPolicyChanged();
+        CHECK(g_state==State::kOff&&stop_calls==stopped_before+1&&g_scheduled_action!=ScheduledAction::kOnlineIdleTailExpired);
+    }
     std::printf("WiFi roles/connectivity: %d checks PASS (production paths; host ports only)\n",checks);
 }

@@ -30,6 +30,7 @@
 #include "freertos/task.h"
 #include "mbedtls/sha256.h"
 #include "miniz.h"
+#include "network_response_limits.h"
 #include "services/connectivity_service.h"
 #include "runtime/wall_clock.h"
 #include "storage.h"
@@ -189,7 +190,7 @@ bool IsLowercaseSha256(const std::string& value)
 class JsonDocument {
 public:
     explicit JsonDocument(const std::string& payload)
-        : root_(wqn::protocol::JsonNestingWithinLimit(
+        : root_(wqn::protocol::JsonInputWithinLimits(
                     payload.data(), payload.size())
                     ? cJSON_Parse(payload.c_str())
                     : nullptr) {}
@@ -367,7 +368,8 @@ esp_err_t HttpRequest(
         return ESP_ERR_INVALID_ARG;
     }
 
-    response_body->clear();
+    std::string().swap(*response_body);
+    *status_code = 0;
     const bool is_post = std::strcmp(method, "POST") == 0;
     const std::string empty_post_body = "{}";
     const std::string& post_body = request_body != nullptr ? *request_body : empty_post_body;
@@ -420,8 +422,15 @@ esp_err_t HttpRequest(
         }
     }
 
-    const int content_length = esp_http_client_fetch_headers(client);
+    const int64_t content_length = esp_http_client_fetch_headers(client);
     *status_code = esp_http_client_get_status_code(client);
+    if (content_length > static_cast<int64_t>(wqn::network_limits::kMaxBufferedJsonBytes)) {
+        ESP_LOGW(kTag, "HTTP JSON response exceeds byte budget (%u bytes)",
+                 static_cast<unsigned>(wqn::network_limits::kMaxBufferedJsonBytes));
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return ESP_ERR_INVALID_SIZE;
+    }
     if (content_length < 0) {
         ESP_LOGW(kTag, "HTTP response has unknown content length");
     }
@@ -444,7 +453,15 @@ esp_err_t HttpRequest(
         if (read == 0) {
             break;
         }
-        response_body->append(buffer.data(), read);
+        const size_t bytes = static_cast<size_t>(read);
+        constexpr size_t cap = wqn::network_limits::kMaxBufferedJsonBytes;
+        if (bytes > cap || response_body->size() > cap - bytes) {
+            ESP_LOGW(kTag, "HTTP JSON response exceeded cumulative byte budget (%u bytes)",
+                     static_cast<unsigned>(cap));
+            result = ESP_ERR_INVALID_SIZE;
+            break;
+        }
+        response_body->append(buffer.data(), bytes);
         if (esp_timer_get_time() >= read_deadline_us) {
             ESP_LOGW(kTag, "HTTP read exceeded overall deadline (%d ms x3)", timeout_ms);
             result = ESP_ERR_TIMEOUT;
@@ -454,6 +471,11 @@ esp_err_t HttpRequest(
 
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
+    if (result != ESP_OK) {
+        // A truncated prefix is not a response. Release its allocation before
+        // returning the failure so callers cannot parse or retain it.
+        std::string().swap(*response_body);
+    }
     return result;
 }
 
@@ -1074,7 +1096,8 @@ esp_err_t PostAiInteractionReply(const std::string& token, const std::string& id
         *error = "回答发送失败，请重试原选项";
         return result;
     }
-    root = cJSON_Parse(response.c_str());
+    root = protocol::JsonInputWithinLimits(response.data(), response.size())
+        ? cJSON_Parse(response.c_str()) : nullptr;
     const bool ok = root != nullptr && status == 200 && GetSuccess(root);
     *error = ok ? "" : "回答未确认，请重试原选项";
     cJSON_Delete(root);
@@ -1752,6 +1775,188 @@ esp_err_t SkipWordStudyObservationV1(
         transport_failure,
         "/v3/words/observations/skip",
         "word-study-observation-skip");
+}
+
+esp_err_t FetchWordEligibilityV1(const std::string& token,
+                                 const protocol::word_study_v1::EligibilityRequest& request,
+                                 protocol::word_study_v1::EligibilityData* data,
+                                 protocol::v3::Error* error, int* http_status)
+{
+    if (data == nullptr || error == nullptr || !IsValidAccessToken(token))
+        return ESP_ERR_INVALID_ARG;
+    if (http_status != nullptr)
+        *http_status = 0;
+    *data = {};
+    *error = {};
+    std::string input, body;
+    auto result = protocol::word_study_v1::BuildEligibilityRequest(request, &input);
+    if (result != ESP_OK)
+        return result;
+    if (WaitForNetworkReadyForHttps() != ESP_OK)
+        return ESP_ERR_TIMEOUT;
+    int status = 0;
+    result = HttpRequest("POST", BuildUrl("/v3/words/eligibility"), &token, &input, &status, &body,
+                         protocol::v3::kProtocolHeader, &request.metadata.request_id,
+                         kWordSessionHttpTimeoutMs);
+    if (result != ESP_OK)
+        return result;
+    if (http_status != nullptr)
+        *http_status = status;
+    if (status == 401)
+    {
+        error->code = "UNAUTHORIZED";
+        return ClearTokenOnUnauthorized("word-eligibility");
+    }
+    result = protocol::word_study_v1::ParseEligibilityResponse(body, request.metadata.request_id,
+                                                               data, error);
+    NormalizeProtocolHttpError(status, error);
+    return status == 200 ? result : (result == ESP_OK ? ESP_FAIL : result);
+}
+
+esp_err_t RegisterLocalWordStudySessionV1(
+    const std::string& token,
+    const protocol::word_study_v1::LocalSessionRegistrationRequest& request,
+    protocol::word_study_v1::LocalSessionRegistrationData* data,
+    protocol::v3::Error* error,
+    int* http_status,
+    bool* transport_failure)
+{
+    if (data == nullptr || error == nullptr) return ESP_ERR_INVALID_ARG;
+    *data = {};
+    *error = {};
+    if (http_status != nullptr) *http_status = 0;
+    if (transport_failure != nullptr) *transport_failure = false;
+    // Pure local token-shape guard: a malformed local token must NOT reach
+    // ClearAccessToken and must not invent an UNAUTHORIZED server error. Only a
+    // real HTTP 401 (below) has that authority.
+    if (token.empty() || !wqn::IsValidAccessToken(token)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (WaitForNetworkReadyForHttps() != ESP_OK) {
+        if (transport_failure != nullptr) *transport_failure = true;
+        return ESP_FAIL;
+    }
+
+    // A builder failure is a LOCAL error: no request reached the server, no
+    // receipt exists, and no per-observation blame is possible. It stays
+    // distinct from a transport/HTTP/parse failure (http_status stays 0).
+    std::string request_body;
+    const esp_err_t build_result =
+        protocol::word_study_v1::BuildLocalSessionRegistrationRequest(request, &request_body);
+    if (build_result != ESP_OK) return build_result;
+    const std::string url = BuildUrl("/v3/words/sessions/local");
+    int status_code = 0;
+    std::string body;
+    const esp_err_t http_result = HttpRequest(
+        "POST",
+        url,
+        &token,
+        &request_body,
+        &status_code,
+        &body,
+        protocol::v3::kProtocolHeader,
+        &request.metadata.request_id,
+        kWordSessionHttpTimeoutMs);
+    if (http_result != ESP_OK) {
+        if (transport_failure != nullptr) *transport_failure = true;
+        return http_result;
+    }
+    if (http_status != nullptr) *http_status = status_code;
+    if (status_code == 401) {
+        // Preserve original error semantics for the uploader's
+        // AuthenticationRequired disposition; clear the token only here.
+        error->code = "UNAUTHORIZED";
+        return ClearTokenOnUnauthorized("word-study-local-session");
+    }
+    // The expected session id is passed so a mismatched echo can never be
+    // returned as a successful registration. Only 401 clears the token; every
+    // other status (403/404/429/5xx) and transport errors keep pairing state.
+    const esp_err_t parse_result =
+        protocol::word_study_v1::ParseLocalSessionRegistrationResponse(
+            body, request.metadata.request_id, request.session_id, data, error);
+    NormalizeProtocolHttpError(status_code, error);
+    if (status_code != 200 || parse_result != ESP_OK) {
+        ESP_LOGW(
+            kTag,
+            "word-study local session failed: status=%d code=%s retryable=%d",
+            status_code,
+            error->code.c_str(),
+            error->retryable ? 1 : 0);
+        return parse_result == ESP_OK ? ESP_FAIL : parse_result;
+    }
+    return ESP_OK;
+}
+
+esp_err_t SubmitWordStudyObservationBatchV1(
+    const std::string& token,
+    const protocol::word_study_v1::ObservationBatchRequest& request,
+    protocol::word_study_v1::ObservationBatchData* data,
+    protocol::v3::Error* error,
+    int* http_status,
+    bool* transport_failure)
+{
+    if (data == nullptr || error == nullptr) return ESP_ERR_INVALID_ARG;
+    *data = {};
+    *error = {};
+    if (http_status != nullptr) *http_status = 0;
+    if (transport_failure != nullptr) *transport_failure = false;
+    // Pure local token-shape guard (see registration wrapper).
+    if (token.empty() || !wqn::IsValidAccessToken(token)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (WaitForNetworkReadyForHttps() != ESP_OK) {
+        if (transport_failure != nullptr) *transport_failure = true;
+        return ESP_FAIL;
+    }
+
+    // A builder failure or a request-level HTTP 400/413/422 identifies NO
+    // single bad observation. The wrapper keeps this distinct (http_status 0
+    // for a local build error; exact non-200 status otherwise) so the uploader
+    // falls back to the single-observation path instead of blaming the head.
+    std::string request_body;
+    const esp_err_t build_result =
+        protocol::word_study_v1::BuildObservationBatchRequest(request, &request_body);
+    if (build_result != ESP_OK) return build_result;
+    const std::string url = BuildUrl("/v3/words/observations/batch");
+    int status_code = 0;
+    std::string body;
+    const esp_err_t http_result = HttpRequest(
+        "POST",
+        url,
+        &token,
+        &request_body,
+        &status_code,
+        &body,
+        protocol::v3::kProtocolHeader,
+        &request.metadata.request_id,
+        kHttpTimeoutMs);
+    if (http_result != ESP_OK) {
+        if (transport_failure != nullptr) *transport_failure = true;
+        return http_result;
+    }
+    if (http_status != nullptr) *http_status = status_code;
+    if (status_code == 401) {
+        error->code = "UNAUTHORIZED";
+        return ClearTokenOnUnauthorized("word-study-observation-batch");
+    }
+    // The exact expected input (session + ordered observations) is passed so
+    // only a fully validated HTTP 200 receipt can be returned as an ACK-able
+    // result. Unknown server failure codes preserve their code/retryable
+    // rather than being reinterpreted as invalid facts. Only 401 clears token.
+    const esp_err_t parse_result =
+        protocol::word_study_v1::ParseObservationBatchResponse(
+            body, request.metadata.request_id, request, data, error);
+    NormalizeProtocolHttpError(status_code, error);
+    if (status_code != 200 || parse_result != ESP_OK) {
+        ESP_LOGW(
+            kTag,
+            "word-study observation batch failed: status=%d code=%s retryable=%d",
+            status_code,
+            error->code.c_str(),
+            error->retryable ? 1 : 0);
+        return parse_result == ESP_OK ? ESP_FAIL : parse_result;
+    }
+    return ESP_OK;
 }
 
 esp_err_t DownloadWordPackStream(
