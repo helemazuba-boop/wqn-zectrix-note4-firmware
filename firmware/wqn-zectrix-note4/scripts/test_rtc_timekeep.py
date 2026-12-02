@@ -111,8 +111,9 @@ def main():
     retention = (args.retention_source or root / 'main/ui/time_app_retention.cpp').read_text()
     clock = (root / 'main/runtime/wall_clock.cpp').read_text()
     power = (root / 'main/power_manager.cpp').read_text()
-    if power.count('PersistSystemTimeToRtc(generation, command.deadline_us)') != 1:
-        raise ValueError('sleep coordinator must forward the prepare deadline')
+    for signature in ('static void TryNightSleep(', 'static void EnterDeepSleepIfEnabled('):
+        if 'PersistSystemTimeToRtc(generation, command.deadline_us)' not in function(power, signature):
+            raise ValueError(f'{signature} must forward the prepare deadline')
     if args.mutation == 'driver-ticks':
         pcf = replace_once(pcf, 'kI2cTransferTimeoutMs = 100;',
                            'kI2cTransferTimeoutMs = pdMS_TO_TICKS(100);')

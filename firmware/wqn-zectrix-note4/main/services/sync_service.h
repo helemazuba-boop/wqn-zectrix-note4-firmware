@@ -134,6 +134,9 @@ void NotifyAutoSyncIntervalChanged(uint32_t minutes);
 // Read-only power policy. Returns 0 when sync needs no timer, otherwise the
 // seconds until its next durable periodic/retry/outbox/content obligation.
 uint32_t SecondsUntilNextSyncWake();
+// Night sleep defers persisted work. A pending local journal commit or an
+// explicit sync request must finish before the coordinator can enter it.
+bool CanDeferSyncUntilNightWake();
 // Arms a durable content convergence intent. The coordinator coalesces this
 // with control-sync results; callers never need to relay a completion event.
 void RequestContentRefresh(SyncContentDomain domain);

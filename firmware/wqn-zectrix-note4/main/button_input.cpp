@@ -12,6 +12,7 @@
 #include "freertos/task.h"
 
 #include "power_manager.h"  // NoteUserActivityAtMs (sleep-race linearization)
+#include "power/wake_controller.h"
 
 namespace {
 
@@ -46,6 +47,7 @@ wqn::ButtonId g_last_short_release_button = wqn::ButtonId::kNone;
 struct ButtonState {
     wqn::ButtonId id;
     gpio_num_t pin;
+    bool ignore_until_release = false;
     bool raw_pressed = false;
     bool stable_pressed = false;
     bool long_press_reported = false;
@@ -224,6 +226,10 @@ wqn::ButtonEvent ClassifyButtonsOnce()
         }
 
         const bool pressed = ReadPressed(button.pin);
+        if (button.ignore_until_release) {
+            button.ignore_until_release = pressed;
+            continue;
+        }
         if (pressed != button.raw_pressed) {
             button.raw_pressed = pressed;
             button.raw_changed_at_ms = now_ms;
@@ -302,7 +308,7 @@ bool AnyButtonWindowActive()
         return true;
     }
     for (const ButtonState& button : g_buttons) {
-        if (button.raw_pressed || button.stable_pressed ||
+        if (button.ignore_until_release || button.raw_pressed || button.stable_pressed ||
             button.edge_event_pending ||
             button.raw_pressed != button.stable_pressed) {
             return true;
@@ -338,7 +344,7 @@ void ReenableIdleButtonInterrupts()
 {
     for (ButtonState& button : g_buttons) {
         if (button.isr_disabled.load(std::memory_order_acquire) &&
-            !button.raw_pressed && !button.stable_pressed) {
+            !button.ignore_until_release && !button.raw_pressed && !button.stable_pressed) {
             // Clear before enabling: an asserted line can immediately enter
             // the ISR again and publish a new disabled state.
             button.isr_disabled.store(0, std::memory_order_release);
@@ -389,8 +395,9 @@ esp_err_t InitButtonInput()
     const int64_t now_ms = NowMs();
     for (ButtonState& button : g_buttons) {
         const bool pressed = ReadPressed(button.pin);
-        button.raw_pressed = pressed;
-        button.stable_pressed = pressed;
+        button.ignore_until_release = pressed && power::SuppressHeldNightWakeButton(button.pin);
+        button.raw_pressed = pressed && !button.ignore_until_release;
+        button.stable_pressed = button.raw_pressed;
         button.long_press_reported = false;
         button.raw_changed_at_ms = now_ms;
         button.stable_changed_at_ms = now_ms;

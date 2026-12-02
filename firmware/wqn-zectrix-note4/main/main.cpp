@@ -166,6 +166,7 @@ extern "C" void app_main(void)
     // reasonable wall-clock lower bound even when RTC restore is disabled or
     // rejected; HTTPS/SNTP can refine it after connectivity is admitted.
     wqn::power::timekeep::SeedSystemTimeFromBuildTimeIfNeeded();
+    wqn::power::CompleteNightWake(preservation_check == ESP_OK && !preservation_requested);
     wqn::LogWakeupCause();
     wqn::PrintBootDiagnostics();
     wqn::runtime::InitMemoryDiagnostics();
@@ -234,6 +235,9 @@ extern "C" void app_main(void)
             storage_init_result,
             wqn::runtime::kStorageSchemaGeneration);
     }
+    wqn::NightSleepSettings night_sleep;
+    ESP_ERROR_CHECK_WITHOUT_ABORT(wqn::LoadNightSleepSettings(&night_sleep));
+    wqn::SetNightSleepSettings(night_sleep);
     // A corrupt/unrecoverable sync checkpoint must enter the same boot-only
     // recovery mode as a failed storage schema, before UI/cloud/audio tasks
     // can accept new work. The preparation step starts no synchronization.

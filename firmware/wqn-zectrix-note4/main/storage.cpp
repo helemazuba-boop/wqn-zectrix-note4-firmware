@@ -48,6 +48,7 @@ constexpr size_t kAccessTokenLength = 64;
 constexpr char kProblemsKey[] = "problems";
 constexpr char kPendingReviewsKey[] = "pending_reviews";
 constexpr char kAutoSyncIntervalMinKey[] = "sync_min";
+constexpr char kNightSleepKey[] = "night_sleep";
 constexpr char kBootFullSyncAttemptKey[] = "boot_sync_at";
 constexpr char kImageRenderModeKey[] = "img_render";
 // [ai-follow] 「AI 回复时翻页」 (1 = on). A missing key reads as on: the
@@ -1517,6 +1518,27 @@ esp_err_t LoadAutoSyncIntervalMinutes(uint32_t* minutes)
     const uint32_t value = found ? static_cast<uint32_t>(raw) : 0;
     *minutes = IsValidAutoSyncInterval(value) ? value : 0;
     return ESP_OK;
+}
+
+esp_err_t LoadNightSleepSettings(NightSleepSettings* settings)
+{
+    if (settings == nullptr) return ESP_ERR_INVALID_ARG;
+    *settings = {};
+    uint64_t raw = 0;
+    bool found = false;
+    const esp_err_t result = LoadU64FromNvs(kNightSleepKey, &raw, &found);
+    if (result == ESP_OK && found) *settings = DecodeNightSleepSettings(raw);
+    return result;
+}
+
+esp_err_t SaveNightSleepSettingsForeground(NightSleepSettings settings)
+{
+    if (!IsValidNightSleepSettings(settings)) return ESP_ERR_INVALID_ARG;
+    StorageWriteGuard write("save-night-sleep", __FILE__, __LINE__);
+    if (!write) return ESP_ERR_INVALID_STATE;
+    U64WriteContext context = {kNightSleepKey, EncodeNightSleepSettings(settings)};
+    return services::ExecuteForegroundStorageTransaction(
+        SaveU64Transaction, &context, "save-night-sleep");
 }
 
 esp_err_t SaveAutoSyncIntervalMinutesForeground(uint32_t minutes)

@@ -42,6 +42,8 @@ def main():
         '@@BRIDGE@@': section(inputs, '    const wqn::NavigationAction navigation =', '\n    // [shell] Status-bar edit mode intercepts'),
         '@@GEOMETRY@@': section(layout, '// ---- Global page navigation ----', '// ---- AI page'),
         '@@SCHEDULE@@': section(internal, 'enum class RefreshSchedule {', '\nint RefreshRank('),
+        '@@NOTICE@@': section(graphics, 'void ClearRect(', '\nconstexpr bool ScheduleAllowsWindowedPartial(') +
+            section(graphics, 'esp_err_t DrawNightSleepNotice(', '\nesp_err_t RefreshFrame('),
         '@@VIEW@@': section(view, 'static_assert(', '\nesp_err_t RefreshNavigationGrayImage('),
         '@@GRAY@@': section(view, 'esp_err_t RefreshNavigationGrayImage(', '\n}  // namespace device_ui_internal'),
         '@@LINES@@': section(graphics, 'void DrawHorizontalLine(', '// [agent] Dashed outline.'),

@@ -893,6 +893,31 @@ void UiRuntime::PumpDefaultDeckAutoRepair(int64_t now_ms)
     }
 }
 
+UiUpdate UiRuntime::DispatchNightSleepSaveResult(esp_err_t result, uint32_t operation_id)
+{
+    auto& settings = state_.settings;
+    if (operation_id == 0 || settings.night_sleep_save_op_id != operation_id)
+        return FinishEvent(AppEventKind::kSettingsPersist, RefreshSchedule::kNone, false);
+    settings.night_sleep_save_op_id = 0;
+    if (result == ESP_OK) {
+        settings.night_sleep = settings.night_sleep_draft;
+        settings.dialog = wqn::SettingsDialog::kNone;
+        settings.notice = "夜间深睡已保存";
+    } else {
+        settings.notice = "未保存，请重试";
+    }
+    return FinishEvent(AppEventKind::kSettingsPersist, RefreshSchedule::kConfig, true);
+}
+
+UiUpdate UiRuntime::DispatchNightSleepNotice(uint32_t token)
+{
+    const bool changed = state_.night_sleep_notice != token;
+    state_.night_sleep_notice = token;
+    return FinishEvent(AppEventKind::kSettingsTick,
+                       changed ? RefreshSchedule::kImmediate : RefreshSchedule::kNone,
+                       changed);
+}
+
 UiUpdate UiRuntime::DispatchAiFollowSaveResult(esp_err_t result, uint32_t operation_id)
 {
     wqn::SettingsAppState& settings = state_.settings;

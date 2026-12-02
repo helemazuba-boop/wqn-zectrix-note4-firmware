@@ -1,6 +1,7 @@
 #include "power/wake_controller.h"
 
 #include <atomic>
+#include <ctime>
 
 #include "driver/gpio.h"
 #include "esp_err.h"
@@ -10,6 +11,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "pcf8563.h"
+#include "power/night_sleep.h"
+#include "power_manager.h"
+#include "runtime/wall_clock.h"
 #include "runtime/wake_context.h"
 #include "runtime/task_delay.h"
 
@@ -46,6 +50,7 @@ static_assert(
 std::atomic<bool> g_pcf8563_available{false};
 uint64_t g_last_active_wake_line_mask = 0;
 uint32_t g_repeated_active_wake_line_denials = 0;
+uint64_t g_night_wake_buttons = 0;
 
 void RecordActiveWakeLineDenial(uint64_t active_mask, const char* phase)
 {
@@ -170,7 +175,8 @@ void CaptureWakeContext()
         valid && flags.timer);
 }
 
-WakeArmResult ArmWakeSources(uint32_t timer_wakeup_seconds, int64_t deadline_us)
+static WakeArmResult ArmWakeSourcesImpl(
+    uint32_t timer_wakeup_seconds, int64_t wake_unix, int64_t deadline_us)
 {
     WakeArmResult result;
     const bool charge_full_asserted = gpio_get_level(kChargeFullWake) == 0;
@@ -221,7 +227,30 @@ WakeArmResult ArmWakeSources(uint32_t timer_wakeup_seconds, int64_t deadline_us)
         return result;
     }
 
-    if (timer_wakeup_seconds > 0) {
+    if (wake_unix != 0) {
+        const std::time_t target = wake_unix;
+        std::tm alarm = {};
+        const int64_t remaining = wake_unix - std::time(nullptr);
+        if (remaining < kNightSleepMinimumSeconds ||
+            remaining > 24 * 60 * 60 || !pcf_available ||
+            gmtime_r(&target, &alarm) == nullptr ||
+            !Pcf8563ConfigureCalendarAlarm(alarm.tm_mday, alarm.tm_hour, alarm.tm_min,
+                                          deadline_us)) {
+            DisarmWakeSources(deadline_us);
+            result.error = ESP_ERR_INVALID_STATE;
+            return result;
+        }
+        const int64_t backup_seconds = wake_unix + kNightSleepBackupDelaySeconds -
+            std::time(nullptr);
+        result.error = backup_seconds > 0
+            ? esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(backup_seconds) * 1000000ULL)
+            : ESP_ERR_INVALID_STATE;
+        if (result.error != ESP_OK) {
+            DisarmWakeSources(deadline_us);
+            return result;
+        }
+        result.timer_source = TimerWakeSource::kCalendarAlarmWithBackup;
+    } else if (timer_wakeup_seconds > 0) {
         if (pcf_available && timer_wakeup_seconds <= UINT8_MAX &&
             Pcf8563ConfigureTimerWake(
                 static_cast<uint8_t>(timer_wakeup_seconds), deadline_us)) {
@@ -294,6 +323,60 @@ WakeArmResult ArmWakeSources(uint32_t timer_wakeup_seconds, int64_t deadline_us)
     return result;
 }
 
+WakeArmResult ArmWakeSources(uint32_t timer_wakeup_seconds, int64_t deadline_us)
+{
+    return ArmWakeSourcesImpl(timer_wakeup_seconds, 0, deadline_us);
+}
+
+WakeArmResult ArmNightWakeSources(int64_t wake_unix, int64_t deadline_us)
+{
+    return ArmWakeSourcesImpl(0, wake_unix, deadline_us);
+}
+
+void CompleteNightWake(bool allow_early_wait)
+{
+    const auto& wake = runtime::GetWakeContext();
+    // CaptureWakeContext already latched the flags. Clear any alarm left by
+    // a reset or an invalid RTC record before starting application services.
+    DisarmWakeSources();
+    if (wake.night_wake_unix == 0) return;
+    g_night_wake_buttons = wake.ext1_status & kUserInputWakeMask;
+    if (!allow_early_wait || wake.raw_cause != ESP_SLEEP_WAKEUP_TIMER ||
+        !runtime::GetWallClockSnapshot().network_calibrated() ||
+        std::time(nullptr) >= wake.night_wake_unix || IsUsbPowered()) return;
+
+    // A fast backup clock may fire first. Reuse light sleep before business
+    // startup so the panel and radio stay off while the target is still ahead.
+    const uint64_t mask = kUserInputWakeMask | (1ULL << kChargeDetectWake);
+    if (esp_sleep_enable_ext1_wakeup(mask, ESP_EXT1_WAKEUP_ANY_LOW) != ESP_OK) return;
+    // Attribute a short key press to EXT1 even if it is released before the
+    // boot UI can sample it. The ordinary light-sleep GPIO path is restored below.
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+    for (;;) {
+        const int64_t remaining = wake.night_wake_unix - std::time(nullptr);
+        g_night_wake_buttons = ActiveLowWakePins(kUserInputWakeMask);
+        if (remaining <= 0 || remaining > 24 * 60 * 60 ||
+            g_night_wake_buttons != 0 || IsUsbPowered()) break;
+        const uint64_t seconds = remaining < 30 ? remaining : 30;
+        if (esp_sleep_enable_timer_wakeup(seconds * 1000000ULL) != ESP_OK ||
+            esp_light_sleep_start() != ESP_OK) break;
+        const auto cause = esp_sleep_get_wakeup_cause();
+        if (cause != ESP_SLEEP_WAKEUP_TIMER) {
+            if (cause == ESP_SLEEP_WAKEUP_EXT1)
+                g_night_wake_buttons = esp_sleep_get_ext1_wakeup_status() & kUserInputWakeMask;
+            break;
+        }
+    }
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT1);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+    RestoreLightSleepGpioWake();
+}
+
+bool SuppressHeldNightWakeButton(unsigned gpio)
+{
+    return (g_night_wake_buttons & (1ULL << gpio)) != 0;
+}
+
 void DisarmWakeSources()
 {
     DisarmWakeSources(0);
@@ -319,6 +402,8 @@ const char* TimerWakeSourceName(TimerWakeSource source)
             return "pcf8563";
         case TimerWakeSource::kEsp32:
             return "esp32";
+        case TimerWakeSource::kCalendarAlarmWithBackup:
+            return "pcf8563-alarm+esp32";
         default:
             return "unknown";
     }

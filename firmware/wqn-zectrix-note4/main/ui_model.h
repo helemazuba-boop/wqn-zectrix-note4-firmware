@@ -211,9 +211,9 @@ struct HomeSummary {
 // (ui_model.cpp) clamps the selection without including ui/ headers.
 // Structure (rows, order, dialogs) is specified by docs/development/DEV_DIAGNOSTICS.md.
 #if CONFIG_WQN_DEV_MENU_ENABLE
-constexpr size_t kSettingsItemCount = 12;
+constexpr size_t kSettingsItemCount = 13;
 #else
-constexpr size_t kSettingsItemCount = 11;
+constexpr size_t kSettingsItemCount = 12;
 #endif
 
 // Row indices as named constants — dispatch and chip-tag code must reference
@@ -229,14 +229,15 @@ constexpr size_t kSettingsRowWordDeck = 6;
 // [ai-follow] The auto-follow toggle's new home: it left the AI status-bar
 // cluster (where a set-once preference did not belong) for the settings page.
 constexpr size_t kSettingsRowAiFollow = 7;
-constexpr size_t kSettingsRowAbout = 8;
+constexpr size_t kSettingsRowNightSleep = 8;
+constexpr size_t kSettingsRowAbout = 9;
 #if CONFIG_WQN_DEV_MENU_ENABLE
-constexpr size_t kSettingsRowDevMenu = 9;
+constexpr size_t kSettingsRowDevMenu = 10;
+constexpr size_t kSettingsRowFactoryReset = 11;
+constexpr size_t kSettingsRowPowerOff = 12;
+#else
 constexpr size_t kSettingsRowFactoryReset = 10;
 constexpr size_t kSettingsRowPowerOff = 11;
-#else
-constexpr size_t kSettingsRowFactoryReset = 9;
-constexpr size_t kSettingsRowPowerOff = 10;
 #endif
 
 // Second-level dev list (docs/development/DEV_DIAGNOSTICS.md §3): six rows in the five-row
@@ -279,6 +280,7 @@ enum class SettingsDialog {
     kVolume,
     kDefaultWordDeck,
     kAiFollow,
+    kNightSleep,
     kDevInfo,
     kDevSync,
     kDevErrors,
@@ -378,6 +380,11 @@ struct SettingsAppState {
     bool sync_confirm_pending = false;
     int64_t sync_confirm_at_ms = 0;
     SettingsDialog dialog = SettingsDialog::kNone;
+    NightSleepSettings night_sleep;
+    NightSleepSettings night_sleep_draft;
+    size_t night_sleep_selected = 0;
+    uint8_t night_sleep_time_field = 0;  // 0 = list, 1 = hour, 2 = minute.
+    uint32_t night_sleep_save_op_id = 0;
     size_t auto_sync_selected = 0;
     uint32_t auto_sync_interval_min = 0;
     int volume_percent = 100;
@@ -512,6 +519,7 @@ struct UiGestureState {
 // flag-day rename.
 struct AppState {
     uint64_t revision = 0;
+    uint32_t night_sleep_notice = 0;
     UiScreen screen = UiScreen::kHome;
     NavigationState navigation;
     StatusBarEditState status_edit;
@@ -541,6 +549,7 @@ struct UiLine {
 };
 
 struct UiFrame {
+    uint32_t night_sleep_notice = 0;
     UiScreen screen = UiScreen::kHome;
     NavigationState navigation;
     bool prefer_full_refresh = false;

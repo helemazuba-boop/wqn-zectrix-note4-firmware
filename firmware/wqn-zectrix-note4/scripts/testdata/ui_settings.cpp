@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #include "ui/navigation_model.h"
+#include "power/night_sleep.h"
 #include "ui/ui_fonts.h"
 #include "ui/assets/brand_logo.h"
 #include "ui/assets/about_logo.h"
@@ -83,6 +84,7 @@ struct NoteState { struct { NoteObservationCommitState commit_state=NoteObservat
 struct ProblemState { ProblemVerdictCommitState commit_state=ProblemVerdictCommitState::kIdle; };
 struct HomeSummary { bool wifi_connected=true,charging=false,full=false; int battery_percent=84,wifi_rssi=-52; };
 struct UiState {
+    uint32_t night_sleep_notice = 0;
     UiScreen screen=UiScreen::kSettings;
     SettingsAppState settings;
     NavigationState navigation;
@@ -92,6 +94,7 @@ struct UiState {
     ProblemState problem_app;
 };
 struct UiFrame {
+    uint32_t night_sleep_notice = 0;
     UiScreen screen=UiScreen::kSettings;
     NavigationState navigation;
     bool paired=true,prefer_full_refresh=false;
@@ -164,7 +167,7 @@ const lv_font_t* PrimaryUiFont() { return &SourceHanSansSC_Regular_slim; }
 
 namespace device_ui_internal {
 constexpr char kTag[]="settings-host";
-enum class RefreshSchedule { kNone,kConfig,kSelection,kCommit,kNavigation };
+enum class RefreshSchedule { kNone,kConfig,kSelection,kCommit,kNavigation,kImmediate };
 struct UiRect { int x,y,width,height; const char* name; };
 constexpr UiRect kSettingsContentRect={0,0,400,300,"settings-page"};
 constexpr size_t kSettingsItemCount=wqn::kSettingsItemCount;
@@ -179,6 +182,7 @@ std::string BytesLabel(size_t value) { return std::to_string(value/1024)+" KiB";
 int regional=0,complete=0;
 int RefreshStableRegion(const UiRect& r,RefreshSchedule) { CHECK(r.x==0&&r.y==0&&r.width==400&&r.height==300);++regional;frame_is_gray=false;return ESP_OK; }
 int RefreshFrame(const wqn::UiFrame&,RefreshSchedule) { ++complete;frame_is_gray=false;return ESP_OK; }
+int DrawNightSleepNotice(const wqn::UiFrame&) { return ESP_OK; }
 int DrawNavigationOverlay(const wqn::UiFrame& frame) {
     if(nav_result!=ESP_OK)return nav_result;
     if(frame.navigation.visible)FillRect(4,214,392,78,true);
@@ -208,6 +212,7 @@ bool IsAnyPersistBusy() { return persist_busy; }
 bool IsPersistKindBusy(PersistKind) { return persist_busy; }
 uint32_t SubmitAutoSyncIntervalSave(uint32_t) { ++submits;return submit_id; }
 uint32_t SubmitVolumeSave(int) { ++submits;return submit_id; }
+uint32_t SubmitNightSleepSave(wqn::NightSleepSettings) { ++submits;return submit_id; }
 uint32_t SubmitImageRenderModeSave(wqn::ImageRenderMode) { ++submits;return submit_id; }
 uint32_t SubmitDefaultDeckChange(const std::string&) { ++submits;return submit_id; }
 uint32_t SubmitAiFollowSave(bool) { ++submits;return submit_id; }
@@ -241,6 +246,8 @@ public:
     UiUpdate DispatchSettingsTick(int64_t);
     UiUpdate DispatchAutoSyncSaveResult(int,uint32_t);
     UiUpdate DispatchVolumeSaveResult(int,uint32_t);
+    UiUpdate DispatchNightSleepSaveResult(int,uint32_t);
+    UiUpdate DispatchNightSleepNotice(uint32_t);
     UiUpdate DispatchImageRenderSaveResult(int,uint32_t);
     UiUpdate DispatchDefaultDeckChangeResult(int,uint32_t);
     void PumpDefaultDeckAutoRepair(int64_t);
@@ -292,6 +299,35 @@ int main(int argc,char** argv) {
     for(size_t i=0;i<wqn::kSettingsItemCount;++i){f.settings.selected=i;CHECK(RenderSettingsToEpd(f,RefreshSchedule::kSelection)==ESP_OK);}
     f.settings.selected=0;RenderSettingsToEpd(f,RefreshSchedule::kCommit);save_frame(directory,"root");
     CHECK(has_text("设置"));CHECK(has_text("WiFi 管理"));CHECK(!has_text("确认进入"));
+    {
+        UiRuntime night;
+        auto& state = night.state_;
+        auto& settings = state.settings;
+        settings.selected = wqn::kSettingsRowNightSleep;
+        event(state, Button::kConfirm, Event::kShortPress);
+        CHECK(settings.dialog == Dialog::kNightSleep && !settings.night_sleep.enabled);
+        event(state, Button::kConfirm, Event::kShortPress);
+        event(state, Button::kDownPower, Event::kShortPress);
+        event(state, Button::kConfirm, Event::kShortPress);
+        event(state, Button::kDownPower, Event::kShortPress);
+        CHECK(settings.night_sleep_draft.start_minute == 0);
+        event(state, Button::kConfirm, Event::kShortPress);
+        event(state, Button::kUp, Event::kShortPress);
+        CHECK(settings.night_sleep_draft.start_minute == 59);
+        event(state, Button::kConfirm, Event::kShortPress);
+        settings.night_sleep_selected = 4;
+        event(state, Button::kConfirm, Event::kShortPress);
+        CHECK(settings.night_sleep_save_op_id == submit_id && !settings.night_sleep.enabled);
+        CHECK(!night.DispatchNightSleepSaveResult(ESP_OK, submit_id + 1).changed);
+        CHECK(night.DispatchNightSleepSaveResult(ESP_FAIL, submit_id).changed);
+        CHECK(!settings.night_sleep.enabled && settings.dialog == Dialog::kNightSleep);
+        event(state, Button::kConfirm, Event::kShortPress);
+        CHECK(night.DispatchNightSleepSaveResult(ESP_OK, submit_id).changed);
+        CHECK(settings.night_sleep.enabled && settings.night_sleep.start_minute == 59 &&
+              settings.dialog == Dialog::kNone);
+        CHECK(night.DispatchNightSleepNotice(1).refresh == RefreshSchedule::kImmediate);
+        CHECK(!night.DispatchNightSleepNotice(1).changed);
+    }
     CHECK(std::all_of(pixels.begin()+27*400,pixels.begin()+28*400,[](auto p){return p==1;}));
     CHECK(std::any_of(drawn.begin(),drawn.end(),[](const auto& r){return r.text=="设备设置 · 已配对"&&r.x==10&&r.y==6;}));
     CHECK(std::any_of(drawn.begin(),drawn.end(),[](const auto& r){return r.text=="WiFi 管理"&&r.x<=40&&r.font->line_height==20;}));

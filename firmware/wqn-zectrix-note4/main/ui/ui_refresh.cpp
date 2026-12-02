@@ -575,6 +575,8 @@ std::string FrameSignature(const wqn::UiFrame& frame)
             break;
     }
     std::string signature = std::to_string(static_cast<int>(frame.screen));
+    if (frame.night_sleep_notice != 0)
+        signature.append("|night-sleep=").append(std::to_string(frame.night_sleep_notice));
     signature.append(frame.navigation.visible ? "|nav:1/" : "|nav:0/");
     if (frame.navigation.visible) signature.append(std::to_string(frame.navigation.selected));
     const bool time_config_mode = frame.screen == wqn::UiScreen::kTime && frame.time_app.config_mode;
@@ -1117,6 +1119,11 @@ std::string FrameSignature(const wqn::UiFrame& frame)
         }
         number(s.selected); number(static_cast<int>(s.view)); number(s.dev_selected); number(static_cast<int>(s.dialog));
         number(s.auto_sync_selected); number(s.auto_sync_interval_min);
+        number(wqn::EncodeNightSleepSettings(s.night_sleep));
+        if (s.dialog == wqn::SettingsDialog::kNightSleep) {
+            number(wqn::EncodeNightSleepSettings(s.night_sleep_draft));
+            number(s.night_sleep_selected); number(s.night_sleep_time_field);
+        }
         number(s.volume_selected); number(s.volume_percent);
         number(s.image_render_selected); number(static_cast<int>(s.image_render_mode));
         number(s.ai_follow_selected); number(s.auto_follow); number(s.wifi_action_selected);

@@ -197,6 +197,8 @@ public:
     UiUpdate DispatchAutoSyncSaveResult(esp_err_t result, uint32_t operation_id);
     UiUpdate DispatchImageRenderSaveResult(esp_err_t result, uint32_t operation_id);
     UiUpdate DispatchVolumeSaveResult(esp_err_t result, uint32_t operation_id);
+    UiUpdate DispatchNightSleepSaveResult(esp_err_t result, uint32_t operation_id);
+    UiUpdate DispatchNightSleepNotice(uint32_t token);
     // [deck-scope] Default-deck switch result (c5). Success installs the deck,
     // resets the in-memory word session (the durable clears already happened
     // inside the worker's marker transaction) and rebuilds the [词] rows;

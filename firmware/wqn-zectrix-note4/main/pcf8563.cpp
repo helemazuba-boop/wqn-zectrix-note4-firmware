@@ -24,6 +24,9 @@ static_assert(kI2cLockWaitTicks > 0);
 
 constexpr uint8_t kControlStatus1Reg = 0x00;
 constexpr uint8_t kControlStatus2Reg = 0x01;
+constexpr uint8_t kMinuteAlarmReg = 0x09;
+constexpr uint8_t kAlarmFieldDisable = 0x80;
+constexpr uint8_t kAlarmInterruptEnable = 0x02;
 constexpr uint8_t kTimerControlReg = 0x0E;
 constexpr uint8_t kTimerValueReg = 0x0F;
 constexpr uint8_t kStopBit = 0x20;
@@ -313,6 +316,32 @@ bool Pcf8563ConfigureTimerWake(uint8_t seconds, int64_t deadline_us)
     return true;
 }
 
+bool Pcf8563ConfigureCalendarAlarm(int day, int hour, int minute, int64_t deadline_us)
+{
+    if (!g_initialized || day < 1 || day > 31 || hour < 0 || hour > 23 ||
+        minute < 0 || minute > 59) return false;
+    // The clock stores UTC. Match UTC day/hour/minute and leave weekday disabled.
+    const uint8_t fields[] = {EncodeBcd(minute), EncodeBcd(hour), EncodeBcd(day),
+                              kAlarmFieldDisable};
+    for (size_t i = 0; i < sizeof(fields); ++i) {
+        if (I2cWriteReg(kMinuteAlarmReg + i, fields[i], deadline_us) != ESP_OK)
+            return false;
+    }
+    uint8_t actual[sizeof(fields)] = {};
+    if (I2cReadReg(kMinuteAlarmReg, actual, sizeof(actual), deadline_us) != ESP_OK)
+        return false;
+    // Reserved bits may read back as either value.
+    constexpr uint8_t masks[] = {0xff, 0xbf, 0xbf, 0x80};
+    for (size_t i = 0; i < sizeof(fields); ++i) {
+        if ((actual[i] & masks[i]) != fields[i]) return false;
+    }
+    uint8_t control = 0;
+    return I2cWriteReg(kControlStatus2Reg, kAlarmInterruptEnable, deadline_us) == ESP_OK &&
+        I2cReadReg(kControlStatus2Reg, &control, 1, deadline_us) == ESP_OK &&
+        (control & (kAlarmFlag | kTimerFlag | kAlarmInterruptEnable | kTimerInterruptEnable)) ==
+            kAlarmInterruptEnable;
+}
+
 bool Pcf8563ReadInterruptFlags(Pcf8563InterruptFlags* flags)
 {
     if (!g_initialized || flags == nullptr) {
@@ -348,7 +377,8 @@ bool Pcf8563DisableTimerWakeAndClearFlags(int64_t deadline_us)
     if (I2cReadReg(kControlStatus2Reg, &ctrl2, 1, deadline_us) != ESP_OK) {
         return false;
     }
-    const bool cleared = (ctrl2 & (kAlarmFlag | kTimerFlag | kTimerInterruptEnable)) == 0;
+    const bool cleared = (ctrl2 & (kAlarmFlag | kTimerFlag | kAlarmInterruptEnable |
+                                  kTimerInterruptEnable)) == 0;
     if (!cleared) {
         ESP_LOGW(kTag, "timer wake clear verification failed: ctrl2=0x%02x", ctrl2);
     }

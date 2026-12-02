@@ -88,6 +88,7 @@ struct UiState {
     struct { bool flash_ptt_started = false, agent_ptt_started = false, std_ptt_started = false; int last_ai_confirm_tap_ms = 0; } gestures;
 };
 struct UiFrame {
+    uint32_t night_sleep_notice = 0;
     UiScreen screen = UiScreen::kHome;
     NavigationState navigation;
     bool prefer_full_refresh = false;
@@ -113,6 +114,7 @@ void RequestContentRefresh(SyncContentDomain) {}
 }
 constexpr int kEpdWidth = 400, kEpdHeight = 300, kEpdBytesPerRow = 50;
 constexpr size_t kEpdGray4PayloadSize = 60000;
+constexpr size_t kEpdGray4RowBytes = kEpdWidth / 2;
 std::array<uint8_t, 15000> framebuffer;
 uint8_t* g_framebuffer = framebuffer.data();
 @@READBACK@@
@@ -185,6 +187,19 @@ void DrawWqnBitmapAsset(int x, int y, const WqnBitmapAsset& asset, bool ink) {
         if (WqnBitmapPixel(asset, xx, yy)) FillRect(x + xx, y + yy, 1, 1, ink);
 }
 int DrawCenteredText(int, int, int, const std::string& text, bool ink) { labels.push_back({text, ink}); return ESP_OK; }
+constexpr int kScreenWidth = wqn::kEpdWidth;
+constexpr int kStatusBarHeight = 28;
+struct UiRect { int x, y, width, height; const char* name; };
+}
+namespace wqn {
+int DrawUtf8Text(int x, int y, const char*, bool ink)
+{
+    DrawEpdPixel(x, y, ink);
+    return ESP_OK;
+}
+}
+namespace device_ui_internal {
+@@NOTICE@@
 @@VIEW@@
 @@GRAY@@
 constexpr const char* kTag = "host";
@@ -441,6 +456,14 @@ void CheckGrayComposition() {
     frame.navigation.visible = false;
     CHECK(RefreshNavigationGrayImage(frame, source.data(), source.size()) == ESP_OK);
     CHECK(gray_presented == source && allocations == 1 && releases == 1);
+    frame.night_sleep_notice = 42;
+    CHECK(RefreshNavigationGrayImage(frame, source.data(), source.size()) == ESP_OK);
+    CHECK(gray_presented[0] == 0xff && source == original);
+    CHECK((gray_presented[(4 * 400 + 8) / 2] >> 4) == 0);
+    const size_t after_status = kStatusBarHeight * wqn::kEpdGray4RowBytes;
+    CHECK(std::equal(source.begin() + after_status, source.end(),
+                     gray_presented.begin() + after_status));
+    frame.night_sleep_notice = 0;
     frame.navigation.visible = true;
     CHECK(RefreshNavigationGrayImage(frame, nullptr, source.size()) == ESP_ERR_INVALID_ARG);
     allocation_allowed = false;

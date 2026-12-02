@@ -9,7 +9,7 @@
 namespace {
 
 constexpr uint32_t kSleepSnapshotMagic = 0x57514E53;  // WQNS
-constexpr uint16_t kSleepSnapshotVersion = 2;
+constexpr uint16_t kSleepSnapshotVersion = 3;
 constexpr uint8_t kTimerWakeDisabled = 0;
 constexpr uint8_t kTimerWakeBackground = 1;
 constexpr uint8_t kTimerWakeDisplay = 2;
@@ -22,6 +22,7 @@ struct RtcSleepSnapshotRecord {
     uint32_t generation;
     uint32_t consecutive_cycles;
     uint64_t wake_gpio_mask;
+    int64_t night_wake_unix;
     uint32_t crc32;
 };
 
@@ -59,6 +60,7 @@ void CommitSleepSnapshot(const SleepSnapshot& snapshot)
     record.generation = snapshot.generation;
     record.consecutive_cycles = snapshot.consecutive_cycles;
     record.wake_gpio_mask = snapshot.wake_gpio_mask;
+    record.night_wake_unix = snapshot.night_wake_unix;
     record.crc32 = SnapshotCrc(record);
     g_sleep_snapshot_record = record;
 }
@@ -86,6 +88,7 @@ bool LoadSleepSnapshot(SleepSnapshot* snapshot)
         record.timer_wakeup_kind == kTimerWakeDisplay;
     snapshot->consecutive_cycles = record.consecutive_cycles;
     snapshot->wake_gpio_mask = record.wake_gpio_mask;
+    snapshot->night_wake_unix = record.night_wake_unix;
     return true;
 }
 

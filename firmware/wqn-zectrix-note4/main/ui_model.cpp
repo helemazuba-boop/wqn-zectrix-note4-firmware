@@ -742,6 +742,7 @@ bool ConsumeForceFullRefresh() {
 UiFrame RenderUiFrame(const UiState& state)
 {
     UiFrame frame;
+    frame.night_sleep_notice = state.night_sleep_notice;
 
     // Project the existing provisioning owner's state; rendering never drives
     // the portal. Storage recovery also uses kProvisioning, with phase Idle,

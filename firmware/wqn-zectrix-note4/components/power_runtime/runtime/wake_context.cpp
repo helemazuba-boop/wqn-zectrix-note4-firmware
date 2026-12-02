@@ -87,6 +87,8 @@ void CaptureWakeContext(
     context.panel_cache_trusted =
         context.deep_sleep_resume && context.sleep_snapshot_valid &&
         IsResetCacheSafe(context.reset_reason);
+    if (context.panel_cache_trusted && context.reset_reason == ESP_RST_DEEPSLEEP)
+        context.night_wake_unix = sleep_snapshot.night_wake_unix;
     g_wake_context = context;
 }
 

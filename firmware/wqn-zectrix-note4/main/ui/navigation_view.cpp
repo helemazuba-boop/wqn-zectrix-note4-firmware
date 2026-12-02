@@ -40,7 +40,8 @@ esp_err_t DrawNavigationOverlay(const wqn::UiFrame& frame)
 
 esp_err_t RefreshNavigationGrayImage(const wqn::UiFrame& frame, const uint8_t* gray4, size_t size)
 {
-    if (!frame.navigation.visible) return wqn::RefreshEpdGray16(gray4, size);
+    if (!frame.navigation.visible && frame.night_sleep_notice == 0)
+        return wqn::RefreshEpdGray16(gray4, size);
     ESP_RETURN_ON_FALSE(gray4 != nullptr && size == wqn::kEpdGray4PayloadSize,
                         ESP_ERR_INVALID_ARG, "wqn_nav", "invalid gray navigation image");
     // Gray images bypass the mono framebuffer. Keep the immutable source and
@@ -54,7 +55,7 @@ esp_err_t RefreshNavigationGrayImage(const wqn::UiFrame& frame, const uint8_t* g
     // leave ink in the rounded transparent corners, so start from paper.
     wqn::ClearEpdFramebuffer(true);
     ESP_RETURN_ON_ERROR(DrawNavigationOverlay(frame), "wqn_nav", "draw gray navigation");
-    for (int yy = 0; yy < kNavigationHeight; ++yy) {
+    for (int yy = 0; frame.navigation.visible && yy < kNavigationHeight; ++yy) {
         const int edge = std::min(yy, kNavigationHeight - 1 - yy);
         const int r = kNavigationRadius;
         const int dy = r - edge;
@@ -72,6 +73,16 @@ esp_err_t RefreshNavigationGrayImage(const wqn::UiFrame& frame, const uint8_t* g
             uint8_t& byte = composed.get()[pixel / 2];
             const uint8_t level = ink ? 0 : 15;
             byte = (pixel & 1U) != 0 ? (byte & 0xf0) | level : (byte & 0x0f) | (level << 4);
+        }
+    }
+    if (frame.night_sleep_notice != 0) {
+        ESP_RETURN_ON_ERROR(DrawNightSleepNotice(frame), "wqn_nav", "draw gray sleep notice");
+        for (int y = 0; y < kStatusBarHeight; ++y) {
+            for (int x = 0; x < kScreenWidth; x += 2) {
+                composed.get()[y * wqn::kEpdGray4RowBytes + x / 2] =
+                    (wqn::ReadEpdPixel(x, y) ? 0x00 : 0xf0) |
+                    (wqn::ReadEpdPixel(x + 1, y) ? 0x00 : 0x0f);
+            }
         }
     }
     return wqn::RefreshEpdGray16(composed.get(), size);

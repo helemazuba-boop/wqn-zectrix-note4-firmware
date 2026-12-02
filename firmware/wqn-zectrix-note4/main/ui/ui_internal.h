@@ -604,6 +604,7 @@ void OpenSettingsDialog(wqn::UiState* state, wqn::SettingsDialog dialog);
 // Read/written only by the EPD owner, never retained across sleep.
 extern bool g_last_rendered_navigation_visible;
 esp_err_t DrawNavigationOverlay(const wqn::UiFrame& frame);
+esp_err_t DrawNightSleepNotice(const wqn::UiFrame& frame);
 esp_err_t RefreshNavigationGrayImage(const wqn::UiFrame& frame, const uint8_t* gray4, size_t size);
 esp_err_t RenderFrameToEpd(const wqn::UiFrame& frame, RefreshSchedule schedule);
 wqn::display::DisplaySubmission RequestEpdUiRefresh(

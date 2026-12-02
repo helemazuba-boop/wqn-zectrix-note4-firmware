@@ -54,6 +54,7 @@ enum class PersistKind : uint8_t {
     kSettingsVolume,
     kSettingsDefaultDeck,
     kSettingsAiFollow,
+    kSettingsNightSleep,
     kSettingsAgentDetail,
     // [word-scope-reset] Word-page scope switch that does not change the
     // default deck. One foreground transaction: commit the new scope
@@ -154,6 +155,7 @@ void EnqueueReservedProblemVerdict(
 uint32_t SubmitAutoSyncIntervalSave(uint32_t minutes);
 uint32_t SubmitImageRenderModeSave(wqn::ImageRenderMode mode);
 uint32_t SubmitVolumeSave(int percent);
+uint32_t SubmitNightSleepSave(wqn::NightSleepSettings settings);
 uint32_t SubmitAiFollowSave(bool follow);
 uint32_t SubmitAgentDetailLevelSave(uint8_t level);
 // Default-deck switch (c5): runs the recoverable marker protocol

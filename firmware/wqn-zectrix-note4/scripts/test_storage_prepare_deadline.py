@@ -151,10 +151,24 @@ def main():
         '@@PREPARE@@':function(word,'esp_err_t PrepareWordObservationOutboxForSleep(')+'\n'+
                       function(storage,'esp_err_t PrepareStorageForSleep(')}
     start=power.index('constexpr int64_t kPrepareSleepBudgetUs[')
-    pieces['@@POWER@@']=power[start:power.index('\n};',start)+3]+'\n'+'\n'.join(
-        function(power,signature) for signature in ('constexpr int64_t PrepareSleepBudgetUs(',
+    power_functions = [
+        'constexpr int64_t PrepareSleepBudgetUs(',
         'static power::PrepareSleepResult MakePrepareResult(',
-        'static power::PrepareSleepResults BroadcastPrepareSleep(', 'static bool AllServicesReady('))
+        'static power::PrepareSleepResults BroadcastPrepareSleep(',
+    ]
+    has_failure_reason = 'static const char* SleepPrepareFailure(' in power
+    if has_failure_reason:
+        power_functions += ['const char* ShortServiceReason(', 'static const char* SleepPrepareFailure(']
+    else:
+        power_functions.append('static bool AllServicesReady(')
+    pieces['@@POWER@@'] = power[start:power.index('\n};', start) + 3] + '\n' + '\n'.join(
+        function(power, signature) for signature in power_functions)
+    expression = 'SleepPrepareFailure(command, results) == nullptr' if has_failure_reason else 'AllServicesReady(command, results)'
+    pieces['@@POWER@@'] += (
+        '\nstatic bool PrepareResultsReady(const power::PrepareSleepCommand& command,'
+        ' const power::PrepareSleepResults& results) { return ' + expression + '; }\n'
+    )
+    has_wake_guard = 'DeepSleepWakeGuard::DeepSleepWakeGuard()' in runtime
     for marker,code in pieces.items():
         assert fixture.count(marker)==1,marker
         fixture=fixture.replace(marker,code)
@@ -169,6 +183,7 @@ def main():
         subprocess.run(['g++','-std=c++17','-Wall','-Wextra','-Werror','-pthread',
             '-fsanitize=address,undefined','-fno-sanitize-recover=all','-fno-omit-frame-pointer','-fno-pie','-no-pie',
             '-DCONFIG_PM_ENABLE=1',f'-DconfigTICK_RATE_HZ={args.tick_hz}',f'-DHAS_OWNED={int(owned)}',
+            f'-DHAS_WAKE_GUARD={int(has_wake_guard)}',
             '-I'+str(tmp),'-I'+str(root/'main'),'-I'+str(root/'components/power_runtime/include'),
             str(tmp/'storage_service.cpp'),str(tmp/'sleep_coordinator.cpp'),
             str(root/'components/power_runtime/power/sleep_protocol.cpp'),str(tmp/'test.cpp'),'-o',str(binary)],
