@@ -135,7 +135,6 @@ struct BatteryReading {
 };
 
 bool ReadBatteryStatus(BatteryReading* reading);
-std::string BatteryLabel(const BatteryReading& reading);
 void CheckLowBatteryProtection(const BatteryReading* reading);
 void CheckBatteryProtection();
 
@@ -585,11 +584,13 @@ bool LoadUiState(
 void RetainTimeAppState(const wqn::TimeAppState& state);
 bool RestoreRetainedTimeApp(wqn::TimeAppState* state);
 bool HasRetainedTimeApp();
+void ReadStatusBar(wqn::UiState* state, bool sample_battery);
 void BuildHomeSummary(wqn::UiState* state);
 void UpdateHomeAiSummary(wqn::UiState* state, int64_t now_ms);
 
 bool SameTimeAppState(const wqn::TimeAppState& a, const wqn::TimeAppState& b);
 bool TimeAppStructureChanged(const wqn::TimeAppState& before, const wqn::TimeAppState& after);
+bool ScreenShowsStatusBar(const wqn::UiState& state);
 bool ScreenUsesClockMinute(const wqn::UiState& state);
 
 RefreshSchedule ApplyButtonEvent(
@@ -677,6 +678,8 @@ int DrawWifiStatusIcon(int right_edge, int y, const wqn::HomeSummary& home);
 int DrawBatteryStatusIcon(int right_edge, int y, const wqn::HomeSummary& home);
 // Draw [wifi][battery] status icons right-aligned at right_edge.
 // Returns the x just left of the cluster (for drawing time/other text before it).
+const char* BatteryIconGlyph(const wqn::HomeSummary& home);
+const char* WifiIconGlyph(const wqn::HomeSummary& home);
 int DrawStatusBarIcons(int right_edge, int y, const wqn::HomeSummary& home);
 
 // ---- Home page --------------------------------------------------------------

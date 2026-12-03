@@ -62,6 +62,8 @@ const char* AppEventKindName(AppEventKind event)
             return "flash";
         case AppEventKind::kAgentSnapshot:
             return "agent";
+        case AppEventKind::kStatusBar:
+            return "status-bar";
         case AppEventKind::kClockMinute:
             return "clock-minute";
         case AppEventKind::kStatusEditTimeout:
@@ -140,6 +142,8 @@ void UiRuntime::Initialize(wqn::AppState&& initial_state)
     state_ = std::move(initial_state);
     state_.navigation = {};
     state_.settings.sync_confirm_pending = false;
+    next_signal_sample_ms_ = 0;
+    next_battery_sample_ms_ = 0;
     settings_provision_phase_ = wqn::ProvisionState::kIdle;
     settings_provision_active_ = false;
     settings_provision_ssid_.clear();
@@ -1458,6 +1462,39 @@ UiUpdate UiRuntime::DispatchAgentSnapshot(const wqn::AgentSessionState& snapshot
         AppEventKind::kAgentSnapshot,
         refresh,
         true);
+}
+
+UiUpdate UiRuntime::DispatchStatusBar(int64_t now_ms, bool visible, bool power_changed)
+{
+    if (!visible) {
+        // The first visible frame after a hidden page or sleep deferral must
+        // sample again, including any edge observed behind the overlay.
+        next_signal_sample_ms_ = next_battery_sample_ms_ = 0;
+        return {};
+    }
+    const bool shows_battery = state_.screen != wqn::UiScreen::kAi;
+    if (!shows_battery) next_battery_sample_ms_ = 0;
+    const bool sample_battery = shows_battery && (power_changed || now_ms >= next_battery_sample_ms_);
+    if (!sample_battery && now_ms < next_signal_sample_ms_ &&
+        state_.home.wifi_connected == wqn::services::IsConnectivityOnline()) return {};
+
+    // Link/charger notifications bypass these sampling intervals. In retained
+    // standby the UI only runs at a visible minute deadline or on a notification.
+    constexpr int64_t kSignalSampleMs = 5000;
+    constexpr int64_t kBatterySampleMs = 60000;
+    next_signal_sample_ms_ = now_ms + kSignalSampleMs;
+    if (sample_battery) next_battery_sample_ms_ = now_ms + kBatterySampleMs;
+
+    const char* old_wifi = WifiIconGlyph(state_.home);
+    const char* old_battery = BatteryIconGlyph(state_.home);
+    ReadStatusBar(&state_, sample_battery);
+    const bool changed = std::strcmp(old_wifi, WifiIconGlyph(state_.home)) != 0 ||
+        (state_.screen != wqn::UiScreen::kAi &&
+         std::strcmp(old_battery, BatteryIconGlyph(state_.home)) != 0);
+    // A clock/timer/config region can exclude the header. Compose the current
+    // page and let the EPD owner diff the actual changed pixels.
+    return FinishEvent(AppEventKind::kStatusBar,
+        changed ? RefreshSchedule::kCoalesced : RefreshSchedule::kNone, changed);
 }
 
 UiUpdate UiRuntime::DispatchClockMinute(bool panel_needs_refresh)

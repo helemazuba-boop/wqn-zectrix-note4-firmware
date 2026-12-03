@@ -55,6 +55,8 @@ void DrawBitmapDigitsCentered(
     DrawBitmapDigits(x + std::max(0, (width - text_width) / 2), y, text, lookup, black);
 }
 
+}  // namespace
+
 const char* BatteryIconGlyph(const wqn::HomeSummary& home)
 {
     if (home.charging) {
@@ -75,7 +77,13 @@ const char* BatteryIconGlyph(const wqn::HomeSummary& home)
     return FONT_ZECTRIX_BATTERY_EMPTY;
 }
 
-}  // namespace
+const char* WifiIconGlyph(const wqn::HomeSummary& home)
+{
+    if (!home.wifi_connected) return FONT_ZECTRIX_WIFI_SLASH;
+    if (home.wifi_rssi >= -55) return FONT_ZECTRIX_WIFI_FULL;
+    if (home.wifi_rssi >= -70) return FONT_ZECTRIX_WIFI_FAIR;
+    return FONT_ZECTRIX_WIFI_WEAK;
+}
 
 void DrawStandbyClockDigits(int y, const std::string& text)
 {
@@ -101,17 +109,7 @@ int MeasureDigit48Run(const std::string& text)
 
 int DrawWifiStatusIcon(int right_edge, int y, const wqn::HomeSummary& home)
 {
-    // WiFi icon (3-level signal when connected, slash when not).
-    const char* wifi;
-    if (!home.wifi_connected) {
-        wifi = FONT_ZECTRIX_WIFI_SLASH;
-    } else if (home.wifi_rssi >= -55) {
-        wifi = FONT_ZECTRIX_WIFI_FULL;
-    } else if (home.wifi_rssi >= -70) {
-        wifi = FONT_ZECTRIX_WIFI_FAIR;
-    } else {
-        wifi = FONT_ZECTRIX_WIFI_WEAK;
-    }
+    const char* wifi = WifiIconGlyph(home);
     const int wifi_w = wqn::MeasureTextWithFont(&font_zectrix_16_1, wifi);
     const int x = right_edge - wifi_w;
     wqn::DrawTextWithFont(x, y, &font_zectrix_16_1, wifi, true);

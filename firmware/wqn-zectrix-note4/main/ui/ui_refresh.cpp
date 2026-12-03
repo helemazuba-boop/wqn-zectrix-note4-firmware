@@ -582,9 +582,9 @@ std::string FrameSignature(const wqn::UiFrame& frame)
     const bool time_config_mode = frame.screen == wqn::UiScreen::kTime && frame.time_app.config_mode;
     if (frame.screen == wqn::UiScreen::kHome) {
         signature.append("|home:");
-        signature.append(frame.home.wifi_label);
+        signature.append(WifiIconGlyph(frame.home));
         signature.push_back('/');
-        signature.append(frame.home.battery_label);
+        signature.append(BatteryIconGlyph(frame.home));
         signature.push_back('/');
         signature.append(frame.home.primary_time_line);
         signature.push_back('/');
@@ -659,7 +659,9 @@ std::string FrameSignature(const wqn::UiFrame& frame)
         signature.push_back('/');
         signature.append(time_app.task_name);
         signature.push_back('/');
-        if (!time_config_mode && time_app.tile == wqn::TimeTile::kClock) {
+        signature.append(WifiIconGlyph(frame.home)).append(BatteryIconGlyph(frame.home));
+        if (time_app.tile == wqn::TimeTile::kClock || time_config_mode ||
+            !wqn::TimeAppHasActiveTimer(time_app)) {
             signature.append(CurrentClockLabel());
         }
     }
@@ -688,12 +690,7 @@ std::string FrameSignature(const wqn::UiFrame& frame)
             signature.append(option.label);
         }
         signature.append(std::to_string(frame.agent_option.focused));
-        // [sig-fix] Do NOT include frame.home.battery_label here: it changes
-        // every minute when BuildHomeSummary refreshes the ADC reading, which
-        // would trigger a signature change → refresh → full refresh (dirty
-        // rect >85% on AI page) every minute. The AI page status bar is drawn
-        // by DrawStatusBar which reads home.battery_label directly; it doesn't
-        // need to be in the dedup signature.
+        signature.append(WifiIconGlyph(frame.home));
         signature.push_back('/');
         signature.append(std::to_string(static_cast<int>(frame.ai.status)));
         signature.push_back('/');
@@ -860,8 +857,7 @@ std::string FrameSignature(const wqn::UiFrame& frame)
         text(frame.todo.status_message);
         text(frame.todo.completion_task_id); text(frame.todo.completion_title);
         text(CurrentClockLabel()); text(CurrentDateLabel());
-        number(frame.home.wifi_connected); number(frame.home.wifi_rssi);
-        number(frame.home.battery_percent); number(frame.home.charging); number(frame.home.full);
+        signature.append(WifiIconGlyph(frame.home)).append(BatteryIconGlyph(frame.home));
         for (const auto& item : frame.todo.todos) {
             text(item.id); text(item.title); text(item.status);
             text(item.due_at); text(item.subject_name); text(item.completed_at);
@@ -914,11 +910,7 @@ std::string FrameSignature(const wqn::UiFrame& frame)
         text(frame.word_app.scope_title);
         text(frame.word_app.mode_label);
         text(frame.word_app.feedback);
-        number(frame.home.wifi_connected);
-        number(frame.home.wifi_rssi);
-        number(frame.home.battery_percent);
-        number(frame.home.charging);
-        number(frame.home.full);
+        signature.append(WifiIconGlyph(frame.home)).append(BatteryIconGlyph(frame.home));
     }
     if (frame.screen == wqn::UiScreen::kNote) {
         // The note page renders entirely from frame.note_app (RenderNote adds no
@@ -928,6 +920,17 @@ std::string FrameSignature(const wqn::UiFrame& frame)
         // hashing the full 16 KB body each frame.
         const wqn::NoteAppSnapshot& note = frame.note_app;
         signature.append("|note:");
+        const auto& problem_image = frame.problem_app;
+        const bool fullscreen_image = problem_image.active
+            ? problem_image.mode == wqn::ProblemAppMode::kProblemView && problem_image.image_ready &&
+                (problem_image.face == wqn::ProblemFace::kProblemImage ||
+                 problem_image.face == wqn::ProblemFace::kSolutionImage)
+            : note.mode == wqn::NoteAppMode::kNoteImageView && !note.note_image_error &&
+                note.note_image_wqni;
+        if (!fullscreen_image && !frame.navigation.visible && frame.night_sleep_notice == 0) {
+            signature.append(CurrentClockLabel());
+            signature.append(WifiIconGlyph(frame.home)).append(BatteryIconGlyph(frame.home));
+        }
         signature.append(std::to_string(static_cast<int>(note.mode)));
         signature.push_back('/');
         signature.append(std::to_string(note.notebook_selected));
@@ -1110,11 +1113,7 @@ std::string FrameSignature(const wqn::UiFrame& frame)
             signature.append("about-gray16|");
             text(d.firmware_version.empty() ? WQN_FIRMWARE_VERSION : d.firmware_version);
             text(d.idf_target); text(d.idf_version);
-            number(!frame.home.wifi_connected ? 0 : frame.home.wifi_rssi >= -55 ? 3 :
-                frame.home.wifi_rssi >= -70 ? 2 : 1);
-            number(frame.home.charging ? 5 : frame.home.full || frame.home.battery_percent >= 80 ? 4 :
-                frame.home.battery_percent >= 60 ? 3 : frame.home.battery_percent >= 40 ? 2 :
-                frame.home.battery_percent >= 20 ? 1 : 0);
+            signature.append(WifiIconGlyph(frame.home)).append(BatteryIconGlyph(frame.home));
             return signature;
         }
         number(s.selected); number(static_cast<int>(s.view)); number(s.dev_selected); number(static_cast<int>(s.dialog));
@@ -1141,8 +1140,7 @@ std::string FrameSignature(const wqn::UiFrame& frame)
         text(s.sync_status); text(s.notice); text(s.wifi_primary_ssid); text(s.wifi_backup_ssid);
         text(s.wifi_active_ssid); number(s.wifi_online); number(s.wifi_switch_op_id);
         number(frame.paired); text(frame.claim_code); number(static_cast<int>(frame.provisioning_phase));
-        number(frame.home.wifi_connected); number(frame.home.wifi_rssi);
-        number(frame.home.battery_percent); number(frame.home.charging); number(frame.home.full);
+        signature.append(WifiIconGlyph(frame.home)).append(BatteryIconGlyph(frame.home));
         number(d.battery_valid); number(d.flash_valid); number(d.nvs_valid); number(d.psram_valid);
         number(d.adc_raw); number(d.adc_mv); number(d.battery_mv); number(d.battery_percent);
         number(d.charging); number(d.full); number(d.external_power_present); number(d.flash_size);

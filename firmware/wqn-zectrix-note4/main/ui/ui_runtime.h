@@ -35,6 +35,7 @@ enum class AppEventKind : uint8_t {
     kFlashSnapshot,
     kAgentSnapshot,
     kClockMinute,
+    kStatusBar,
     kStatusEditTimeout,
     kStatusReload,
     kSyncResult,
@@ -93,6 +94,7 @@ public:
     UiUpdate DispatchAiViewportFollow();
     UiUpdate DispatchFlashSnapshot(const wqn::FlashUiState& snapshot);
     UiUpdate DispatchAgentSnapshot(const wqn::AgentSessionState& snapshot);
+    UiUpdate DispatchStatusBar(int64_t now_ms, bool visible, bool power_changed);
     UiUpdate DispatchClockMinute(bool panel_needs_refresh);
     UiUpdate DispatchStatusEditTimeout(int64_t now_ms);
     UiUpdate DispatchSettingsTick(int64_t now_ms);
@@ -251,6 +253,8 @@ private:
     bool word_boundary_pending_ = false;
     wqn::ButtonEvent word_boundary_event_{};
     uint64_t event_sequence_ = 0;
+    int64_t next_signal_sample_ms_ = 0;
+    int64_t next_battery_sample_ms_ = 0;
     int64_t home_poll_next_ms_ = 0;
     int64_t home_activity_at_ms_ = 0;
     // [picker-stale] Last attempt at the picker's self-refresh, whether or not

@@ -132,6 +132,7 @@ uint32_t g_next_request_id = 1;
 
 std::atomic<wqn::services::ConnectivityState> g_state{
     wqn::services::ConnectivityState::kOff};
+std::atomic<wqn::services::ConnectivityLinkSink> g_link_sink{nullptr};
 std::atomic<bool> g_online{false};
 std::atomic<int> g_rssi{0};
 std::atomic<uint8_t> g_demand_count{0};
@@ -428,6 +429,7 @@ void SetOnline(bool online, int rssi = 0)
     }
     if (previous != online) {
         PublishStateChanged();
+        if (auto sink = g_link_sink.load(std::memory_order_acquire)) sink();
     }
 }
 
@@ -2020,6 +2022,11 @@ esp_err_t WaitForConnectivity(TickType_t timeout)
             generation,
             g_demand_priority.load(std::memory_order_acquire),
             timeout));
+}
+
+void SetConnectivityLinkSink(ConnectivityLinkSink sink)
+{
+    g_link_sink.store(sink, std::memory_order_release);
 }
 
 bool IsConnectivityOnline()

@@ -5,6 +5,7 @@
 namespace wqn {
 
 void NotifyDeviceUiForNightSleep();
+void NotifyDeviceUiForPowerStatus();
 
 esp_err_t StartDeviceUiIfEnabled();
 

@@ -56,7 +56,7 @@ def main():
         '@@OPTIONS@@': section(internal, 'constexpr size_t kSettingsVisibleRows', '// kStatusBarRect removed'),
         '@@LINES@@': section(graphics, 'void DrawHorizontalLine(', '// [agent] Dashed outline.'),
         '@@FILL@@': section(graphics, 'void FillRect(', '// [rounded]'),
-        '@@BATTERY@@': section(digits, 'const char* BatteryIconGlyph(', '\n}  // namespace\n'),
+        '@@BATTERY@@': section(digits, 'const char* BatteryIconGlyph(', 'void DrawStandbyClockDigits('),
         '@@ICONS@@': section(digits, 'int DrawWifiStatusIcon(', '\n}  // namespace device_ui_internal'),
         '@@OPTIONS_INDEX@@': section(diag, 'size_t AutoSyncOptionIndex(', 'std::string OnlineSyncStatusLabel('),
         '@@PAGE@@': re.sub(r'^#include[^\n]*\n', '', args.page_source.read_text(), flags=re.M),

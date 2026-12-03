@@ -188,11 +188,9 @@ struct TodoUiState {
 };
 
 struct HomeSummary {
-    std::string wifi_label = "WiFi";
-    std::string battery_label = "--%";
     std::string primary_time_line = "--:--";
     bool timer_status_only = false;
-    // Raw state for status-bar icons (font_zectrix). Populated by BuildHomeSummary.
+    // Raw state for status-bar icons (font_zectrix). Updated independently of the persistent content snapshot.
     int battery_percent = 0;
     bool charging = false;
     bool full = false;

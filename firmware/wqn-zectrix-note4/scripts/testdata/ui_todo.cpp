@@ -22,14 +22,35 @@ int checks=0;
 namespace wqn {
 @@ITEM@@
 @@MODEL@@
-enum class UiScreen { kTodo,kHome,kTime };
+enum class UiScreen { kTodo,kHome,kTime,kAi,kNote,kWord,kSettings,kProvisioning,kOpenCode };
+enum class SettingsDialog { kNone,kProvisioningResult,kGray16Test };
+enum class NoteAppMode { kNoteView,kNoteImageView };
+
 enum class TimeTile { kCountdown,kPomodoro,kClock };
+struct TimeAppState { TimeTile tile=TimeTile::kClock; bool config_mode=false,active=false; };
+bool TimeAppHasActiveTimer(const TimeAppState& time) { return time.active; }
+struct ProblemState { bool active=false,fullscreen=false; };
+bool ProblemShowsFullScreenImage(const ProblemState& state) { return state.fullscreen; }
+bool provisioning=false;
+bool IsProvisioningActive() { return provisioning; }
 enum class UiInput { kUp,kDown,kConfirm,kLongConfirm };
+struct HomeSummary { bool charging=false,full=false,wifi_connected=true;int battery_percent=76,wifi_rssi=-50; };
+namespace services {
+bool online=true;
+int rssi=-50, signal_reads=0;
+bool IsConnectivityOnline() { return online; }
+int GetConnectivityRssi() { ++signal_reads; return rssi; }
+}
 struct UiState { UiScreen screen=UiScreen::kTodo;TodoUiState todo;
     struct { bool visible=false; } navigation;
-    struct { TimeTile tile=TimeTile::kClock;bool config_mode=false; } time_app;
+    HomeSummary home;
+    struct { bool wifi_connected=true; } status;
+    TimeAppState time_app;
+    ProblemState problem_app;
+    struct { NoteAppMode mode=NoteAppMode::kNoteView; bool image_error=false,image_wqni=false; } note_app;
+    struct { SettingsDialog dialog=SettingsDialog::kNone; } settings;
+    unsigned night_sleep_notice=0;
 };
-struct HomeSummary { bool charging=false,full=false,wifi_connected=true;int battery_percent=76,wifi_rssi=-50; };
 struct UiFrame { UiScreen screen=UiScreen::kTodo;TodoUiState todo;HomeSummary home;
     struct { bool visible=false;size_t selected=0; } navigation;
 };
@@ -64,10 +85,12 @@ namespace device_ui_internal {
 int primary_time_updates=0;
 void UpdateHomePrimaryTimeLine(wqn::UiState*){++primary_time_updates;}
 struct UiUpdate { RefreshSchedule refresh;bool changed; };
-enum class AppEventKind { kClockMinute };
+enum class AppEventKind { kClockMinute,kStatusBar };
 struct UiRuntime {
     wqn::UiState state_;
     UiUpdate FinishEvent(AppEventKind,RefreshSchedule schedule,bool changed){return {schedule,changed};}
+    int64_t next_signal_sample_ms_=0, next_battery_sample_ms_=0;
+    UiUpdate DispatchStatusBar(int64_t, bool, bool);
     UiUpdate DispatchClockMinute(bool);
 };
 @@MINUTE@@
@@ -135,6 +158,23 @@ esp_err_t RefreshRegion(const UiRect& r,RefreshSchedule schedule){
 }
 @@BATTERY@@
 @@ICONS@@
+struct BatteryReading { int percent=76; bool charging=false,full=false,external_power_present=false; };
+BatteryReading power_sample;
+int battery_reads=0;
+bool battery_valid=true;
+bool ReadBatteryStatus(BatteryReading* result) {
+    ++battery_reads;
+    *result = power_sample;
+    return battery_valid;
+}
+@@STATUS_READ@@
+@@STATUS_POLL@@
+using TickType_t = unsigned;
+constexpr TickType_t portMAX_DELAY = UINT32_MAX;
+TickType_t TicksUntilNextClockMinute() { return 35000; }
+int64_t esp_timer_get_time() { return 1000000; }
+TickType_t DelayMsToTicks(int64_t ms) { return static_cast<TickType_t>(ms); }
+@@STANDBY_WAIT@@
 std::string TodoSignature(const wqn::UiFrame& frame){std::string signature;
 @@SIGNATURE@@
 return signature;}
@@ -329,7 +369,7 @@ void TestRender(const std::string& folder){
 }
 void TestMinutePolicy(){
     UiRuntime runtime;
-    for(auto screen:{UiScreen::kHome,UiScreen::kTodo,UiScreen::kTime}) {
+    for(auto screen:{UiScreen::kHome,UiScreen::kTodo,UiScreen::kTime,UiScreen::kNote}) {
         runtime.state_.screen=screen;
         runtime.state_.navigation.visible=false;
         CHECK(ScreenUsesClockMinute(runtime.state_));
@@ -343,11 +383,93 @@ void TestMinutePolicy(){
         runtime.state_.navigation.visible=false;
         CHECK(runtime.DispatchClockMinute(true).refresh==RefreshSchedule::kClock);
     }
-    runtime.state_.screen=UiScreen::kTime;runtime.state_.time_app.config_mode=true;
-    CHECK(!ScreenUsesClockMinute(runtime.state_));
-    CHECK(runtime.DispatchClockMinute(true).refresh==RefreshSchedule::kNone);
-    runtime.state_.time_app.config_mode=false;runtime.state_.time_app.tile=TimeTile::kCountdown;
-    CHECK(!ScreenUsesClockMinute(runtime.state_));
+    auto& state = runtime.state_;
+    state.screen = UiScreen::kTime;
+    for (auto tile : {TimeTile::kCountdown, TimeTile::kPomodoro}) {
+        state.time_app = {tile, true, false};
+        CHECK(ScreenUsesClockMinute(state));
+        state.time_app.config_mode = false;
+        CHECK(ScreenUsesClockMinute(state));
+        state.time_app.active = true;
+        CHECK(!ScreenUsesClockMinute(state));
+        CHECK(ScreenShowsStatusBar(state));
+    }
+    state.screen = UiScreen::kNote;
+    state.note_app.mode = NoteAppMode::kNoteImageView;
+    state.note_app.image_wqni = true;
+    CHECK(!ScreenShowsStatusBar(state));
+    state.note_app.image_error = true;
+    CHECK(ScreenUsesClockMinute(state));
+    state.problem_app = {true, true};
+    CHECK(!ScreenUsesClockMinute(state));
+    state.problem_app.fullscreen = false;
+    CHECK(ScreenUsesClockMinute(state));
+    state.night_sleep_notice = 42;
+    CHECK(!ScreenShowsStatusBar(state));
+    state.night_sleep_notice = 0;
+    provisioning = true;
+    CHECK(!ScreenUsesClockMinute(state));
+    provisioning = false;
+    for (auto screen : {UiScreen::kWord, UiScreen::kAi, UiScreen::kSettings}) {
+        state.screen = screen;
+        CHECK(ScreenShowsStatusBar(state));
+        CHECK(!ScreenUsesClockMinute(state));
+    }
+}
+void TestLiveStatusBar() {
+    UiRuntime runtime;
+    auto poll = [&](int64_t ms, bool visible=true, bool edge=false) {
+        return runtime.DispatchStatusBar(ms, visible, edge).refresh;
+    };
+    // Minute sampling is a task wait in retained standby. A hidden header can
+    // wait indefinitely, and an outstanding Todo retry keeps its own deadline.
+    CHECK(RetainedStandbyWaitTicks(false, 0, 0, 0) == portMAX_DELAY);
+    CHECK(RetainedStandbyWaitTicks(true, 0, 0, 0) == 35000);
+    CHECK(RetainedStandbyWaitTicks(false, 2, 1, 4000) == 3000);
+    CHECK(RetainedStandbyWaitTicks(true, 2, 1, 4000) == 3000);
+
+    CHECK(poll(0) == RefreshSchedule::kNone);
+    CHECK(battery_reads == 1 && services::signal_reads == 1);
+    services::rssi = -63;
+    CHECK(poll(4999) == RefreshSchedule::kNone);
+    CHECK(poll(5000) == RefreshSchedule::kCoalesced);
+    CHECK(battery_reads == 1);
+    services::online = false;
+    CHECK(poll(5001) == RefreshSchedule::kCoalesced);
+    CHECK(!runtime.state_.status.wifi_connected);
+    services::online = true;
+    CHECK(poll(5002) == RefreshSchedule::kCoalesced);
+    power_sample.charging = true;
+    CHECK(poll(5003, true, true) == RefreshSchedule::kCoalesced);
+    services::rssi = -65;
+    power_sample.percent = 74;
+    CHECK(poll(65003) == RefreshSchedule::kNone);
+    power_sample.charging = false;
+    power_sample.full = true;
+    // Residual /STDBY with no external power must use the ADC level.
+    CHECK(poll(65004, true, true) == RefreshSchedule::kCoalesced);
+    CHECK(!runtime.state_.home.full && runtime.state_.home.battery_percent == 74);
+    battery_valid = false;
+    power_sample.percent = 0;
+    CHECK(poll(65005, true, true) == RefreshSchedule::kNone);
+    CHECK(runtime.state_.home.battery_percent == 74);
+    battery_valid = true;
+
+    const int reads_before_sleep = battery_reads;
+    services::online = false;
+    CHECK(poll(70000, false, true) == RefreshSchedule::kNone);
+    CHECK(poll(90000, false) == RefreshSchedule::kNone);
+    CHECK(battery_reads == reads_before_sleep);
+    CHECK(poll(90001) == RefreshSchedule::kCoalesced);
+    CHECK(battery_reads == reads_before_sleep + 1);
+    CHECK(!runtime.state_.home.wifi_connected && runtime.state_.home.battery_percent == 0);
+    runtime.state_.screen = UiScreen::kAi;
+    power_sample.charging = true;
+    CHECK(poll(90002, true, true) == RefreshSchedule::kNone);
+    CHECK(battery_reads == reads_before_sleep + 1);
+    runtime.state_.screen = UiScreen::kWord;
+    CHECK(poll(90003) == RefreshSchedule::kCoalesced);
+    CHECK(runtime.state_.home.charging);
 }
 void TestMinuteRender(){
     UiFrame frame;frame.todo.todos=Page(6).todos;frame.todo.loaded_once=true;
@@ -435,7 +557,11 @@ void TestSignature(){
     changes([](auto& f){f.todo.todos[0].subject_name="生物";});changes([](auto& f){f.todo.todos[0].completed_at="completed";});
     changes([](auto& f){f.todo.completion_task_id="task-0";});changes([](auto& f){f.todo.completion_title="done";});
     changes([](auto& f){f.home.wifi_rssi=-90;});changes([](auto& f){f.home.battery_percent=20;});changes([](auto& f){f.home.charging=true;});
+    auto same_icons = frame;
+    same_icons.home.wifi_rssi = -51;
+    same_icons.home.battery_percent = 70;
+    CHECK(TodoSignature(same_icons) == original);
     const auto date=date_label;date_label="10月20日 星期二";CHECK(TodoSignature(frame)!=original);date_label=date;
     auto one=frame,two=frame;one.todo.todos[0].title="a:b";one.todo.todos[0].status="c";two.todo.todos[0].title="a";two.todo.todos[0].status="b:c";CHECK(TodoSignature(one)!=TodoSignature(two));
 }
-int main(int argc,char** argv){TestWindows();TestPaging();TestCompletion();TestCompletionPaging();TestDates();TestRender(argc>1?argv[1]:"");TestMinutePolicy();TestMinuteRender();TestSignature();std::printf("Todo: %d assertions passed\n",checks);}
+int main(int argc,char** argv){TestWindows();TestPaging();TestCompletion();TestCompletionPaging();TestDates();TestRender(argc>1?argv[1]:"");TestMinutePolicy();TestLiveStatusBar();TestMinuteRender();TestSignature();std::printf("Todo: %d assertions passed\n",checks);}

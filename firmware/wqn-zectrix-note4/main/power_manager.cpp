@@ -920,6 +920,17 @@ void RefreshUsbPowerSleepPolicy()
     const bool external_power_present = ShouldBlockSleepForExternalPower(
         host_connected, charging, full);
 
+    // Reuse the coordinator's pin sample, including the qualified /STDBY
+    // signal. An icon change needs no new timer or deep-sleep wake source.
+    static bool last_charging = false;
+    static bool last_full = false;
+    const bool qualified_full = full && external_power_present;
+    if (charging != last_charging || qualified_full != last_full) {
+        last_charging = charging;
+        last_full = qualified_full;
+        NotifyDeviceUiForPowerStatus();
+    }
+
     const bool full_only = full && !external_power_present;
     if (full_only && !g_full_only_charge_status_logged) {
         ESP_LOGW(

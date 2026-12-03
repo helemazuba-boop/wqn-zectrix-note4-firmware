@@ -43,6 +43,7 @@ struct UiFrame { UiScreen screen=UiScreen::kHome; struct { bool visible=false; }
 struct AppState { uint64_t revision=1; };
 bool g_force_full_refresh_next=false;
 @@GLOBAL_FORCE@@
+void ReportNightSleepNoticePresented(uint32_t) {}
 void NoteEpdActivity() {}
 uint32_t GetEpdActivityGeneration() { return 1; }
 int64_t EpdIdleMaintenanceDelayMs() { return -1; }

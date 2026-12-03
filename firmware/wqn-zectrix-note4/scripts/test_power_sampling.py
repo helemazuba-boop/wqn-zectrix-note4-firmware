@@ -50,7 +50,7 @@ def main():
     # timing model; guard and adapter below are executed as production code.
     ui = (root / 'main/device_ui.cpp').read_text()
     assert ui.index('wqn::CheckBatteryAfterUserActivity();') < ui.index('ui_runtime.DispatchButton(')
-    for path, signature in [('main/ui/ui_state.cpp', 'void BuildHomeSummary('),
+    for path, signature in [('main/ui/ui_state.cpp', 'void ReadStatusBar('),
                             ('main/ui/diagnostics.cpp', 'void UpdateSettingsDiagnostics(')]:
         assert 'ReadBatteryStatus(&battery)' in function((root / path).read_text(), signature)
     compiler = shutil.which('g++')
