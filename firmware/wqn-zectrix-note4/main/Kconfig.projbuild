@@ -129,6 +129,15 @@ menu "WQN firmware"
             path. This keeps the EPD rail powered after refreshes so the panel
             controller can preserve hot-refresh state between UI operations.
 
+    config WQN_INK_MOTION_ENABLE
+        bool "Enable experimental WQN Ink Motion"
+        default n
+        depends on WQN_EPD_LOCAL_PARTIAL_ENABLE
+        help
+            Allow one small monochrome navigation motion per settled focus.
+            This exercises the transition from a full-frame partial to a
+            small local window. Enable for on-device validation.
+
     config WQN_EPD_PARTIAL_COOLDOWN_MS
         int "EPD local partial cooldown in milliseconds"
         default 450

@@ -44,7 +44,7 @@ def main():
         '@@SCHEDULE@@': section(internal, 'enum class RefreshSchedule {', '\nint RefreshRank('),
         '@@NOTICE@@': section(graphics, 'void ClearRect(', '\nconstexpr bool ScheduleAllowsWindowedPartial(') +
             section(graphics, 'esp_err_t DrawNightSleepNotice(', '\nesp_err_t RefreshFrame('),
-        '@@VIEW@@': section(view, 'static_assert(', '\nesp_err_t RefreshNavigationGrayImage('),
+        '@@VIEW@@': section(view, 'static_assert(sizeof(kNavigationIcons)', '\nesp_err_t RefreshNavigationGrayImage('),
         '@@GRAY@@': section(view, 'esp_err_t RefreshNavigationGrayImage(', '\n}  // namespace device_ui_internal'),
         '@@LINES@@': section(graphics, 'void DrawHorizontalLine(', '// [agent] Dashed outline.'),
         '@@OUTLINE@@': section(graphics, 'void DrawRoundedRect(', '// [rowfill] Filled rounded rect'),

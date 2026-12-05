@@ -56,6 +56,13 @@ std::vector<std::string> WrapUtf8TextToWidth(const std::string& text, int max_wi
 // broad for the panel's hot partial path.
 esp_err_t RefreshEpdFull(bool allow_local_partial = true, bool force_full_refresh = false);
 
+#if CONFIG_WQN_INK_MOTION_ENABLE
+// EPD owner only, inside the frame transaction. Try just this small window.
+// A declined update restores the working framebuffer and returns NOT_FINISHED.
+esp_err_t TryRefreshEpdInkMotion(int x, int y, int width, int height, bool moving,
+                               bool (*may_continue)());
+#endif
+
 // Full-screen 4bpp WQNI image refresh using the SSD2683 vendor-calibrated
 // sixteen-level waveform. This is a full refresh only; callers must provide
 // exactly kEpdGray4PayloadSize bytes (two pixels per source byte).

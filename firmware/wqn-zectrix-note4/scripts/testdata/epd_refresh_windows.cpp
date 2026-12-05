@@ -8,7 +8,7 @@
 #include <vector>
 
 using esp_err_t = int;
-constexpr int ESP_OK=0, ESP_FAIL=1, ESP_ERR_INVALID_ARG=2, ESP_ERR_INVALID_STATE=3;
+constexpr int ESP_OK=0, ESP_FAIL=1, ESP_ERR_INVALID_ARG=2, ESP_ERR_INVALID_STATE=3, ESP_ERR_NOT_FINISHED=4;
 #define ESP_RETURN_ON_ERROR(expr,...) do { const auto e=(expr); if(e!=ESP_OK)return e; } while(0)
 #define ESP_RETURN_ON_FALSE(expr,e,...) do { if(!(expr))return e; } while(0)
 template<class... T> void HostLog(T...) {}
@@ -73,8 +73,9 @@ void vTaskDelay(unsigned) {}
 void FeedTwdtIfSubscribed() {}
 bool ShouldKeepEpdPowered() { return true; }
 int TriggerDisplayUpdate(bool,bool) { ++refreshes; return ESP_OK; }
-DirtyRect AlignDirtyRect(DirtyRect r) { return r; }
-DirtyRect ClampDirtyRect(DirtyRect r) { return r; }
+@@FIND_RECT@@
+@@ALIGN_RECT@@
+@@CLAMP_RECT@@
 
 @@PACK@@
 @@INTERLEAVE@@
@@ -82,6 +83,24 @@ DirtyRect ClampDirtyRect(DirtyRect r) { return r; }
 @@HOT_PRELUDE@@
 @@WRITE_FRAME@@
 @@WRITE_RECT@@
+
+bool g_epd_booster_on = true, g_last_partial_was_full_frame = false;
+bool g_rtc_last_frame_crc_valid = true;
+uint32_t g_rtc_last_frame_crc = 0;
+unsigned g_partial_refreshes_since_full = 0, g_heavy_partials_since_full = 0;
+constexpr unsigned kMaxPartialRefreshesBeforeFull = 240, kMaxHeavyPartialsBeforeFull = 10;
+constexpr int kEpdBusy = 8;
+int64_t remaining_cooldown = 0;
+int busy_level = 1;
+int64_t PartialCooldownRemainingUs() { return remaining_cooldown; }
+int gpio_get_level(int) { return busy_level; }
+uint32_t esp_crc32_le(uint32_t, const uint8_t*, size_t) { return 123; }
+void DropEpdHotState(bool rail, bool invalidate)
+{
+    if (rail) g_epd_rail_powered = false;
+    if (invalidate) g_previous_framebuffer_synced = false;
+}
+@@INK_MOTION@@
 
 int checks=0;
 #define CHECK(expr) do {++checks;if(!(expr)){ \
@@ -92,6 +111,79 @@ bool RamMatchesFrame() {
     return true;
 }
 void ClearTrace() { commands.clear(); parameters.clear(); written_bytes=0; refreshes=0; }
+
+void CheckInkMotion()
+{
+    const auto allow = []() {return true;};
+    const auto cancel = []() {return false;};
+    const auto try_motion = [&](bool moving, bool (*may_continue)()) {
+        return TryRefreshEpdInkMotion(344, 228, 24, 24, moving, may_continue);
+    };
+    current.fill(0xff);
+    previous = current;
+    ram.fill(1);
+    const auto rest = current;
+    const auto draw = [&]() { current[229 * 50 + 43] = 0x7f; current[250 * 50 + 45] = 0xfd; };
+
+    ClearTrace();
+    draw();
+    CHECK(try_motion(true, cancel) == ESP_ERR_NOT_FINISHED);
+    CHECK(current == rest && commands.empty());
+
+    remaining_cooldown = 1000;
+    draw();
+    CHECK(try_motion(true, allow) == ESP_ERR_NOT_FINISHED);
+    CHECK(current == rest && commands.empty());
+    remaining_cooldown = 0;
+    busy_level = 0;
+    draw();
+    CHECK(try_motion(true, allow) == ESP_ERR_NOT_FINISHED);
+    CHECK(current == rest && commands.empty());
+    busy_level = 1;
+
+    draw();
+    current[260 * 50 + 43] = 0;
+    CHECK(try_motion(true, allow) == ESP_ERR_NOT_FINISHED);
+    CHECK(current == rest && commands.empty());
+
+    g_partial_refreshes_since_full = kMaxPartialRefreshesBeforeFull - 1;
+    draw();
+    CHECK(try_motion(true, allow) == ESP_ERR_NOT_FINISHED);
+    CHECK(current == rest && commands.empty());
+    g_partial_refreshes_since_full = kMaxPartialRefreshesBeforeFull - 2;
+
+    g_last_partial_was_full_frame = true;
+    draw();
+    CHECK(try_motion(true, allow) == ESP_OK);
+    CHECK(current == previous && RamMatchesFrame() && refreshes == 1);
+    CHECK(window.x0 == 336 && window.x1 == 375 && window.y0 == 224 && window.y1 == 255);
+    CHECK(written_bytes == 320 && !g_rtc_last_frame_crc_valid && !g_last_partial_was_full_frame);
+    const auto motion = current;
+
+    ClearTrace();
+    current = rest;
+    CHECK(try_motion(false, cancel) == ESP_ERR_NOT_FINISHED);
+    CHECK(current == motion && commands.empty());
+    current = rest;
+    CHECK(try_motion(false, allow) == ESP_OK);
+    CHECK(previous == rest && RamMatchesFrame() && refreshes == 1 && g_rtc_last_frame_crc_valid);
+    CHECK(g_partial_refreshes_since_full == kMaxPartialRefreshesBeforeFull);
+
+    // Input during RAM writes suppresses the subsequent waveform.
+    static int calls = 0;
+    g_partial_refreshes_since_full = 0;
+    ClearTrace();
+    draw();
+    CHECK(try_motion(true, []() {return ++calls < 3;}) == ESP_ERR_NOT_FINISHED);
+    CHECK(current == rest && previous == rest && refreshes == 0 && written_bytes == 320);
+
+    ClearTrace();
+    draw();
+    fail_window_command = true;
+    CHECK(try_motion(true, allow) == ESP_FAIL);
+    CHECK(!g_previous_framebuffer_synced && !g_epd_rail_powered && !g_rtc_last_frame_crc_valid);
+    CHECK(refreshes == 0 && written_bytes == 0);
+}
 
 int main() {
     // Include the exact clock window seen at 532897 in the device log, plus
@@ -129,5 +221,6 @@ int main() {
     fail_window_command=false; fail_window_data=-1;
     ClearTrace(); CHECK(SendFramebufferToPanel(true,false)==ESP_OK && RamMatchesFrame());
     CHECK(written_bytes==30000 && refreshes==1);
+    CheckInkMotion();
     std::printf("EPD refresh windows: %d checks PASS (production SPI paths, NOT HIL)\n",checks);
 }

@@ -9,9 +9,11 @@
 #include <vector>
 
 #include "ui/navigation_model.h"
+#include "ui/navigation_motion.h"
 #include "ui/assets/navigation_icons.h"
 
 #define CONFIG_WQN_AI_ENABLE 1
+#define CONFIG_WQN_INK_MOTION_ENABLE 1
 using esp_err_t = int;
 constexpr int ESP_OK = 0, ESP_ERR_INVALID_ARG = 1, ESP_ERR_NO_MEM = 2;
 constexpr int MALLOC_CAP_SPIRAM = 1, MALLOC_CAP_8BIT = 2;
@@ -141,6 +143,18 @@ int RefreshEpdFull(bool local, bool full) {
 }
 }
 
+namespace wqn {
+struct EpdFrameTransaction {
+    bool locked() const { return true; }
+};
+int TryRefreshEpdInkMotion(int x, int y, int width, int height, bool, bool (*may_continue)())
+{
+    CHECK(x >= 32 && x + width <= 400 && y == 228 && width == 24 && height == 24);
+    CHECK(may_continue());
+    return ESP_OK;
+}
+}
+
 namespace device_ui_internal {
 unsigned SubmitWordSessionReset(const std::string&) { ++calls.reset; return 7; }
 }
@@ -217,7 +231,8 @@ int64_t tick = 1000;
 NavigationAction Input(NavigationState& state, UiScreen screen, ButtonId button, ButtonEventType type, bool can_open = true, bool repeat = false) {
     ButtonEvent event;
     event.button = button; event.type = type; event.repeat = repeat;
-    return ReduceNavigationInput(&state, screen, event, ++tick, can_open);
+    event.seq = static_cast<uint32_t>(++tick);
+    return ReduceNavigationInput(&state, screen, event, tick, can_open);
 }
 void Open(NavigationState& state, UiScreen screen) {
     Input(state, screen, ButtonId::kUp, ButtonEventType::kPress);
@@ -389,6 +404,39 @@ void CheckGatesAndEffects() {
     CHECK(!state.word_app.message.empty() && calls.clamp == 0 && calls.summary == 0);
 }
 
+void CheckMotionDeadlines()
+{
+    NavigationState nav;
+    NavigationMotion motion;
+    Open(nav, UiScreen::kHome);
+    CHECK(nav.motion_focus_seq == 0);
+    motion.Presented(nav.motion_focus_seq, nav.selected, 100, 420);
+    CHECK(!motion.Due(1000));
+
+    CHECK(Click(nav, UiScreen::kHome, ButtonId::kDownPower) == NavigationAction::kRepaint);
+    CHECK(nav.motion_focus_seq != 0);
+    motion.Presented(nav.motion_focus_seq, nav.selected, 700, 420);
+    CHECK(!motion.Due(1119) && motion.Due(1120));
+    CHECK(Click(nav, UiScreen::kHome, ButtonId::kDownPower, true) == NavigationAction::kRepaint);
+    motion.Presented(nav.motion_focus_seq, nav.selected, 1000, 420);
+    CHECK(motion.selected == 2 && !motion.Due(1419) && motion.Due(1420));
+    motion.Shown(1800, 180);
+    CHECK(!motion.Due(1979) && motion.Due(1980));
+    motion.Presented(nav.motion_focus_seq, nav.selected, 1890, 420);
+    CHECK(motion.phase == NavigationMotionPhase::kIdle && !motion.Due(3000));
+    motion.Presented(nav.motion_focus_seq, nav.selected, 3000, 420);
+    CHECK(!motion.Due(4000));
+
+    CHECK(Click(nav, UiScreen::kHome, ButtonId::kUp) == NavigationAction::kRepaint);
+    motion.Presented(nav.motion_focus_seq, nav.selected, 4000, 420);
+    motion.Cancel(); // Busy at admission consumes the opportunity.
+    motion.Presented(nav.motion_focus_seq, nav.selected, 4600, 420);
+    CHECK(!motion.Due(5500));
+    CHECK(Click(nav, UiScreen::kHome, ButtonId::kConfirm) == NavigationAction::kConfirm);
+    motion.Presented(0, nav.selected, 5500, 420);
+    CHECK(!motion.Due(6000));
+}
+
 void CheckComposition() {
     for (size_t candidate = 0; candidate < kNavigationPages.size(); ++candidate) {
         pixels.fill(1); labels.clear();
@@ -398,15 +446,35 @@ void CheckComposition() {
         CHECK(labels.size() == 7);
         for (size_t i = 0; i < labels.size(); ++i) {
             CHECK(labels[i].text == kNavigationPages[i].label);
-            CHECK(labels[i].ink == (i != candidate));
+            CHECK(labels[i].ink);
         }
         bool outside_unchanged = true;
         for (int y = 0; y < 300; ++y) for (int x = 0; x < 400; ++x)
             if (x < 8 || x >= 392 || y < 214 || y >= 292)
                 outside_unchanged &= pixels[y * 400 + x] == 1;
         CHECK(outside_unchanged);
+        const int x = 20 + static_cast<int>(candidate) * 52;
+        CHECK(pixels[234 * 400 + x + 8] == 1);  // Inside focus fill.
+        CHECK(pixels[234 * 400 + x + 3] == 0);  // Outside the 36px cell.
+        CHECK(pixels[260 * 400 + x + 8] == 0);  // Paper behind label.
         CHECK(pixels[285 * 400 + 200] == 1);
         CHECK(pixels[285 * 400 + 44] == 0);
+
+        const auto rest = pixels;
+        const auto allow = []() { return true; };
+        CHECK(RefreshNavigationIcon(candidate, true, allow) == ESP_OK);
+        int changed = 0;
+        bool inside_icon = true;
+        for (int py = 0; py < 300; ++py) {
+            for (int px = 0; px < 400; ++px) {
+                if (pixels[py * 400 + px] == rest[py * 400 + px]) continue;
+                ++changed;
+                inside_icon &= px >= x + 12 && px < x + 36 && py >= 228 && py < 252;
+            }
+        }
+        CHECK(changed > 0 && inside_icon);
+        CHECK(RefreshNavigationIcon(candidate, false, allow) == ESP_OK);
+        CHECK(pixels == rest);
     }
     UiFrame frame; frame.prefer_full_refresh = true;
     labels.clear();
@@ -449,7 +517,8 @@ void CheckGrayComposition() {
     CHECK(all_ink_composed); // Includes the actual midpoint-circle outline.
     CHECK(!wqn::ReadEpdPixel(8, 214));
     CHECK(gray_presented[(214 * 400 + 8) / 2] == source[(214 * 400 + 8) / 2]);
-    CHECK((gray_presented[(230 * 400 + 282) / 2] >> 4) == 0); // AI focus fill.
+    CHECK((gray_presented[(230 * 400 + 288) / 2] >> 4) == 0); // AI focus fill.
+    CHECK((gray_presented[(230 * 400 + 282) / 2] >> 4) == 15); // Paper outside focus.
     CHECK((gray_presented[(230 * 400 + 22) / 2] >> 4) == 15); // Other tile is white.
     CHECK(!wqn::ReadEpdPixel(-1, 0) && !wqn::ReadEpdPixel(400, 0));
     CHECK(!wqn::ReadEpdPixel(0, -1) && !wqn::ReadEpdPixel(0, 300));
@@ -474,6 +543,7 @@ void CheckGrayComposition() {
 int main() {
     CheckInputAndTransitions();
     CheckGatesAndEffects();
+    CheckMotionDeadlines();
     CheckComposition();
     CheckGrayComposition();
     std::printf("PASS: navigation input, transitions, modal gates, composition and refresh (%d assertions)\n", checks);

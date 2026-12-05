@@ -66,7 +66,7 @@ void LegacyWaitForEpdFrame() {
             binary = Path(temp)/f'idle-{rate}'
             subprocess.run(['g++', '-std=c++17', '-O1', '-Wall', '-Wextra', '-Werror',
                             '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                            f'-DconfigTICK_RATE_HZ={rate}', str(unit), '-o', str(binary)], check=True, timeout=45)
+                            f'-DconfigTICK_RATE_HZ={rate}', '-I', str(root/'main'), str(unit), '-o', str(binary)], check=True, timeout=45)
             subprocess.run([str(binary)], check=True, timeout=15)
 
 

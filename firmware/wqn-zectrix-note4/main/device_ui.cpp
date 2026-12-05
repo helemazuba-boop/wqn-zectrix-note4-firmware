@@ -529,6 +529,9 @@ void ApplyDisplayRecoveryGate(
     DisplayTrackingState* tracking,
     RefreshSchedule* schedule)
 {
+#if CONFIG_WQN_INK_MOTION_ENABLE
+    if (device_ui_internal::ConsumeInkMotionRepaint()) tracking->force_next_submission = true;
+#endif
     if (!device_ui_internal::CopyDisplayRecoveryStatus().CanQueue(esp_timer_get_time() / 1000)) {
         if (*schedule != RefreshSchedule::kNone) tracking->force_next_submission = true;
         *schedule = RefreshSchedule::kNone;

@@ -42,6 +42,7 @@ constexpr UiScreen AdjacentNavigationPage(UiScreen screen, int direction)
 struct NavigationState {
     bool visible = false;
     uint8_t selected = 0;
+    uint32_t motion_focus_seq = 0;
     uint8_t held_mask = 0;
     uint8_t blocked_mask = 0;
     bool guard_confirm_double = false;

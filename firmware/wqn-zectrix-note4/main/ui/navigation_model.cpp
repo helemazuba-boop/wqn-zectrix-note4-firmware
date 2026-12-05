@@ -42,6 +42,7 @@ NavigationAction ReduceNavigationInput(
         }
         state->visible = true;
         state->selected = static_cast<uint8_t>(current);
+        state->motion_focus_seq = 0;
         state->blocked_mask |= state->held_mask | bit;
         state->guard_confirm_double = false;
         return NavigationAction::kRepaint;
@@ -60,6 +61,7 @@ NavigationAction ReduceNavigationInput(
         const int direction = event.button == ButtonId::kUp ? -1 : 1;
         state->selected = static_cast<uint8_t>(
             (state->selected + kNavigationPages.size() + direction) % kNavigationPages.size());
+        state->motion_focus_seq = event.seq;
         return NavigationAction::kRepaint;
     }
     if (click && event.button == ButtonId::kConfirm) {

@@ -4,15 +4,20 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <string>
 #include <utility>
+
+#include "ui/navigation_motion.h"
 #include <vector>
 
 using TickType_t=uint32_t;
 using esp_err_t=int;
 const char* esp_err_to_name(int){return "host-result";}
 constexpr TickType_t portMAX_DELAY=UINT32_MAX;
-constexpr int pdTRUE=1,ESP_OK=0,ESP_FAIL=1,ESP_ERR_TIMEOUT=2;
+constexpr int pdTRUE=1,ESP_OK=0,ESP_FAIL=1,ESP_ERR_TIMEOUT=2,ESP_ERR_NOT_FINISHED=3;
 #define CONFIG_ESP_TASK_WDT_EN 1
+#define CONFIG_WQN_INK_MOTION_ENABLE 1
+#define CONFIG_WQN_EPD_PARTIAL_COOLDOWN_MS 450
 int off_ms=5000,cleanup_ms=45000;
 #define CONFIG_WQN_EPD_IDLE_POWER_OFF_MS ::off_ms
 #define CONFIG_WQN_EPD_IDLE_CLEANUP_MS ::cleanup_ms
@@ -32,6 +37,7 @@ void esp_task_wdt_delete(void*){--wdt_balance;}
 bool lease_allowed=true,operation_allowed=true;
 std::function<void()> on_lease;
 namespace wqn::runtime {
+bool IsSleepQuiescing() { return !lease_allowed; }
 enum class SleepBlocker {kDisplay};
 struct SleepLease {
     bool held=false;
@@ -46,6 +52,12 @@ struct SleepLease {
 };
 }
 namespace wqn {
+uint32_t latest_input = 0;
+bool input_idle = true;
+bool ButtonInputIdleForMotion(uint32_t seq)
+{
+    return input_idle && (seq == 0 || seq == latest_input);
+}
 constexpr char kTag[]="host-epd";
 @@DEBT_LIMITS@@
 bool g_initialized=true,g_epd_rail_powered=true,g_previous_framebuffer_synced=true;
@@ -104,7 +116,7 @@ struct {bool pending=false;}g_secondary;
 TickType_t g_refresh_due_tick=0;
 int lock_depth=0,release_calls=0;
 void* g_refresh_mutex=nullptr;
-void xSemaphoreTake(void*,TickType_t){++lock_depth;}
+int xSemaphoreTake(void*,TickType_t){++lock_depth;return pdTRUE;}
 void xSemaphoreGive(void*){CHECK(lock_depth==1);--lock_depth;}
 void MaybeReleaseDisplayLeaseLocked(){CHECK(lock_depth==1);++release_calls;}
 @@TICKS@@
@@ -121,6 +133,21 @@ int ulTaskNotifyTake(int clear,TickType_t wait){
     }
     CHECK(target!=INT64_MAX);now_ms=target;return 0;
 }
+struct {
+    struct Status { bool RequiresFull() const { return false; } };
+    Status status() const { return {}; }
+} g_display_recovery;
+std::vector<std::pair<int64_t, bool>> motions;
+int motion_result = ESP_OK;
+int repaint_notices = 0;
+void NotifyUiTask() { ++repaint_notices; }
+int RefreshNavigationIcon(uint8_t selected, bool moving, bool (*may_continue)())
+{
+    CHECK(selected == 5 && may_continue() && live_leases == 1 && wdt_balance == 1);
+    motions.emplace_back(now_ms, moving);
+    now_ms += 30; // BUSY end is later than submission.
+    return motion_result;
+}
 @@SCHEDULER@@
 @@BASELINE@@
 }
@@ -136,6 +163,8 @@ void Reset(){
     off_result=cleanup_result=ESP_OK;cuts.clear();cleans.clear();events.clear();waits.clear();
     CHECK(live_leases==0&&wdt_balance==0&&lock_depth==0);
     lease_admissions=wdt_entries=0;
+    latest_input=0; input_idle=true; motions.clear(); motion_result=ESP_OK; repaint_notices=0;
+    (void)ConsumeInkMotionRepaint();
 }
 void Frame(){g_refresh_pending=true;g_refresh_due_tick=xTaskGetTickCount();}
 void At(int64_t at,std::function<void()> callback){events.push_back({at,std::move(callback)});}
@@ -226,7 +255,50 @@ void TestRetryAndSleep(){
     At(46200,Frame);idle={};WaitForEpdFrameOrIdleMaintenance(&idle);
     CHECK(cuts==std::vector<int64_t>({5100}));CHECK(cleans==std::vector<int64_t>({45100,45600,46100}));
 }
-int main(){TestSleepPrepMailbox();TestDeadlines();TestNoUiPolling();TestActivityAndFrames();TestRetryAndSleep();
+void TestInkMotion()
+{
+    std::string signature = "rest";
+    EpdIdleSchedule idle;
+    const auto arm = [&]() {
+        Reset();
+        idle = {};
+        idle.displayed_signature = &signature;
+        signature = "rest";
+        latest_input = 7;
+        idle.motion.Presented(7, 5, now_ms, kInkMotionDebounceMs);
+    };
+
+    arm();
+    At(1200, Frame);
+    WaitForEpdFrameOrIdleMaintenance(&idle);
+    CHECK(motions.size() == 2);
+    CHECK(motions[0].first == 550 && motions[0].second);
+    CHECK(motions[1].first == 1030 && !motions[1].second);
+    CHECK(idle.motion.phase == NavigationMotionPhase::kIdle);
+
+    arm();
+    At(500, [] { ++latest_input; }); // Captured before the UI handles it.
+    At(650, Frame);
+    WaitForEpdFrameOrIdleMaintenance(&idle);
+    CHECK(motions.empty());
+    CHECK(idle.motion.phase == NavigationMotionPhase::kIdle);
+
+    arm();
+    At(800, Frame); // A normal frame takes the place of restoration.
+    WaitForEpdFrameOrIdleMaintenance(&idle);
+    CHECK(motions.size() == 1 && motions[0].second && now_ms == 800);
+    CHECK(idle.motion.phase == NavigationMotionPhase::kVisible);
+    idle.motion.Presented(0, 0, now_ms, kInkMotionDebounceMs);
+    CHECK(idle.motion.phase == NavigationMotionPhase::kIdle);
+
+    arm();
+    motion_result = ESP_FAIL;
+    At(800, Frame);
+    WaitForEpdFrameOrIdleMaintenance(&idle);
+    CHECK(motions.size() == 1 && signature.empty() && repaint_notices == 1);
+    CHECK(ConsumeInkMotionRepaint() && !ConsumeInkMotionRepaint());
+}
+int main(){TestSleepPrepMailbox();TestDeadlines();TestNoUiPolling();TestActivityAndFrames();TestRetryAndSleep();TestInkMotion();
 @@BASELINE_TEST@@
     CHECK(live_leases==0&&wdt_balance==0&&lock_depth==0);
     std::printf("EPD idle scheduler: %d checks PASS at %d Hz (production virtual-time ports, NOT HIL)\n",checks,configTICK_RATE_HZ);

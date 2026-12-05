@@ -100,6 +100,10 @@ std::atomic<uint32_t> g_dropped_critical{0};
 std::atomic<uint32_t> g_coalesced_repeat{0};
 std::atomic<uint32_t> g_ring_high_water{0};
 uint32_t g_event_seq = 0;
+#if CONFIG_WQN_INK_MOTION_ENABLE
+uint32_t g_motion_input_seq = 0;
+uint8_t g_motion_held_mask = 0;
+#endif
 
 TaskHandle_t g_button_task = nullptr;
 TaskHandle_t g_ui_task_to_notify = nullptr;
@@ -135,6 +139,15 @@ void PushButtonEvent(wqn::ButtonEvent event)
     }
     taskENTER_CRITICAL(&g_ring_lock);
     event.seq = ++g_event_seq;
+#if CONFIG_WQN_INK_MOTION_ENABLE
+    const uint8_t bit = 1U << static_cast<unsigned>(event.button);
+    if (event.type == wqn::ButtonEventType::kRelease) {
+        g_motion_held_mask &= ~bit;
+    } else {
+        g_motion_input_seq = event.seq;
+        if (event.type == wqn::ButtonEventType::kPress) g_motion_held_mask |= bit;
+    }
+#endif
     // Tail coalescing: a repeat directly following a repeat of the same key
     // replaces it (menus must not replay a burst of held-key steps after the
     // UI unblocks).
@@ -377,6 +390,17 @@ void ButtonInputTask(void*)
 }  // namespace
 
 namespace wqn {
+
+#if CONFIG_WQN_INK_MOTION_ENABLE
+bool ButtonInputIdleForMotion(uint32_t focus_seq)
+{
+    taskENTER_CRITICAL(&g_ring_lock);
+    const bool idle = g_motion_held_mask == 0 && g_ring_count == 0 &&
+        (focus_seq == 0 || focus_seq == g_motion_input_seq);
+    taskEXIT_CRITICAL(&g_ring_lock);
+    return idle;
+}
+#endif
 
 esp_err_t InitButtonInput()
 {

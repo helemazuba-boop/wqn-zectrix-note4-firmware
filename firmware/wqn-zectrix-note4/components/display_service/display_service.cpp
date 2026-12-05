@@ -971,20 +971,23 @@ float DirtyRectAreaRatio(const DirtyRect& rect)
     return static_cast<float>(pixels) / static_cast<float>(kEpdWidth * kEpdHeight);
 }
 
-esp_err_t WaitPartialCooldown()
+int64_t PartialCooldownRemainingUs()
 {
 #ifdef CONFIG_WQN_EPD_LOCAL_PARTIAL_ENABLE
     constexpr int64_t kPartialCooldownUs = static_cast<int64_t>(CONFIG_WQN_EPD_PARTIAL_COOLDOWN_MS) * 1000;
 #else
     constexpr int64_t kPartialCooldownUs = 0;
 #endif
-    if (kPartialCooldownUs <= 0 || g_last_epd_refresh_us == 0) {
-        return ESP_OK;
-    }
+    if (kPartialCooldownUs <= 0 || g_last_epd_refresh_us == 0) return 0;
+    return std::max<int64_t>(0, kPartialCooldownUs -
+                               (esp_timer_get_time() - g_last_epd_refresh_us));
+}
 
-    const int64_t elapsed_us = esp_timer_get_time() - g_last_epd_refresh_us;
-    if (elapsed_us < kPartialCooldownUs) {
-        vTaskDelay(pdMS_TO_TICKS(static_cast<uint32_t>((kPartialCooldownUs - elapsed_us + 999) / 1000)));
+esp_err_t WaitPartialCooldown()
+{
+    const auto remaining_us = PartialCooldownRemainingUs();
+    if (remaining_us > 0) {
+        vTaskDelay(pdMS_TO_TICKS(static_cast<uint32_t>((remaining_us + 999) / 1000)));
     }
     return ESP_OK;
 }
@@ -1773,7 +1776,7 @@ esp_err_t SendFramebufferToPanel(bool partial, bool hot_update)
     return TriggerDisplayUpdate(partial, partial && ShouldKeepEpdPowered());
 }
 
-esp_err_t SendDirtyRectToPanel(const DirtyRect& rect)
+esp_err_t SendDirtyRectToPanel(const DirtyRect& rect, bool (*may_continue)() = nullptr)
 {
     const bool hot_ready = g_epd_rail_powered && g_epd_powered && g_hot_refresh_ok;
     ESP_RETURN_ON_ERROR(EnsurePanelReadyForWrite(hot_ready), kTag, "prepare EPD panel for local partial write");
@@ -1802,6 +1805,7 @@ esp_err_t SendDirtyRectToPanel(const DirtyRect& rect)
     // retries only bought stall time before the fallback full refresh.
     ESP_RETURN_ON_ERROR(WaitPanelStatusReady(1, kPanelStatusProbeTimeoutMs), kTag,
                         "EPD panel status not ready for local partial");
+    if (may_continue && !may_continue()) return ESP_ERR_NOT_FINISHED;
     ESP_RETURN_ON_ERROR(SetPartialWindow(aligned), kTag, "set EPD partial window");
     ESP_RETURN_ON_ERROR(SendCommand(0x10), kTag, "EPD partial DTM1 write");
     ESP_RETURN_ON_ERROR(WaitBusyTimeout(kPartialCommandBusyTimeoutMs), kTag, "wait EPD partial RAM command");
@@ -1821,10 +1825,72 @@ esp_err_t SendDirtyRectToPanel(const DirtyRect& rect)
         }
     }
 
+    if (may_continue && !may_continue()) return ESP_ERR_NOT_FINISHED;
     return TriggerDisplayUpdate(true, true);
 }
 
 }  // namespace
+
+#if CONFIG_WQN_INK_MOTION_ENABLE
+esp_err_t TryRefreshEpdInkMotion(int x, int y, int width, int height, bool moving,
+                               bool (*may_continue)())
+{
+    // This opt-in experiment admits just a 24x24 logical icon. The normal
+    // full-frame-partial to local-window guard stays in RefreshEpdFull.
+    const bool synced = g_previous_framebuffer_synced && g_previous_framebuffer && g_framebuffer;
+    const auto decline = [&](bool retryable = true) {
+        if (synced) std::memcpy(g_framebuffer, g_previous_framebuffer, kEpdFramebufferSize);
+        return moving || retryable ? ESP_ERR_NOT_FINISHED : ESP_ERR_INVALID_STATE;
+    };
+    const unsigned updates = moving ? 2 : 1;  // Keep budget for the return frame.
+    if (!synced || !g_epd_rail_powered || !g_epd_powered || !g_hot_refresh_ok ||
+        !g_epd_booster_on ||
+        g_partial_refreshes_since_full + updates > kMaxPartialRefreshesBeforeFull ||
+        g_heavy_partials_since_full >= kMaxHeavyPartialsBeforeFull ||
+        width != 24 || height != 24 || x < 0 || y < 0 ||
+        x > kEpdWidth - width || y > kEpdHeight - height) {
+        return decline(false);
+    }
+    if (PartialCooldownRemainingUs() != 0 || gpio_get_level(kEpdBusy) == 0 ||
+        !may_continue || !may_continue()) return decline();
+
+    for (int row = 0; row < kEpdHeight; ++row) {
+        for (int bx = 0; bx < kEpdBytesPerRow; ++bx) {
+            const int offset = row * kEpdBytesPerRow + bx;
+            const uint8_t diff = g_framebuffer[offset] ^ g_previous_framebuffer[offset];
+            if (diff == 0) continue;
+            if (row < y || row >= y + height) return decline(false);
+            for (int bit = 0; bit < 8; ++bit) {
+                const int px = bx * 8 + bit;
+                if ((diff & (0x80 >> bit)) && (px < x || px >= x + width)) return decline(false);
+            }
+        }
+    }
+
+    const auto dirty = FindDirtyRect(g_previous_framebuffer, g_framebuffer);
+    if (!dirty.valid) return moving ? ESP_ERR_NOT_FINISHED : ESP_OK;
+    const auto window = ClampDirtyRect(AlignDirtyRect(dirty));
+    ESP_LOGI(kTag, "ink motion window: phase=%s x=%d..%d y=%d..%d after_full_frame_partial=%d",
+             moving ? "motion" : "rest", window.x_start_byte * 8,
+             (window.x_end_byte + 1) * 8 - 1, window.y_start, window.y_end,
+             g_last_partial_was_full_frame);
+    const esp_err_t result = SendDirtyRectToPanel(window, may_continue);
+    if (result == ESP_ERR_NOT_FINISHED) return decline();
+    if (result != ESP_OK) {
+        g_rtc_last_frame_crc_valid = false;
+        DropEpdHotState(true, true);
+        return result;
+    }
+    std::memcpy(g_previous_framebuffer, g_framebuffer, kEpdFramebufferSize);
+    ++g_partial_refreshes_since_full;
+    g_last_partial_was_full_frame = false;
+    g_rtc_last_frame_crc_valid = !moving;
+    if (!moving) {
+        g_rtc_last_frame_crc = esp_crc32_le(~0U, g_framebuffer, kEpdFramebufferSize) ^ ~0U;
+    }
+    return ESP_OK;
+}
+#endif
 
 esp_err_t RefreshEpdFull(bool allow_local_partial, bool force_full_refresh)
 {

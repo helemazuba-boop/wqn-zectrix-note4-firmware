@@ -19,6 +19,11 @@
 #include "error_recorder.h"
 #include "runtime/sleep_coordinator.h"
 
+#if CONFIG_WQN_INK_MOTION_ENABLE
+#include "button_input.h"
+#include "navigation_motion.h"
+#endif
+
 namespace device_ui_internal {
 
 constexpr char kTag[] = "wqn_ui";
@@ -578,7 +583,14 @@ std::string FrameSignature(const wqn::UiFrame& frame)
     if (frame.night_sleep_notice != 0)
         signature.append("|night-sleep=").append(std::to_string(frame.night_sleep_notice));
     signature.append(frame.navigation.visible ? "|nav:1/" : "|nav:0/");
-    if (frame.navigation.visible) signature.append(std::to_string(frame.navigation.selected));
+    if (frame.navigation.visible) {
+        signature.append(std::to_string(frame.navigation.selected));
+#if CONFIG_WQN_INK_MOTION_ENABLE
+        // Even when rapid steps wrap to the same tile, arm from the final
+        // focus's own presented revision (no SPI if its pixels are unchanged).
+        signature.append("/").append(std::to_string(frame.navigation.motion_focus_seq));
+#endif
+    }
     const bool time_config_mode = frame.screen == wqn::UiScreen::kTime && frame.time_app.config_mode;
     if (frame.screen == wqn::UiScreen::kHome) {
         signature.append("|home:");
@@ -1406,21 +1418,110 @@ void RunIdleMaintenanceIfStillValid(uint32_t armed_generation)
 #endif
 }
 
+#if CONFIG_WQN_INK_MOTION_ENABLE
+// A panel cooldown may outlast the design's dwell or hold. Wake at the later
+// deadline so the decoration never occupies the owner just to wait.
+constexpr int64_t kInkMotionDebounceMs = std::max<int64_t>(420, CONFIG_WQN_EPD_PARTIAL_COOLDOWN_MS);
+constexpr int64_t kInkMotionHoldMs = std::max<int64_t>(180, CONFIG_WQN_EPD_PARTIAL_COOLDOWN_MS);
+constexpr int64_t kInkMotionRestoreRetryMs = 50;
+uint32_t g_ink_motion_input_seq = 0;  // EPD owner only.
+std::atomic<bool> g_ink_motion_repaint{false};
+
+bool ConsumeInkMotionRepaint()
+{
+    return g_ink_motion_repaint.exchange(false, std::memory_order_acq_rel);
+}
+
+bool InkMotionMayContinue()
+{
+    if (!wqn::ButtonInputIdleForMotion(g_ink_motion_input_seq) ||
+        wqn::runtime::IsSleepQuiescing() ||
+        xSemaphoreTake(g_refresh_mutex, 0) != pdTRUE) {
+        return false;
+    }
+    const auto recovery = g_display_recovery.status();
+    const bool idle = !g_refresh_pending && !g_refresh_busy && !g_secondary.pending &&
+        !recovery.RequiresFull();
+    xSemaphoreGive(g_refresh_mutex);
+    return idle;
+}
+
+void RunInkMotionIfDue(NavigationMotion* motion, std::string* displayed_signature, int64_t now_ms)
+{
+    if (!motion->Due(now_ms)) return;
+
+    const bool moving = motion->phase == NavigationMotionPhase::kWaiting;
+    g_ink_motion_input_seq = moving ? motion->focus_seq : 0;
+    auto lease = wqn::runtime::SleepLease::TryAcquire(
+        wqn::runtime::SleepBlocker::kDisplay, "navigation-icon", __FILE__, __LINE__);
+    if (!lease || !InkMotionMayContinue()) {
+        if (moving) {
+            ESP_LOGI(kTag, "ink motion: skipped focus=%lu input or display busy",
+                     static_cast<unsigned long>(motion->focus_seq));
+            motion->Cancel();
+        } else {
+            motion->due_ms = now_ms + kInkMotionRestoreRetryMs;
+        }
+        return;
+    }
+
+#if CONFIG_ESP_TASK_WDT_EN
+    const bool wdt_subscribed = esp_task_wdt_add(xTaskGetCurrentTaskHandle()) == ESP_OK;
+#endif
+    const auto ret = RefreshNavigationIcon(motion->selected, moving, InkMotionMayContinue);
+#if CONFIG_ESP_TASK_WDT_EN
+    if (wdt_subscribed) esp_task_wdt_delete(xTaskGetCurrentTaskHandle());
+#endif
+    ESP_LOGI(kTag, "ink motion: phase=%s focus=%lu result=%s elapsed_ms=%lld",
+             moving ? "motion" : "rest", static_cast<unsigned long>(motion->focus_seq),
+             esp_err_to_name(ret),
+             static_cast<long long>(esp_timer_get_time() / 1000 - now_ms));
+    if (ret == ESP_OK && moving) {
+        // Round the completion up so the first attempt cannot precede the
+        // driver's microsecond cooldown by a fraction of a millisecond.
+        motion->Shown((esp_timer_get_time() + 999) / 1000, kInkMotionHoldMs);
+        return;
+    }
+    if (ret == ESP_ERR_NOT_FINISHED && !moving) {
+        motion->due_ms = esp_timer_get_time() / 1000 + kInkMotionRestoreRetryMs;
+        return;
+    }
+    motion->Cancel();
+    if (ret != ESP_OK && ret != ESP_ERR_NOT_FINISHED) {
+        // An attempted waveform can leave the panel unknown. The next
+        // foreground refresh rebuilds the baseline under the usual policy.
+        displayed_signature->clear();
+        g_ink_motion_repaint.store(true, std::memory_order_release);
+        NotifyUiTask();
+    }
+}
+#endif
+
 // Owner-local state: no cross-task publication or additional timer/task.
 struct EpdIdleSchedule {
     int64_t retry_not_before_ms = 0;
     uint32_t retry_generation = 0;
     bool sleep_prepared = false;
+#if CONFIG_WQN_INK_MOTION_ENABLE
+    NavigationMotion motion;
+    std::string* displayed_signature = nullptr;
+#endif
 };
 
 TickType_t EpdIdleWaitTicks(const EpdIdleSchedule& idle)
 {
     if (idle.sleep_prepared) return portMAX_DELAY;
     int64_t delay_ms = wqn::EpdIdleMaintenanceDelayMs();
-    if (delay_ms < 0) return portMAX_DELAY;
-    if (idle.retry_generation == wqn::GetEpdActivityGeneration()) {
+    if (delay_ms >= 0 && idle.retry_generation == wqn::GetEpdActivityGeneration()) {
         delay_ms = std::max(delay_ms, idle.retry_not_before_ms - esp_timer_get_time() / 1000);
     }
+#if CONFIG_WQN_INK_MOTION_ENABLE
+    if (idle.motion.phase != NavigationMotionPhase::kIdle) {
+        const auto motion_ms = std::max<int64_t>(0, idle.motion.due_ms - esp_timer_get_time() / 1000);
+        delay_ms = delay_ms < 0 ? motion_ms : std::min(delay_ms, motion_ms);
+    }
+#endif
+    if (delay_ms < 0) return portMAX_DELAY;
     // Round up and reserve portMAX_DELAY for a truly indefinite wait. A due
     // deadline which could not execute must never become a zero-tick spin.
     const uint64_t ticks = (static_cast<uint64_t>(std::max<int64_t>(1, delay_ms)) *
@@ -1442,6 +1543,10 @@ void WaitForEpdFrameOrIdleMaintenance(EpdIdleSchedule* idle)
         }
         xSemaphoreGive(g_refresh_mutex);
         if (pending) {
+#if CONFIG_WQN_INK_MOTION_ENABLE
+            if (idle->motion.phase == NavigationMotionPhase::kWaiting &&
+                idle->motion.Due(esp_timer_get_time() / 1000)) idle->motion.Cancel();
+#endif
             // A fresh accepted frame owns wake/re-init after sleep prep, even
             // when the eventual render can be deduplicated.
             idle->sleep_prepared = false;
@@ -1463,11 +1568,26 @@ void WaitForEpdFrameOrIdleMaintenance(EpdIdleSchedule* idle)
             }
 #endif
             idle->sleep_prepared = prepared;
+#if CONFIG_WQN_INK_MOTION_ENABLE
+            if (prepared) {
+                if (idle->motion.phase == NavigationMotionPhase::kVisible) {
+                    idle->displayed_signature->clear();
+                }
+                idle->motion.Cancel();
+            }
+#endif
             idle->retry_generation = wqn::GetEpdActivityGeneration();
             idle->retry_not_before_ms = esp_timer_get_time() / 1000 + kMaintenanceRetryMs;
         } else if (!idle->sleep_prepared) {
             const uint32_t generation = wqn::GetEpdActivityGeneration();
             const int64_t now_ms = esp_timer_get_time() / 1000;
+#if CONFIG_WQN_INK_MOTION_ENABLE
+            if (idle->motion.Due(now_ms)) {
+                RunInkMotionIfDue(&idle->motion, idle->displayed_signature, now_ms);
+                // Re-check for foreground work submitted during the attempt.
+                continue;
+            }
+#endif
             if (wqn::EpdIdleMaintenanceDelayMs() == 0 &&
                 (generation != idle->retry_generation || now_ms >= idle->retry_not_before_ms)) {
                 RunIdleMaintenanceIfStillValid(generation);
@@ -1508,6 +1628,9 @@ void EpdRefreshTask(void*)
 
     std::string displayed_signature;
     EpdIdleSchedule idle_schedule;
+#if CONFIG_WQN_INK_MOTION_ENABLE
+    idle_schedule.displayed_signature = &displayed_signature;
+#endif
     while (true) {
         WaitForEpdFrameOrIdleMaintenance(&idle_schedule);
 #if CONFIG_WQN_GRAY16_TEST_ENABLE
@@ -1557,6 +1680,9 @@ void EpdRefreshTask(void*)
             schedule = RefreshSchedule::kCommit;
         }
         const bool can_deduplicate =
+#if CONFIG_WQN_INK_MOTION_ENABLE
+            idle_schedule.motion.phase != NavigationMotionPhase::kVisible &&
+#endif
             local_sig == displayed_signature &&
             local_intent.waveform != wqn::display::WaveformRequirement::kFull;
         if (!permitted) {
@@ -1601,6 +1727,18 @@ void EpdRefreshTask(void*)
                 static_cast<unsigned long long>(local_intent.revision));
         }
 
+#if CONFIG_WQN_INK_MOTION_ENABLE
+        if (render_result == ESP_OK) {
+            const bool eligible = frame.navigation.visible && frame.night_sleep_notice == 0 &&
+                wqn::IsEpdFramebufferSynchronized();
+            idle_schedule.motion.Presented(
+                eligible ? frame.navigation.motion_focus_seq : 0, frame.navigation.selected,
+                (esp_timer_get_time() + 999) / 1000, kInkMotionDebounceMs);
+        } else {
+            if (idle_schedule.motion.phase == NavigationMotionPhase::kVisible) displayed_signature.clear();
+            idle_schedule.motion.Cancel();
+        }
+#endif
 #if CONFIG_WQN_GRAY16_TEST_ENABLE
         LogGray16TestRestore(local_intent.revision, "ui", frame_started_us,
                              render_result, permitted && !can_deduplicate);

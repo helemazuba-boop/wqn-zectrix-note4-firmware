@@ -1,14 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
-<title>settings</title>
-<g fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-<polyline points="3,6 6,6"/>
-<polyline points="12,6 21,6"/>
-<circle cx="9" cy="6" r="3"/>
-<polyline points="3,12 12,12"/>
-<polyline points="18,12 21,12"/>
-<circle cx="15" cy="12" r="3"/>
-<polyline points="3,18 7,18"/>
-<polyline points="13,18 21,18"/>
-<circle cx="10" cy="18" r="3"/>
-</g>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><title>settings rest</title><g fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="8.200,5.418 9.401,4.858 9.412,2.341 14.588,2.341 14.599,4.858 15.800,5.418 16.885,6.178 19.071,4.929 21.659,9.412 19.485,10.680 19.600,12.000 19.485,13.320 21.659,14.588 19.071,19.071 16.885,17.822 15.800,18.582 14.599,19.142 14.588,21.659 9.412,21.659 9.401,19.142 8.200,18.582 7.115,17.822 4.929,19.071 2.341,14.588 4.515,13.320 4.400,12.000 4.515,10.680 2.341,9.412 4.929,4.929 7.115,6.178"/><circle cx="12" cy="12" r="3.7"/></g></svg>
