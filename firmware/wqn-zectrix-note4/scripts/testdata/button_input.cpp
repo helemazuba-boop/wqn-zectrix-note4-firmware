@@ -92,6 +92,7 @@ namespace wqn {
 namespace wqn::power {
 struct PrepareSleepCommand { uint32_t generation=1; int mode=0; };
 static const char* SleepModeName(int) { return "port"; }
+bool SuppressHeldNightWakeButton(unsigned int) { return false; }
 }
 namespace wqn::runtime {
 enum class SleepDiagnosticEventKind { kCommit };
@@ -110,6 +111,11 @@ static bool DeepSleepAllowedByUiPolicy(DeepSleepUiPolicy policy) { return policy
 using uart_port_t=int;
 static void uart_wait_tx_idle_polling(uart_port_t) {}
 [[noreturn]] static void esp_deep_sleep_start() { throw SleepEntered{}; }
+// This fixture supplies no scheduled night plan. Fail if it ever leaves the
+// ordinary key/sleep test path and tries to evaluate one on these ports.
+struct NightSleepAttempt {
+    bool StillValid() const { std::abort(); }
+};
 @@COMMIT@@
 
 namespace wqn {
@@ -147,6 +153,7 @@ static void Reset(int initially_held=-1) {
         std::destroy_at(&button); std::construct_at(&button, id, pin);
     }
     g_ring_head=g_ring_tail=g_ring_count=0; g_event_seq=0;
+    g_motion_input_seq=0; g_motion_held_mask=0;
     g_dropped_critical=0; g_coalesced_repeat=0; g_ring_high_water=0;
     g_last_short_release_at_ms=0; g_last_short_release_button=Id::kNone;
     g_button_task=nullptr; g_ui_task_to_notify=nullptr;
@@ -320,6 +327,30 @@ static void Irq() {
     ReenableIdleButtonInterrupts(); CHECK(!enabled[18] && g_buttons[1].isr_disabled);
     RunFor(100); Set(18,false); RunFor(400); CHECK(Drain().size()==3);
 }
+static void InkMotionInput()
+{
+    Reset();
+    Tap(39);
+    CHECK(!wqn::ButtonInputIdleForMotion(0));
+    const auto events = Drain();
+    CHECK(events.size() == 3 && events[1].type == Type::kShortPress);
+    const uint32_t focus_seq = events[1].seq;
+    CHECK(events.back().type == Type::kRelease);
+    CHECK(wqn::ButtonInputIdleForMotion(focus_seq));
+
+    Set(0, true);
+    RunFor(100);
+    CHECK(!wqn::ButtonInputIdleForMotion(focus_seq));  // Producer captured confirm.
+    CHECK(Drain().size() == 1);
+    CHECK(!wqn::ButtonInputIdleForMotion(0));  // Still held after UI consumption.
+    Set(0, false);
+    RunFor(450);
+    const auto confirm = Drain();
+    CHECK(confirm.size() == 2 && confirm[0].type == Type::kShortPress);
+    CHECK(!wqn::ButtonInputIdleForMotion(focus_seq));  // Previous focus stays cancelled.
+    CHECK(wqn::ButtonInputIdleForMotion(0));
+}
+
 int main(int argc,char** argv) {
     const std::string which=argc>1 ? argv[1] : "all";
     if(which=="all" || which=="gestures") Gestures();
@@ -328,5 +359,6 @@ int main(int argc,char** argv) {
     if(which=="all" || which=="ring") Ring();
     if(which=="all" || which=="sleep") Sleep();
     if(which=="all" || which=="irq") Irq();
+    if(which=="all" || which=="ink-motion") InkMotionInput();
     std::printf("Button GPIO/task/ring/PTT/sleep %d Hz: %u checks PASS (host ports; not HIL)\n",configTICK_RATE_HZ,checks);
 }
