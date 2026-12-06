@@ -135,8 +135,8 @@ menu "WQN firmware"
         depends on WQN_EPD_LOCAL_PARTIAL_ENABLE
         help
             Allow one small monochrome navigation motion per settled focus.
-            This exercises the transition from a full-frame partial to a
-            small local window. Enable for on-device validation.
+            Continue the hot navigation frame with the same full-frame
+            differential waveform. Enable for on-device validation.
 
     config WQN_EPD_PARTIAL_COOLDOWN_MS
         int "EPD local partial cooldown in milliseconds"

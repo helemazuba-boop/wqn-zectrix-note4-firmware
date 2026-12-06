@@ -1419,10 +1419,9 @@ void RunIdleMaintenanceIfStillValid(uint32_t armed_generation)
 }
 
 #if CONFIG_WQN_INK_MOTION_ENABLE
-// A panel cooldown may outlast the design's dwell or hold. Wake at the later
-// deadline so the decoration never occupies the owner just to wait.
-constexpr int64_t kInkMotionDebounceMs = std::max<int64_t>(420, CONFIG_WQN_EPD_PARTIAL_COOLDOWN_MS);
-constexpr int64_t kInkMotionHoldMs = std::max<int64_t>(180, CONFIG_WQN_EPD_PARTIAL_COOLDOWN_MS);
+// Full-frame navigation differentials do not use the local-window cooldown.
+constexpr int64_t kInkMotionDebounceMs = 420;
+constexpr int64_t kInkMotionHoldMs = 180;
 constexpr int64_t kInkMotionRestoreRetryMs = 50;
 uint32_t g_ink_motion_input_seq = 0;  // EPD owner only.
 std::atomic<bool> g_ink_motion_repaint{false};
@@ -1477,8 +1476,6 @@ void RunInkMotionIfDue(NavigationMotion* motion, std::string* displayed_signatur
              esp_err_to_name(ret),
              static_cast<long long>(esp_timer_get_time() / 1000 - now_ms));
     if (ret == ESP_OK && moving) {
-        // Round the completion up so the first attempt cannot precede the
-        // driver's microsecond cooldown by a fraction of a millisecond.
         motion->Shown((esp_timer_get_time() + 999) / 1000, kInkMotionHoldMs);
         return;
     }
@@ -1490,9 +1487,13 @@ void RunInkMotionIfDue(NavigationMotion* motion, std::string* displayed_signatur
     if (ret != ESP_OK && ret != ESP_ERR_NOT_FINISHED) {
         // An attempted waveform can leave the panel unknown. The next
         // foreground refresh rebuilds the baseline under the usual policy.
+        motion->panel_fault = true;
         displayed_signature->clear();
-        g_ink_motion_repaint.store(true, std::memory_order_release);
-        NotifyUiTask();
+        xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+        const bool repaint_needed = !g_refresh_pending && !g_secondary.pending;
+        if (repaint_needed) g_ink_motion_repaint.store(true, std::memory_order_release);
+        xSemaphoreGive(g_refresh_mutex);
+        if (repaint_needed) NotifyUiTask();
     }
 }
 #endif

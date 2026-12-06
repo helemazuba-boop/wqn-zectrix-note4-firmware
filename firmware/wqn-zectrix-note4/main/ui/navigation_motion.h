@@ -11,6 +11,7 @@ struct NavigationMotion {
     uint8_t selected = 0;
     NavigationMotionPhase phase = NavigationMotionPhase::kIdle;
     int64_t due_ms = 0;
+    bool panel_fault = false;
 
     void Cancel() { phase = NavigationMotionPhase::kIdle; }
 
@@ -18,7 +19,8 @@ struct NavigationMotion {
     {
         if (sequence == 0 || phase == NavigationMotionPhase::kVisible ||
             (phase == NavigationMotionPhase::kWaiting && now_ms >= due_ms)) Cancel();
-        if (sequence != 0 && sequence != focus_seq) {
+        if (sequence == 0) panel_fault = false;
+        if (!panel_fault && sequence != 0 && sequence != focus_seq) {
             selected = index;
             phase = NavigationMotionPhase::kWaiting;
             due_ms = now_ms + debounce_ms;

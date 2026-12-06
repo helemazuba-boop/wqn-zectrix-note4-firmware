@@ -27,16 +27,20 @@ sdkconfig to exercise motion on a device. It is off by default. Opening the
 menu uses a static frame. After a changed focus is presented, the owner waits
 at least 420 ms. It skips motion when foreground refreshes, input, sleep
 preparation, an untrusted mono framebuffer, or panel conditions prevent a
-small-window refresh. A presented motion frame holds for at least 180 ms.
-The configured local-partial cooldown also applies to both deadlines
-(450 ms by default). A successful normal frame restores the static icon.
+hot navigation refresh. A presented motion frame holds for at least 180 ms.
+A normal frame can restore the static icon and move focus in the same update.
 
-The experimental window uses the existing monochrome waveform and may follow
-a full-frame partial. A declined animation never escalates to a full refresh.
-A driver fault goes through normal UI recovery. Gray16 content stays static.
+Motion and restoration continue the navigation frame's 400×300 differential
+transfer. Only pixels inside the 24×24 icon may change. The controller stays
+in full-frame addressing throughout. New input can cancel the transfer before
+the waveform starts. A driver fault invalidates the panel baseline. A queued
+foreground frame handles recovery, or the UI requests a repaint when idle.
+Motion pauses for the rest of that navigation session. Both pulses count toward
+the full-frame partial budget and are skipped near the idle cleanup threshold.
+Gray16 content stays static.
 
 On-device validation should compare the static and enabled builds during rapid
 focus changes, idle focus, confirmation, closing, and sleep/wake. Capture the
-`ink motion window` and `ink motion` logs with GPIO BUSY timing and look for
+`ink motion full-frame partial` and `ink motion` logs with GPIO BUSY timing and look for
 ghosting, unintended full refreshes, skipped attempts and delayed key feedback.
 Host tests exercise source scheduling and SPI data only.

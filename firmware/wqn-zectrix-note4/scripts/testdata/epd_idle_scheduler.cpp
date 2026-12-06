@@ -140,11 +140,13 @@ struct {
 std::vector<std::pair<int64_t, bool>> motions;
 int motion_result = ESP_OK;
 int repaint_notices = 0;
+std::function<void()> on_motion;
 void NotifyUiTask() { ++repaint_notices; }
 int RefreshNavigationIcon(uint8_t selected, bool moving, bool (*may_continue)())
 {
     CHECK(selected == 5 && may_continue() && live_leases == 1 && wdt_balance == 1);
     motions.emplace_back(now_ms, moving);
+    if (on_motion) on_motion();
     now_ms += 30; // BUSY end is later than submission.
     return motion_result;
 }
@@ -163,7 +165,7 @@ void Reset(){
     off_result=cleanup_result=ESP_OK;cuts.clear();cleans.clear();events.clear();waits.clear();
     CHECK(live_leases==0&&wdt_balance==0&&lock_depth==0);
     lease_admissions=wdt_entries=0;
-    latest_input=0; input_idle=true; motions.clear(); motion_result=ESP_OK; repaint_notices=0;
+    latest_input=0; input_idle=true; motions.clear(); motion_result=ESP_OK; repaint_notices=0; on_motion={};
     (void)ConsumeInkMotionRepaint();
 }
 void Frame(){g_refresh_pending=true;g_refresh_due_tick=xTaskGetTickCount();}
@@ -272,8 +274,8 @@ void TestInkMotion()
     At(1200, Frame);
     WaitForEpdFrameOrIdleMaintenance(&idle);
     CHECK(motions.size() == 2);
-    CHECK(motions[0].first == 550 && motions[0].second);
-    CHECK(motions[1].first == 1030 && !motions[1].second);
+    CHECK(motions[0].first == 520 && motions[0].second);
+    CHECK(motions[1].first == 730 && !motions[1].second);
     CHECK(idle.motion.phase == NavigationMotionPhase::kIdle);
 
     arm();
@@ -284,9 +286,9 @@ void TestInkMotion()
     CHECK(idle.motion.phase == NavigationMotionPhase::kIdle);
 
     arm();
-    At(800, Frame); // A normal frame takes the place of restoration.
+    At(650, Frame); // A normal frame takes the place of restoration.
     WaitForEpdFrameOrIdleMaintenance(&idle);
-    CHECK(motions.size() == 1 && motions[0].second && now_ms == 800);
+    CHECK(motions.size() == 1 && motions[0].second && now_ms == 650);
     CHECK(idle.motion.phase == NavigationMotionPhase::kVisible);
     idle.motion.Presented(0, 0, now_ms, kInkMotionDebounceMs);
     CHECK(idle.motion.phase == NavigationMotionPhase::kIdle);
@@ -297,6 +299,18 @@ void TestInkMotion()
     WaitForEpdFrameOrIdleMaintenance(&idle);
     CHECK(motions.size() == 1 && signature.empty() && repaint_notices == 1);
     CHECK(ConsumeInkMotionRepaint() && !ConsumeInkMotionRepaint());
+    idle.motion.Presented(8, 6, now_ms, kInkMotionDebounceMs);
+    CHECK(idle.motion.phase == NavigationMotionPhase::kIdle);
+    idle.motion.Presented(0, 0, now_ms, kInkMotionDebounceMs);
+    idle.motion.Presented(9, 6, now_ms, kInkMotionDebounceMs);
+    CHECK(idle.motion.phase == NavigationMotionPhase::kWaiting);
+
+    arm();
+    motion_result = ESP_FAIL;
+    on_motion = Frame;
+    WaitForEpdFrameOrIdleMaintenance(&idle);
+    CHECK(motions.size() == 1 && signature.empty() && g_refresh_pending);
+    CHECK(repaint_notices == 0 && !ConsumeInkMotionRepaint());
 }
 int main(){TestSleepPrepMailbox();TestDeadlines();TestNoUiPolling();TestActivityAndFrames();TestRetryAndSleep();TestInkMotion();
 @@BASELINE_TEST@@

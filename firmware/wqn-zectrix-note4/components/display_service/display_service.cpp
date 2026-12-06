@@ -1736,7 +1736,7 @@ esp_err_t EnsurePanelReadyForWrite(bool allow_hot_reuse)
     return ESP_OK;
 }
 
-esp_err_t SendFramebufferToPanel(bool partial, bool hot_update)
+esp_err_t SendFramebufferToPanel(bool partial, bool hot_update, bool (*may_continue)() = nullptr)
 {
     ESP_RETURN_ON_ERROR(EnsurePanelReadyForWrite(partial && hot_update), kTag, "prepare EPD panel for framebuffer write");
     ESP_RETURN_ON_FALSE(g_framebuffer != nullptr, ESP_ERR_INVALID_STATE, kTag, "EPD framebuffer not allocated");
@@ -1758,6 +1758,9 @@ esp_err_t SendFramebufferToPanel(bool partial, bool hot_update)
     uint8_t line[kEpdBytesPerRow * 2] = {};
     for (int y = 0; y < kEpdHeight; ++y) {
         const uint8_t* src = g_framebuffer + y * kEpdBytesPerRow;
+        // Until DRF the glass still shows the previous frame. A foreground
+        // write will replace the RAM payload of a cancelled decoration.
+        if (may_continue && (y % 32 == 0) && !may_continue()) return ESP_ERR_NOT_FINISHED;
         const uint8_t* previous = partial ? g_previous_framebuffer + y * kEpdBytesPerRow : nullptr;
         for (int xb = 0; xb < kEpdBytesPerRow; ++xb) {
             if (partial) {
@@ -1773,10 +1776,11 @@ esp_err_t SendFramebufferToPanel(bool partial, bool hot_update)
         }
     }
 
+    if (may_continue && !may_continue()) return ESP_ERR_NOT_FINISHED;
     return TriggerDisplayUpdate(partial, partial && ShouldKeepEpdPowered());
 }
 
-esp_err_t SendDirtyRectToPanel(const DirtyRect& rect, bool (*may_continue)() = nullptr)
+esp_err_t SendDirtyRectToPanel(const DirtyRect& rect)
 {
     const bool hot_ready = g_epd_rail_powered && g_epd_powered && g_hot_refresh_ok;
     ESP_RETURN_ON_ERROR(EnsurePanelReadyForWrite(hot_ready), kTag, "prepare EPD panel for local partial write");
@@ -1805,7 +1809,6 @@ esp_err_t SendDirtyRectToPanel(const DirtyRect& rect, bool (*may_continue)() = n
     // retries only bought stall time before the fallback full refresh.
     ESP_RETURN_ON_ERROR(WaitPanelStatusReady(1, kPanelStatusProbeTimeoutMs), kTag,
                         "EPD panel status not ready for local partial");
-    if (may_continue && !may_continue()) return ESP_ERR_NOT_FINISHED;
     ESP_RETURN_ON_ERROR(SetPartialWindow(aligned), kTag, "set EPD partial window");
     ESP_RETURN_ON_ERROR(SendCommand(0x10), kTag, "EPD partial DTM1 write");
     ESP_RETURN_ON_ERROR(WaitBusyTimeout(kPartialCommandBusyTimeoutMs), kTag, "wait EPD partial RAM command");
@@ -1825,7 +1828,6 @@ esp_err_t SendDirtyRectToPanel(const DirtyRect& rect, bool (*may_continue)() = n
         }
     }
 
-    if (may_continue && !may_continue()) return ESP_ERR_NOT_FINISHED;
     return TriggerDisplayUpdate(true, true);
 }
 
@@ -1835,30 +1837,35 @@ esp_err_t SendDirtyRectToPanel(const DirtyRect& rect, bool (*may_continue)() = n
 esp_err_t TryRefreshEpdInkMotion(int x, int y, int width, int height, bool moving,
                                bool (*may_continue)())
 {
-    // This opt-in experiment admits just a 24x24 logical icon. The normal
-    // full-frame-partial to local-window guard stays in RefreshEpdFull.
+    // Navigation uses a full-frame differential. Keep that addressing mode
+    // through both icon frames: following it with a small window wedged COM7.
     const bool synced = g_previous_framebuffer_synced && g_previous_framebuffer && g_framebuffer;
     const auto decline = [&](bool retryable = true) {
         if (synced) std::memcpy(g_framebuffer, g_previous_framebuffer, kEpdFramebufferSize);
         return moving || retryable ? ESP_ERR_NOT_FINISHED : ESP_ERR_INVALID_STATE;
     };
-    const unsigned updates = moving ? 2 : 1;  // Keep budget for the return frame.
+    // Reserve the return frame. Neither pulse should create an idle cleanup
+    // or consume the hard full-refresh threshold.
+    const unsigned updates = moving ? 2 : 1;
+    constexpr auto partial_limit = std::min(kIdleCleanupFramePartials, kMaxPartialRefreshesBeforeFull);
+    constexpr auto heavy_limit = std::min(kIdleCleanupHeavyPartials, kMaxHeavyPartialsBeforeFull);
     if (!synced || !g_epd_rail_powered || !g_epd_powered || !g_hot_refresh_ok ||
-        !g_epd_booster_on ||
-        g_partial_refreshes_since_full + updates > kMaxPartialRefreshesBeforeFull ||
-        g_heavy_partials_since_full >= kMaxHeavyPartialsBeforeFull ||
+        !g_epd_booster_on || !g_last_partial_was_full_frame ||
+        g_partial_refreshes_since_full + updates >= partial_limit ||
+        g_heavy_partials_since_full + updates >= heavy_limit ||
         width != 24 || height != 24 || x < 0 || y < 0 ||
         x > kEpdWidth - width || y > kEpdHeight - height) {
         return decline(false);
     }
-    if (PartialCooldownRemainingUs() != 0 || gpio_get_level(kEpdBusy) == 0 ||
-        !may_continue || !may_continue()) return decline();
+    if (gpio_get_level(kEpdBusy) == 0 || !may_continue || !may_continue()) return decline();
 
+    bool changed = false;
     for (int row = 0; row < kEpdHeight; ++row) {
         for (int bx = 0; bx < kEpdBytesPerRow; ++bx) {
             const int offset = row * kEpdBytesPerRow + bx;
             const uint8_t diff = g_framebuffer[offset] ^ g_previous_framebuffer[offset];
             if (diff == 0) continue;
+            changed = true;
             if (row < y || row >= y + height) return decline(false);
             for (int bit = 0; bit < 8; ++bit) {
                 const int px = bx * 8 + bit;
@@ -1867,14 +1874,10 @@ esp_err_t TryRefreshEpdInkMotion(int x, int y, int width, int height, bool movin
         }
     }
 
-    const auto dirty = FindDirtyRect(g_previous_framebuffer, g_framebuffer);
-    if (!dirty.valid) return moving ? ESP_ERR_NOT_FINISHED : ESP_OK;
-    const auto window = ClampDirtyRect(AlignDirtyRect(dirty));
-    ESP_LOGI(kTag, "ink motion window: phase=%s x=%d..%d y=%d..%d after_full_frame_partial=%d",
-             moving ? "motion" : "rest", window.x_start_byte * 8,
-             (window.x_end_byte + 1) * 8 - 1, window.y_start, window.y_end,
-             g_last_partial_was_full_frame);
-    const esp_err_t result = SendDirtyRectToPanel(window, may_continue);
+    if (!changed) return moving ? ESP_ERR_NOT_FINISHED : ESP_OK;
+    ESP_LOGI(kTag, "ink motion full-frame partial: phase=%s icon_x=%d icon_y=%d",
+             moving ? "motion" : "rest", x, y);
+    const esp_err_t result = SendFramebufferToPanel(true, true, may_continue);
     if (result == ESP_ERR_NOT_FINISHED) return decline();
     if (result != ESP_OK) {
         g_rtc_last_frame_crc_valid = false;
@@ -1883,7 +1886,7 @@ esp_err_t TryRefreshEpdInkMotion(int x, int y, int width, int height, bool movin
     }
     std::memcpy(g_previous_framebuffer, g_framebuffer, kEpdFramebufferSize);
     ++g_partial_refreshes_since_full;
-    g_last_partial_was_full_frame = false;
+    ++g_heavy_partials_since_full;  // Panel drives a full-frame differential.
     g_rtc_last_frame_crc_valid = !moving;
     if (!moving) {
         g_rtc_last_frame_crc = esp_crc32_le(~0U, g_framebuffer, kEpdFramebufferSize) ^ ~0U;

@@ -33,6 +33,7 @@ std::vector<uint8_t> commands, parameters;
 uint8_t command=0;
 size_t position=0, written_bytes=0;
 int refreshes=0;
+std::array<unsigned,4> transitions{};
 bool fail_window_command=false;
 int fail_window_data=-1;
 
@@ -59,7 +60,9 @@ int WriteBytes(const uint8_t* bytes,size_t size) {
         const size_t offset=position++ % (width*height);
         const int x=window.x0+offset%width, y=window.y0+offset/width;
         assert(x>=0 && x<kEpdWidth && y>=0 && y<kEpdHeight);
-        ram[y*kEpdWidth+x]=(bytes[i]>>shift)&1;
+        const auto transition = (bytes[i] >> shift) & 3;
+        ++transitions[transition];
+        ram[y*kEpdWidth+x]=transition & 1;
     }
     written_bytes+=size; return ESP_OK;
 }
@@ -89,10 +92,9 @@ bool g_rtc_last_frame_crc_valid = true;
 uint32_t g_rtc_last_frame_crc = 0;
 unsigned g_partial_refreshes_since_full = 0, g_heavy_partials_since_full = 0;
 constexpr unsigned kMaxPartialRefreshesBeforeFull = 240, kMaxHeavyPartialsBeforeFull = 10;
+constexpr unsigned kIdleCleanupFramePartials = 24, kIdleCleanupHeavyPartials = 6;
 constexpr int kEpdBusy = 8;
-int64_t remaining_cooldown = 0;
 int busy_level = 1;
-int64_t PartialCooldownRemainingUs() { return remaining_cooldown; }
 int gpio_get_level(int) { return busy_level; }
 uint32_t esp_crc32_le(uint32_t, const uint8_t*, size_t) { return 123; }
 void DropEpdHotState(bool rail, bool invalidate)
@@ -110,7 +112,7 @@ bool RamMatchesFrame() {
         if(ram[y*kEpdWidth+x] != ((current[y*kEpdBytesPerRow+x/8]>>(7-x%8))&1))return false;
     return true;
 }
-void ClearTrace() { commands.clear(); parameters.clear(); written_bytes=0; refreshes=0; }
+void ClearTrace() { commands.clear(); parameters.clear(); written_bytes=0; refreshes=0; transitions.fill(0); }
 
 void CheckInkMotion()
 {
@@ -120,21 +122,27 @@ void CheckInkMotion()
         return TryRefreshEpdInkMotion(344, 228, 24, 24, moving, may_continue);
     };
     current.fill(0xff);
+    // Exercise both directions of a white stroke moving over a black focus.
+    for (int y = 228; y < 252; ++y)
+        for (int bx = 43; bx <= 45; ++bx) current[y * 50 + bx] = 0;
+    current[229 * 50 + 43] = 0x80;
     previous = current;
-    ram.fill(1);
+    for (int y = 0; y < 300; ++y) for (int x = 0; x < 400; ++x)
+        ram[y * 400 + x] = (current[y * 50 + x / 8] >> (7 - x % 8)) & 1;
     const auto rest = current;
-    const auto draw = [&]() { current[229 * 50 + 43] = 0x7f; current[250 * 50 + 45] = 0xfd; };
+    const auto draw = [&]() { current[229 * 50 + 43] = 0; current[250 * 50 + 45] = 0x02; };
 
     ClearTrace();
     draw();
     CHECK(try_motion(true, cancel) == ESP_ERR_NOT_FINISHED);
     CHECK(current == rest && commands.empty());
 
-    remaining_cooldown = 1000;
+    // Do not start from a cold panel or a preceding clock window.
+    g_last_partial_was_full_frame = false;
     draw();
     CHECK(try_motion(true, allow) == ESP_ERR_NOT_FINISHED);
     CHECK(current == rest && commands.empty());
-    remaining_cooldown = 0;
+    g_last_partial_was_full_frame = true;
     busy_level = 0;
     draw();
     CHECK(try_motion(true, allow) == ESP_ERR_NOT_FINISHED);
@@ -146,18 +154,24 @@ void CheckInkMotion()
     CHECK(try_motion(true, allow) == ESP_ERR_NOT_FINISHED);
     CHECK(current == rest && commands.empty());
 
-    g_partial_refreshes_since_full = kMaxPartialRefreshesBeforeFull - 1;
+    g_partial_refreshes_since_full = kIdleCleanupFramePartials - 2;
     draw();
     CHECK(try_motion(true, allow) == ESP_ERR_NOT_FINISHED);
     CHECK(current == rest && commands.empty());
-    g_partial_refreshes_since_full = kMaxPartialRefreshesBeforeFull - 2;
+    g_partial_refreshes_since_full = kIdleCleanupFramePartials - 3;
+    g_heavy_partials_since_full = kIdleCleanupHeavyPartials - 2;
+    draw();
+    CHECK(try_motion(true, allow) == ESP_ERR_NOT_FINISHED);
+    CHECK(current == rest && commands.empty());
+    g_heavy_partials_since_full = kIdleCleanupHeavyPartials - 3;
 
-    g_last_partial_was_full_frame = true;
     draw();
     CHECK(try_motion(true, allow) == ESP_OK);
     CHECK(current == previous && RamMatchesFrame() && refreshes == 1);
-    CHECK(window.x0 == 336 && window.x1 == 375 && window.y0 == 224 && window.y1 == 255);
-    CHECK(written_bytes == 320 && !g_rtc_last_frame_crc_valid && !g_last_partial_was_full_frame);
+    CHECK(window.x0 == 0 && window.x1 == 399 && window.y0 == 0 && window.y1 == 299);
+    CHECK(written_bytes == 30000 && !g_rtc_last_frame_crc_valid && g_last_partial_was_full_frame);
+    CHECK(transitions[1] == 1 && transitions[2] == 1);  // black->white and white->black
+    CHECK(transitions[0] + transitions[3] == 400 * 300 - 2);
     const auto motion = current;
 
     ClearTrace();
@@ -167,15 +181,27 @@ void CheckInkMotion()
     current = rest;
     CHECK(try_motion(false, allow) == ESP_OK);
     CHECK(previous == rest && RamMatchesFrame() && refreshes == 1 && g_rtc_last_frame_crc_valid);
-    CHECK(g_partial_refreshes_since_full == kMaxPartialRefreshesBeforeFull);
+    CHECK(transitions[1] == 1 && transitions[2] == 1);
+    CHECK(g_partial_refreshes_since_full == kIdleCleanupFramePartials - 1);
+    CHECK(g_heavy_partials_since_full == kIdleCleanupHeavyPartials - 1);
+    CHECK(written_bytes == 30000 && window.x1 == 399 && window.y1 == 299 && g_last_partial_was_full_frame);
 
     // Input during RAM writes suppresses the subsequent waveform.
-    static int calls = 0;
-    g_partial_refreshes_since_full = 0;
-    ClearTrace();
-    draw();
-    CHECK(try_motion(true, []() {return ++calls < 3;}) == ESP_ERR_NOT_FINISHED);
-    CHECK(current == rest && previous == rest && refreshes == 0 && written_bytes == 320);
+    g_partial_refreshes_since_full = g_heavy_partials_since_full = 0;
+    for (const size_t cancel_at : {3200U, 30000U}) {
+        static size_t limit;
+        limit = cancel_at;
+        ClearTrace();
+        draw();
+        CHECK(try_motion(true, [] { return written_bytes < limit; }) == ESP_ERR_NOT_FINISHED);
+        CHECK(current == rest && previous == rest && refreshes == 0 && written_bytes == cancel_at);
+        CHECK(g_previous_framebuffer_synced && g_last_partial_was_full_frame);
+        // A subsequent foreground submission overwrites even a half-written RAM frame.
+        current[40 * 50] ^= 0xff;
+        CHECK(SendFramebufferToPanel(true, true) == ESP_OK && RamMatchesFrame());
+        current = rest;
+        CHECK(SendFramebufferToPanel(true, true) == ESP_OK && RamMatchesFrame());
+    }
 
     ClearTrace();
     draw();
