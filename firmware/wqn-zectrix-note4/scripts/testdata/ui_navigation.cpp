@@ -420,8 +420,8 @@ void CheckMotionDeadlines()
     CHECK(Click(nav, UiScreen::kHome, ButtonId::kDownPower, true) == NavigationAction::kRepaint);
     motion.Presented(nav.motion_focus_seq, nav.selected, 1000, 420);
     CHECK(motion.selected == 2 && !motion.Due(1419) && motion.Due(1420));
-    motion.Shown(1800, 180);
-    CHECK(!motion.Due(1979) && motion.Due(1980));
+    motion.Shown();
+    CHECK(motion.phase == NavigationMotionPhase::kVisible && motion.Due(1800));
     motion.Presented(nav.motion_focus_seq, nav.selected, 1890, 420);
     CHECK(motion.phase == NavigationMotionPhase::kIdle && !motion.Due(3000));
     motion.Presented(nav.motion_focus_seq, nav.selected, 3000, 420);

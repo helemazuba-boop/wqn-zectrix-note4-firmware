@@ -28,7 +28,8 @@ sdkconfig to exercise motion on a device. It is off by default. Opening the
 menu uses a static frame. After a changed focus is presented, the owner waits
 at least 420 ms. It skips motion when foreground refreshes, input, sleep
 preparation, an untrusted mono framebuffer, or panel conditions prevent a
-hot navigation refresh. A presented motion frame holds for at least 180 ms.
+hot navigation refresh. As soon as the motion waveform completes, the owner
+checks for foreground work and starts restoration with zero added hold time.
 A normal frame can restore the static icon and move focus in the same update.
 
 Motion and restoration continue the navigation frame's 400×300 differential
@@ -36,8 +37,10 @@ transfer. Only pixels inside the 24×24 icon may change. The controller stays
 in full-frame addressing throughout. New input can cancel the transfer before
 the waveform starts. A driver fault invalidates the panel baseline. A queued
 foreground frame handles recovery, or the UI requests a repaint when idle.
-Motion pauses for the rest of that navigation session. Both pulses count toward
-the full-frame partial budget and are skipped near the idle cleanup threshold.
+Motion pauses for the rest of that navigation session after a driver fault.
+Each settled focus can play once while the panel has room for both pulses
+within its hard partial-refresh limits. Crossing an idle cleanup threshold
+schedules maintenance at its normal deadline.
 Gray16 content stays static.
 
 On-device validation should compare the static and enabled builds during rapid

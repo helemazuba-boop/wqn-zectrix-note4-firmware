@@ -33,10 +33,10 @@ struct NavigationMotion {
         return phase != NavigationMotionPhase::kIdle && now_ms >= due_ms;
     }
 
-    void Shown(int64_t now_ms, int64_t hold_ms)
+    void Shown()
     {
         phase = NavigationMotionPhase::kVisible;
-        due_ms = now_ms + hold_ms;
+        due_ms = 0;  // Restore on the next idle owner pass, after checking foreground work.
     }
 };
 

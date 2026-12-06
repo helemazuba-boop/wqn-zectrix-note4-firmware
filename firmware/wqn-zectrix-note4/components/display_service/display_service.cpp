@@ -1844,17 +1844,20 @@ esp_err_t TryRefreshEpdInkMotion(int x, int y, int width, int height, bool movin
         if (synced) std::memcpy(g_framebuffer, g_previous_framebuffer, kEpdFramebufferSize);
         return moving || retryable ? ESP_ERR_NOT_FINISHED : ESP_ERR_INVALID_STATE;
     };
-    // Reserve the return frame. Neither pulse should create an idle cleanup
-    // or consume the hard full-refresh threshold.
-    const unsigned updates = moving ? 2 : 1;
-    constexpr auto partial_limit = std::min(kIdleCleanupFramePartials, kMaxPartialRefreshesBeforeFull);
-    constexpr auto heavy_limit = std::min(kIdleCleanupHeavyPartials, kMaxHeavyPartialsBeforeFull);
     if (!synced || !g_epd_rail_powered || !g_epd_powered || !g_hot_refresh_ok ||
         !g_epd_booster_on || !g_last_partial_was_full_frame ||
-        g_partial_refreshes_since_full + updates >= partial_limit ||
-        g_heavy_partials_since_full + updates >= heavy_limit ||
         width != 24 || height != 24 || x < 0 || y < 0 ||
         x > kEpdWidth - width || y > kEpdHeight - height) {
+        return decline(false);
+    }
+    // Reserve both pulses against the driver's hard limits. Idle cleanup can
+    // become due during navigation and runs later at its own deadline.
+    const unsigned updates = moving ? 2 : 1;
+    if (g_partial_refreshes_since_full + updates > kMaxPartialRefreshesBeforeFull ||
+        g_heavy_partials_since_full + updates > kMaxHeavyPartialsBeforeFull) {
+        ESP_LOGI(kTag, "ink motion budget exhausted: partial=%u heavy=%u needed=%u",
+                 static_cast<unsigned>(g_partial_refreshes_since_full),
+                 static_cast<unsigned>(g_heavy_partials_since_full), updates);
         return decline(false);
     }
     if (gpio_get_level(kEpdBusy) == 0 || !may_continue || !may_continue()) return decline();

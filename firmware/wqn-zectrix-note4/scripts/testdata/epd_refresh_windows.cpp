@@ -92,7 +92,6 @@ bool g_rtc_last_frame_crc_valid = true;
 uint32_t g_rtc_last_frame_crc = 0;
 unsigned g_partial_refreshes_since_full = 0, g_heavy_partials_since_full = 0;
 constexpr unsigned kMaxPartialRefreshesBeforeFull = 240, kMaxHeavyPartialsBeforeFull = 10;
-constexpr unsigned kIdleCleanupFramePartials = 24, kIdleCleanupHeavyPartials = 6;
 constexpr int kEpdBusy = 8;
 int busy_level = 1;
 int gpio_get_level(int) { return busy_level; }
@@ -154,16 +153,36 @@ void CheckInkMotion()
     CHECK(try_motion(true, allow) == ESP_ERR_NOT_FINISHED);
     CHECK(current == rest && commands.empty());
 
-    g_partial_refreshes_since_full = kIdleCleanupFramePartials - 2;
+    // COM7: opening the menu costs one differential. Each presented focus
+    // costs another, then its motion and rest each consume one actual pulse.
+    g_partial_refreshes_since_full = g_heavy_partials_since_full = 1;
+    for (const int x : {84, 136, 188}) {
+        ++g_partial_refreshes_since_full;
+        ++g_heavy_partials_since_full;
+        ClearTrace();
+        current[229 * 50 + x / 8] ^= 0x80 >> (x % 8);
+        CHECK(TryRefreshEpdInkMotion(x, 228, 24, 24, true, allow) == ESP_OK);
+        current = rest;
+        CHECK(TryRefreshEpdInkMotion(x, 228, 24, 24, false, allow) == ESP_OK);
+        CHECK(refreshes == 2 && previous == rest && RamMatchesFrame());
+    }
+    CHECK(g_heavy_partials_since_full == kMaxHeavyPartialsBeforeFull);
+    ClearTrace();
     draw();
     CHECK(try_motion(true, allow) == ESP_ERR_NOT_FINISHED);
     CHECK(current == rest && commands.empty());
-    g_partial_refreshes_since_full = kIdleCleanupFramePartials - 3;
-    g_heavy_partials_since_full = kIdleCleanupHeavyPartials - 2;
+
+    g_heavy_partials_since_full = 0;
+    g_partial_refreshes_since_full = kMaxPartialRefreshesBeforeFull - 1;
     draw();
     CHECK(try_motion(true, allow) == ESP_ERR_NOT_FINISHED);
     CHECK(current == rest && commands.empty());
-    g_heavy_partials_since_full = kIdleCleanupHeavyPartials - 3;
+    g_partial_refreshes_since_full = kMaxPartialRefreshesBeforeFull - 2;
+    g_heavy_partials_since_full = kMaxHeavyPartialsBeforeFull - 1;
+    draw();
+    CHECK(try_motion(true, allow) == ESP_ERR_NOT_FINISHED);
+    CHECK(current == rest && commands.empty());
+    g_heavy_partials_since_full = kMaxHeavyPartialsBeforeFull - 2;
 
     draw();
     CHECK(try_motion(true, allow) == ESP_OK);
@@ -182,8 +201,8 @@ void CheckInkMotion()
     CHECK(try_motion(false, allow) == ESP_OK);
     CHECK(previous == rest && RamMatchesFrame() && refreshes == 1 && g_rtc_last_frame_crc_valid);
     CHECK(transitions[1] == 1 && transitions[2] == 1);
-    CHECK(g_partial_refreshes_since_full == kIdleCleanupFramePartials - 1);
-    CHECK(g_heavy_partials_since_full == kIdleCleanupHeavyPartials - 1);
+    CHECK(g_partial_refreshes_since_full == kMaxPartialRefreshesBeforeFull);
+    CHECK(g_heavy_partials_since_full == kMaxHeavyPartialsBeforeFull);
     CHECK(written_bytes == 30000 && window.x1 == 399 && window.y1 == 299 && g_last_partial_was_full_frame);
 
     // Input during RAM writes suppresses the subsequent waveform.

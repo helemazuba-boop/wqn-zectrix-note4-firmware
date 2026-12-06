@@ -138,16 +138,17 @@ struct {
     Status status() const { return {}; }
 } g_display_recovery;
 std::vector<std::pair<int64_t, bool>> motions;
+uint8_t expected_motion_icon = 5;
 int motion_result = ESP_OK;
 int repaint_notices = 0;
 std::function<void()> on_motion;
 void NotifyUiTask() { ++repaint_notices; }
 int RefreshNavigationIcon(uint8_t selected, bool moving, bool (*may_continue)())
 {
-    CHECK(selected == 5 && may_continue() && live_leases == 1 && wdt_balance == 1);
+    CHECK(selected == expected_motion_icon && may_continue() && live_leases == 1 && wdt_balance == 1);
     motions.emplace_back(now_ms, moving);
     if (on_motion) on_motion();
-    now_ms += 30; // BUSY end is later than submission.
+    now_ms += 500; // COM7 measured 500 ms per full-frame differential.
     return motion_result;
 }
 @@SCHEDULER@@
@@ -165,7 +166,7 @@ void Reset(){
     off_result=cleanup_result=ESP_OK;cuts.clear();cleans.clear();events.clear();waits.clear();
     CHECK(live_leases==0&&wdt_balance==0&&lock_depth==0);
     lease_admissions=wdt_entries=0;
-    latest_input=0; input_idle=true; motions.clear(); motion_result=ESP_OK; repaint_notices=0; on_motion={};
+    latest_input=0; input_idle=true; motions.clear(); expected_motion_icon=5; motion_result=ESP_OK; repaint_notices=0; on_motion={};
     (void)ConsumeInkMotionRepaint();
 }
 void Frame(){g_refresh_pending=true;g_refresh_due_tick=xTaskGetTickCount();}
@@ -271,11 +272,22 @@ void TestInkMotion()
     };
 
     arm();
-    At(1200, Frame);
+    At(1600, Frame);
     WaitForEpdFrameOrIdleMaintenance(&idle);
     CHECK(motions.size() == 2);
     CHECK(motions[0].first == 520 && motions[0].second);
-    CHECK(motions[1].first == 730 && !motions[1].second);
+    CHECK(motions[1].first == 1020 && !motions[1].second);  // No hold after the waveform.
+    CHECK(idle.motion.phase == NavigationMotionPhase::kIdle);
+
+    // The next focus is presented in the same menu, without resetting the owner.
+    g_refresh_pending = false;
+    expected_motion_icon = 6;
+    idle.motion.Presented(++latest_input, expected_motion_icon, now_ms, kInkMotionDebounceMs);
+    At(3100, Frame);
+    WaitForEpdFrameOrIdleMaintenance(&idle);
+    CHECK(motions.size() == 4);
+    CHECK(motions[2].first == 2020 && motions[2].second);
+    CHECK(motions[3].first == 2520 && !motions[3].second);
     CHECK(idle.motion.phase == NavigationMotionPhase::kIdle);
 
     arm();
@@ -286,16 +298,16 @@ void TestInkMotion()
     CHECK(idle.motion.phase == NavigationMotionPhase::kIdle);
 
     arm();
-    At(650, Frame); // A normal frame takes the place of restoration.
+    on_motion = Frame; // A foreground frame arrives while the waveform is running.
     WaitForEpdFrameOrIdleMaintenance(&idle);
-    CHECK(motions.size() == 1 && motions[0].second && now_ms == 650);
+    CHECK(motions.size() == 1 && motions[0].second && now_ms == 1020);
     CHECK(idle.motion.phase == NavigationMotionPhase::kVisible);
     idle.motion.Presented(0, 0, now_ms, kInkMotionDebounceMs);
     CHECK(idle.motion.phase == NavigationMotionPhase::kIdle);
 
     arm();
     motion_result = ESP_FAIL;
-    At(800, Frame);
+    At(1600, Frame);
     WaitForEpdFrameOrIdleMaintenance(&idle);
     CHECK(motions.size() == 1 && signature.empty() && repaint_notices == 1);
     CHECK(ConsumeInkMotionRepaint() && !ConsumeInkMotionRepaint());

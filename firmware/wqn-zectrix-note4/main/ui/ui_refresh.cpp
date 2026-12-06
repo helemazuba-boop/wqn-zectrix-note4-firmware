@@ -1421,7 +1421,6 @@ void RunIdleMaintenanceIfStillValid(uint32_t armed_generation)
 #if CONFIG_WQN_INK_MOTION_ENABLE
 // Full-frame navigation differentials do not use the local-window cooldown.
 constexpr int64_t kInkMotionDebounceMs = 420;
-constexpr int64_t kInkMotionHoldMs = 180;
 constexpr int64_t kInkMotionRestoreRetryMs = 50;
 uint32_t g_ink_motion_input_seq = 0;  // EPD owner only.
 std::atomic<bool> g_ink_motion_repaint{false};
@@ -1476,7 +1475,7 @@ void RunInkMotionIfDue(NavigationMotion* motion, std::string* displayed_signatur
              esp_err_to_name(ret),
              static_cast<long long>(esp_timer_get_time() / 1000 - now_ms));
     if (ret == ESP_OK && moving) {
-        motion->Shown((esp_timer_get_time() + 999) / 1000, kInkMotionHoldMs);
+        motion->Shown();
         return;
     }
     if (ret == ESP_ERR_NOT_FINISHED && !moving) {
