@@ -41,6 +41,9 @@ constexpr UiScreen AdjacentNavigationPage(UiScreen screen, int direction)
 // page boundaries. Only visible/selected contribute pixels to the frame.
 struct NavigationState {
     bool visible = false;
+    // After a confirmed Word exit, selected owns the destination until the
+    // save completes or the user opens the menu again.
+    bool word_exit_pending = false;
     uint8_t selected = 0;
     uint32_t motion_focus_seq = 0;
     uint8_t held_mask = 0;

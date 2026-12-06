@@ -1469,6 +1469,22 @@ static RefreshSchedule FinishScreenNavigation(wqn::UiState* state, wqn::UiScreen
     return RefreshSchedule::kNone;
 }
 
+RefreshSchedule FinishWordNavigationAfterSave(wqn::UiState* state, esp_err_t result)
+{
+    auto& navigation = state->navigation;
+    if (!navigation.word_exit_pending) return RefreshSchedule::kNone;
+    const bool leave = result == ESP_OK && state->screen == wqn::UiScreen::kWord &&
+        !wqn::IsProvisioningActive();
+    if (leave && !wqn::NavigateUiToScreen(state, wqn::kNavigationPages[navigation.selected].screen)) {
+        // A durable prefix may still have a buffered or just-prepared tail.
+        // NavigateUiToScreen requests its flush and preserves the Word session.
+        return RefreshSchedule::kNone;
+    }
+    navigation.word_exit_pending = false;
+    navigation.blocked_mask |= navigation.held_mask;
+    return leave ? FinishScreenNavigation(state, wqn::UiScreen::kWord) : RefreshSchedule::kNone;
+}
+
 static bool CanOpenNavigation(const wqn::UiState& state)
 {
     if (wqn::IsProvisioningActive()) return false;
@@ -1517,7 +1533,12 @@ RefreshSchedule ApplyButtonEvent(
         &state->navigation, state->screen, event, event_time_ms, CanOpenNavigation(*state));
     if (navigation == wqn::NavigationAction::kConfirm) {
         const wqn::UiScreen previous = state->screen;
-        wqn::NavigateUiToScreen(state, wqn::kNavigationPages[state->navigation.selected].screen);
+        if (!wqn::NavigateUiToScreen(state, wqn::kNavigationPages[state->navigation.selected].screen)) {
+            if (previous == wqn::UiScreen::kWord) {
+                state->navigation.word_exit_pending = true;
+            }
+            return RefreshSchedule::kNavigation;
+        }
         const RefreshSchedule entered = FinishScreenNavigation(state, previous);
         return entered == RefreshSchedule::kNone ? RefreshSchedule::kNavigation : entered;
     }

@@ -12,6 +12,7 @@
 namespace device_ui_internal {
 
 enum class RefreshSchedule;
+struct PersistResultReceipt;
 struct TodoCloudResult;
 struct WordCloudResult;
 struct NoteCloudResult;
@@ -159,7 +160,7 @@ public:
         uint32_t operation_id,
         wqn::DurableWordObservation* observation,
         wqn::PersistedWordSession* advanced_session);
-    UiUpdate DispatchWordObservationPersistResult(esp_err_t result, uint32_t operation_id);
+    UiUpdate DispatchWordObservationPersistResult(const PersistResultReceipt& receipt);
     UiUpdate DispatchWordObservationBuffered(const std::string& request_id,
         const std::string& occurred_at, int64_t now_ms);
     bool TakeWordSessionCursorEffect(uint32_t operation_id,

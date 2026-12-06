@@ -1122,13 +1122,9 @@ void TrackHeldCloudResult(device_ui_internal::CloudDomain domain, bool gated)
                     device_ui_internal::PersistKind::kWordObservation,
                     &word_persist)) {
                 const device_ui_internal::UiUpdate persist_update =
-                    ui_runtime.DispatchWordObservationPersistResult(
-                        word_persist.result, word_persist.operation_id);
+                    ui_runtime.DispatchWordObservationPersistResult(word_persist);
                 refresh_schedule =
                     StrongerSchedule(refresh_schedule, persist_update.refresh);
-                device_ui_internal::AckPersistResult(
-                    device_ui_internal::PersistKind::kWordObservation,
-                    word_persist.generation, word_persist.operation_id);
             }
         }
 

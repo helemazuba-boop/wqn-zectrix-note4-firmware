@@ -593,6 +593,7 @@ bool TimeAppStructureChanged(const wqn::TimeAppState& before, const wqn::TimeApp
 bool ScreenShowsStatusBar(const wqn::UiState& state);
 bool ScreenUsesClockMinute(const wqn::UiState& state);
 
+RefreshSchedule FinishWordNavigationAfterSave(wqn::UiState* state, esp_err_t result);
 RefreshSchedule ApplyButtonEvent(
     const wqn::ButtonEvent& event,
     int64_t event_time_ms,

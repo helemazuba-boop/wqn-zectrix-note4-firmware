@@ -431,7 +431,7 @@ bool NavigateUiToScreen(UiState* state, UiScreen target)
          HasBufferedWordObservations(state->word_app))) {
         state->word_app.session.batch_flush_requested = true;
         state->word_app.session.batch_retry_after_ms = 0;
-        state->word_app.message = "正在保存，请稍后离开";
+        state->word_app.message = "正在保存作答";
         return false;
     }
     if (state->screen == UiScreen::kNote &&

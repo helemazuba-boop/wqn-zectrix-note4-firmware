@@ -38,8 +38,9 @@ NavigationAction ReduceNavigationInput(
     if (!state->visible) {
         const size_t current = NavigationPageIndex(screen);
         if (!can_open || !page_key || !long_press || current == kNavigationPages.size()) {
-            return NavigationAction::kPass;
+            return state->word_exit_pending ? NavigationAction::kConsumed : NavigationAction::kPass;
         }
+        state->word_exit_pending = false;
         state->visible = true;
         state->selected = static_cast<uint8_t>(current);
         state->motion_focus_seq = 0;
