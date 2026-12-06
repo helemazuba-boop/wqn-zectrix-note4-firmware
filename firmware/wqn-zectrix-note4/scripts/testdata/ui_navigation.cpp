@@ -473,6 +473,16 @@ void CheckComposition() {
             }
         }
         CHECK(changed > 0 && inside_icon);
+        if (kNavigationPages[candidate].screen == UiScreen::kNote) {
+            // The raised tip must add visible paper above the old silhouette.
+            // A fold drawn only inside the diagonal looked like an erased corner.
+            int raised_tip = 0;
+            for (int px = 14; px < 22; ++px) {
+                const auto offset = (kNavigationIconY + 1) * 400 + x + 12 + px;
+                if (rest[offset] && !pixels[offset]) ++raised_tip;
+            }
+            CHECK(raised_tip >= 3);
+        }
         CHECK(RefreshNavigationIcon(candidate, false, allow) == ESP_OK);
         CHECK(pixels == rest);
     }

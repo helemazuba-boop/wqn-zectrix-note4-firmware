@@ -1,7 +1,8 @@
 # WQN Ink Motion navigation icons
 
-Each of the seven navigation items has a static SVG and a motion SVG from
-WQN Ink Motion v0.1. Both are 24×24. The generator packs alpha coverage into
+Each of the seven navigation items has a static SVG and a motion SVG based on
+WQN Ink Motion v0.1. The raised note fold extends above the paper outline so
+it remains visible in the reversed 1bpp selection. Both are 24×24. The generator packs alpha coverage into
 MSB-first 1bpp masks. A set bit takes the caller's ink color. All 14 masks
 occupy 1008 bytes before descriptors and alignment. The static build uses only
 the rest masks.
