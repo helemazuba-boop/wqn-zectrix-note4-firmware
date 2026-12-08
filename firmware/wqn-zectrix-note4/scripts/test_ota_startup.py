@@ -49,6 +49,7 @@ def main():
         replace('    ESP_ERROR_CHECK(confirmation_lease ? ESP_OK : ESP_ERR_INVALID_STATE);', '')
 
     sync = (root/'main/services/sync_service.cpp').read_text()
+    storage = (root/'main/storage.cpp').read_text()
     fixture = (root/'scripts/testdata/sync_boot_recovery.cpp').read_text()
     fixture = fixture[:fixture.index('int main() {')]
     preamble, tests = (root/'scripts/testdata/ota_startup.cpp').read_text().split('@@TESTS@@')
@@ -74,6 +75,7 @@ def main():
     parts = {
         '@@RECOVERY@@': section(boot, '[[noreturn]] void EnterStorageRecoveryMode(', '\n}  // namespace'),
         '@@APP_MAIN@@': boot[boot.index('extern "C" void app_main(void)'):],
+        '@@INIT_STORAGE@@': section(storage, 'esp_err_t InitStorage()', '\nbool ReadStorageCapacitySnapshot('),
         '@@PREPARE@@': section(sync, 'esp_err_t PrepareSyncServiceAtBoot()', '\n#if CONFIG_WQN_WIFI_STA_ENABLE\n\nbool EvaluateSyncWorkAtBoot()'),
         '@@START_SYNC@@': section(sync, 'esp_err_t StartSyncService()', '\n#endif  // CONFIG_WQN_WIFI_STA_ENABLE'),
     }

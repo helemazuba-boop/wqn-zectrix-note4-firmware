@@ -16,7 +16,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='wqn-preservation-boot-') as temp:
         directory = Path(temp)
         headers = {
-            'esp_err.h': ERRORS+'\nconstexpr int ESP_ERR_INVALID_RESPONSE=264;\n',
+            'esp_err.h': ERRORS,
             'esp_system.h': '#pragma once\nenum esp_reset_reason_t {ESP_RST_SW=3, ESP_RST_DEEPSLEEP=5};\nesp_reset_reason_t esp_reset_reason();\n',
             'esp_timer.h': '#pragma once\n#include <cstdint>\nint64_t esp_timer_get_time();\n',
             'board_zectrix_note4.h': '#pragma once\nnamespace wqn { int ReadNote4BootPageUpLevel(); }\n',

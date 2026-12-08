@@ -320,8 +320,11 @@ def main():
                 'skip-replay':("context.verify(*values, expected_manifest_sha256=spec['context_manifest_sha256'], sensitive_confirmed=True)",'None'),
                 'ignore-source-binding':("if facts['binding']['forensics'].get('word') != self.source_pin:",'if False:'),
                 'drop-false':("overlay_present=True, paused=cursor['paused'], pause_source='nvs'","overlay_present=bool(cursor['paused']), paused=cursor['paused'], pause_source='nvs'"),
-                'drop-verify-context':('generate(api, source, source_pin, evidence, evidence_pin, plan_dir, plan_pin, rebuilt,\n            nvs_inputs=nvs_inputs, nvs_inputs_pin=nvs_inputs_pin, sensitive_confirmed=sensitive_confirmed)',
-                    'generate(api, source, source_pin, evidence, evidence_pin, plan_dir, plan_pin, rebuilt)'),
+                'drop-verify-context':('generate(api, source, source_pin, evidence, evidence_pin, plan_dir, plan_pin, rebuilt,\n'
+                    '            nvs_inputs=nvs_inputs, nvs_inputs_pin=nvs_inputs_pin, sensitive_confirmed=sensitive_confirmed,\n'
+                    '            rebuild_damaged=rebuild_damaged)',
+                    'generate(api, source, source_pin, evidence, evidence_pin, plan_dir, plan_pin, rebuilt,\n'
+                    '            rebuild_damaged=rebuild_damaged)'),
                 'ignore-output-boundary':('if output is not None and any(', 'if False and any('),
             }[args.mutation]
             if source.count(old)!=1:raise RuntimeError('NVS plan mutation drift')

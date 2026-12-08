@@ -21,7 +21,11 @@ bool HashFault(){
 }
 bool JournalCancel(void*){
  if(!mutated){mutated=true;
-  if(fault=="journal-mutate-request"){jr.domain=static_cast<Domain>(0);jr.role=CopyRole::kBackup;jr.expected_bytes=0;jr.expected_sha256={};}
+  if(fault=="journal-mutate-request"){
+   // Keep the injected role in the supported domain so the negative
+   // control fails via source admission assertions under UBSan.
+   jr.role=CopyRole::kBackup;jr.expected_bytes=0;jr.expected_sha256={};
+  }
   if(fault=="journal-mutate-budget")budget.deadline_us=1;
  }
  if(fault=="journal-reentry")JournalReenter();
