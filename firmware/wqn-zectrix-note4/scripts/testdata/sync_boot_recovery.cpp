@@ -6,6 +6,7 @@
 #include <vector>
 #include <string>
 #include "runtime/fault_diagnostics.h"
+#include "power/night_sleep.h"
 
 #define CONFIG_WQN_RTC_TIMEKEEP_ENABLE 0
 #define CONFIG_PM_ENABLE 0
@@ -84,6 +85,8 @@ int64_t esp_timer_get_time() { return 1000; }
 int ConfirmRunningApp(bool) { calls.push_back("confirm-app"); return ESP_OK; }
 
 namespace wqn {
+esp_err_t LoadNightSleepSettings(NightSleepSettings*) { calls.push_back("night-sleep-load"); return ESP_OK; }
+void SetNightSleepSettings(NightSleepSettings) { calls.push_back("night-sleep-apply"); }
 constexpr int kNote4I2cPort = 0, kNote4I2cSda = 47, kNote4I2cScl = 48, kNote4I2cClockHz = 100000;
 esp_err_t InitZectrixNote4SafePins() { return ESP_OK; }
 esp_err_t InitPowerHardware(int, int, int, int) { return ESP_OK; }
@@ -160,6 +163,7 @@ uint8_t ProbeRecoveryJournalBootHoldOnOwner(const RecoverySessionSourceBudget& b
 }
 }
 namespace power {
+void CompleteNightWake(bool) { calls.push_back("night-wake-complete"); }
 void CaptureWakeContext() {}
 namespace timekeep { void SeedSystemTimeFromBuildTimeIfNeeded() {} }
 }
