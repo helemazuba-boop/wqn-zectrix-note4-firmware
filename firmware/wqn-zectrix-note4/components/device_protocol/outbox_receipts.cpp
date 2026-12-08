@@ -1,0 +1,157 @@
+#include "device_protocol/outbox_receipts.h"
+#include "device_protocol/json_wire_lexemes.h"
+#include "device_protocol/receipt_values.h"
+
+#include <cmath>
+#include <cstring>
+#include <initializer_list>
+#include <memory>
+#include "cJSON.h"
+#include "device_protocol/json_build_helpers.h"
+#include "device_protocol/json_depth_guard.h"
+#include "device_protocol/json_syntax_probe.h"
+#include "device_protocol/v3.h"
+
+namespace wqn::protocol::outbox {
+namespace {
+using JsonOwner = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
+using values::Uuid;
+using values::SameUuid;
+using values::Timestamp;
+bool UrlId(std::string_view value) { return values::RequestId(value); }
+
+
+bool OneOf(std::string_view value, std::initializer_list<std::string_view> choices)
+{
+    for (auto choice : choices) if (value == choice) return true;
+    return false;
+}
+bool Mode(std::string_view domain, std::string_view mode)
+{
+    return domain == "word"
+        ? OneOf(mode, {"sequential", "random", "dictionary", "review", "intake", "shuffle", "mistakes"})
+        : domain == "note" && OneOf(mode, {"sequential", "recent"});
+}
+bool Keys(cJSON* object, std::initializer_list<const char*> names)
+{
+    if (!cJSON_IsObject(object) || static_cast<size_t>(cJSON_GetArraySize(object)) != names.size()) return false;
+    for (const char* name : names) if (cJSON_GetObjectItemCaseSensitive(object, name) == nullptr) return false;
+    return true; // Exact count + each required name also rejects duplicate names.
+}
+cJSON* Field(cJSON* object, const char* name) { return cJSON_GetObjectItemCaseSensitive(object, name); }
+std::string_view Text(cJSON* object, const char* name)
+{
+    cJSON* field = Field(object, name);
+    return cJSON_IsString(field) && field->valuestring != nullptr ? std::string_view(field->valuestring) : std::string_view{};
+}
+bool Counter(cJSON* object, const char* name)
+{
+    cJSON* value = Field(object, name);
+    return cJSON_IsNumber(value) && std::isfinite(value->valuedouble) && value->valuedouble >= 0 &&
+        value->valuedouble <= static_cast<double>(v3::kMaxSafeJsonInteger) &&
+        std::floor(value->valuedouble) == value->valuedouble;
+}
+
+bool AddText(cJSON* root, const char* name, std::string_view text)
+{
+    // Every caller has validated a bounded string. Make a NUL-terminated
+    // stack copy instead of depending on the caller's view termination.
+    if (text.size() > 64) return false;
+    char buffer[65] = {};
+    std::memcpy(buffer, text.data(), text.size());
+    return cJSON_AddStringToObject(root, name, buffer) != nullptr;
+}
+// cJSON intentionally accepts several non-JSON lexical forms. Network
+// evidence uses strict JSON; durable historical decoders keep their existing
+// permissive/OOM preservation policy. The parser still checks all structure.
+bool StrictWireLexemes(std::string_view text) { return StrictJsonLexemes(text); }
+}
+
+esp_err_t ValidateReceiptQuery(const ReceiptQuery& q)
+{
+    if (!Uuid(q.user_id) || !Uuid(q.device_id) || !Uuid(q.session_id) ||
+        !Mode(q.domain, q.mode) || q.count == 0 || q.count > kMaxReceiptIds) return ESP_ERR_INVALID_ARG;
+    for (size_t i = 0; i < q.count; ++i) {
+        if (!UrlId(q.request_ids[i])) return ESP_ERR_INVALID_ARG;
+        for (size_t j = 0; j < i; ++j) if (q.request_ids[i] == q.request_ids[j]) return ESP_ERR_INVALID_ARG;
+    }
+    return ESP_OK;
+}
+
+esp_err_t BuildReceiptRequest(const ReceiptQuery& q, const ReceiptMetadata& meta, char** body, size_t* bytes)
+{
+    if (body == nullptr || bytes == nullptr) return ESP_ERR_INVALID_ARG;
+    *body = nullptr; *bytes = 0;
+    if (ValidateReceiptQuery(q) != ESP_OK || !UrlId(meta.request_id) || !UrlId(meta.boot_id) ||
+        meta.firmware_version.empty() || meta.firmware_version.size() > 64 ||
+        meta.firmware_version.find('\0') != std::string_view::npos) return ESP_ERR_INVALID_ARG;
+    JsonOwner root(cJSON_CreateObject(), cJSON_Delete);
+    if (!root || !AddText(root.get(), "request_id", meta.request_id) ||
+        !AddText(root.get(), "boot_id", meta.boot_id) || !AddText(root.get(), "firmware_version", meta.firmware_version) ||
+        !AddText(root.get(), "contract", kReceiptContract) || !AddText(root.get(), "domain", q.domain) ||
+        !AddText(root.get(), "session_id", q.session_id)) return ESP_ERR_NO_MEM;
+    cJSON* caps = cJSON_AddArrayToObject(root.get(), "capabilities");
+    cJSON* ids = cJSON_AddArrayToObject(root.get(), "request_ids");
+    if (caps == nullptr || ids == nullptr || !AppendJsonString(caps, "outbox.receipts.v1")) return ESP_ERR_NO_MEM;
+    for (size_t i = 0; i < q.count; ++i) {
+        char id[65] = {};
+        std::memcpy(id, q.request_ids[i].data(), q.request_ids[i].size());
+        if (!AppendJsonString(ids, id)) return ESP_ERR_NO_MEM;
+    }
+    char* printed = cJSON_PrintUnformatted(root.get());
+    if (printed == nullptr) return ESP_ERR_NO_MEM;
+    size_t length = std::strlen(printed);
+    if (length > kMaxReceiptRequestBytes) { cJSON_free(printed); return ESP_ERR_INVALID_SIZE; }
+    *body = printed; *bytes = length;
+    return ESP_OK;
+}
+
+esp_err_t ValidateReceiptResponse(const ReceiptQuery& q, std::string_view expected, const char* body, size_t bytes)
+{
+    if (ValidateReceiptQuery(q) != ESP_OK || !UrlId(expected)) return ESP_ERR_INVALID_ARG;
+    if (body == nullptr || bytes == 0 || bytes > kMaxReceiptResponseBytes) return ESP_ERR_INVALID_SIZE;
+    if (!JsonInputWithinLimits(body, bytes, 8) || !StrictWireLexemes(std::string_view(body,bytes))) return ESP_ERR_INVALID_RESPONSE;
+    const char* end = nullptr;
+    JsonOwner root(cJSON_ParseWithLengthOpts(body, bytes, &end, false), cJSON_Delete);
+    if (!root) return JsonSyntaxProbe(std::string_view(body, bytes)).Complete() ? ESP_ERR_NO_MEM : ESP_ERR_INVALID_RESPONSE;
+    while (end < body+bytes && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) ++end;
+    if (end != body+bytes || !Keys(root.get(), {"ok","request_id","server_time_ms","data"}) ||
+        !cJSON_IsTrue(Field(root.get(), "ok")) || Text(root.get(), "request_id") != expected ||
+        !Counter(root.get(), "server_time_ms")) return ESP_ERR_INVALID_RESPONSE;
+    cJSON* data = Field(root.get(), "data");
+    if (!Keys(data, {"contract","read_at","actor","session","receipts","repair_authorized"}) ||
+        Text(data,"contract") != kReceiptContract || !Timestamp(Text(data,"read_at")) ||
+        !cJSON_IsFalse(Field(data,"repair_authorized"))) return ESP_ERR_INVALID_RESPONSE;
+    cJSON* actor = Field(data,"actor");
+    cJSON* session = Field(data,"session");
+    if (!Keys(actor,{"user_id","device_id"}) || !SameUuid(Text(actor,"user_id"),q.user_id) ||
+        !SameUuid(Text(actor,"device_id"),q.device_id) ||
+        !Keys(session,{"session_id","domain","mode","status","next_sequence","expires_at"}) ||
+        !SameUuid(Text(session,"session_id"),q.session_id) || Text(session,"domain") != q.domain ||
+        Text(session,"mode") != q.mode || !OneOf(Text(session,"status"),{"active","paused","completed","abandoned"}) ||
+        !Counter(session,"next_sequence") || !Timestamp(Text(session,"expires_at"))) return ESP_ERR_INVALID_RESPONSE;
+    cJSON* receipts = Field(data,"receipts");
+    if (!cJSON_IsArray(receipts) || static_cast<size_t>(cJSON_GetArraySize(receipts)) != q.count) return ESP_ERR_INVALID_RESPONSE;
+    for (size_t i = 0; i < q.count; ++i) {
+        cJSON* receipt = cJSON_GetArrayItem(receipts, static_cast<int>(i));
+        if (!Keys(receipt,{"request_id","state","observation"}) || Text(receipt,"request_id") != q.request_ids[i])
+            return ESP_ERR_INVALID_RESPONSE;
+        const auto state = Text(receipt,"state");
+        cJSON* obs = Field(receipt,"observation");
+        if (state == "not_found" || state == "conflict") {
+            if (!cJSON_IsNull(obs)) return ESP_ERR_INVALID_RESPONSE;
+            continue;
+        }
+        if (state != "found" ||
+            !Keys(obs,{"observation_id","request_id","session_id","sequence","item_id","action","mode","occurred_at","created_at"}) ||
+            !Uuid(Text(obs,"observation_id")) || !Uuid(Text(obs,"item_id")) ||
+            Text(obs,"request_id") != q.request_ids[i] || !SameUuid(Text(obs,"session_id"),q.session_id) ||
+            Text(obs,"mode") != q.mode || !Counter(obs,"sequence") ||
+            !Timestamp(Text(obs,"occurred_at")) || !Timestamp(Text(obs,"created_at"))) return ESP_ERR_INVALID_RESPONSE;
+        const auto action = Text(obs,"action");
+        if (!(q.domain == "word" ? OneOf(action,{"shown","revealed","known","unknown","skipped","looked_up"}) :
+                OneOf(action,{"opened","read_completed","skipped","session_paused"}))) return ESP_ERR_INVALID_RESPONSE;
+    }
+    return ESP_OK;
+}
+}  // namespace wqn::protocol::outbox

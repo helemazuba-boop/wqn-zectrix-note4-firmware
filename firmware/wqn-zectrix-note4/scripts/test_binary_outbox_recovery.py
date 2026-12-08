@@ -14,6 +14,7 @@ ERR = '''#pragma once
 using esp_err_t = int;
 constexpr int ESP_OK=0, ESP_FAIL=-1, ESP_ERR_NO_MEM=257, ESP_ERR_INVALID_ARG=258;
 constexpr int ESP_ERR_INVALID_STATE=259, ESP_ERR_INVALID_SIZE=260, ESP_ERR_NOT_FOUND=261;
+constexpr int ESP_ERR_NOT_SUPPORTED=262;
 constexpr int ESP_ERR_INVALID_RESPONSE=264, ESP_ERR_INVALID_CRC=265;
 '''
 HEAP = '''#pragma once
@@ -25,6 +26,9 @@ inline void heap_caps_free(void* p) { std::free(p); }
 
 
 def main():
+    # Forensics imports ERR/HEAP above; delay this helper import until module
+    # initialization has finished to avoid a circular import.
+    from test_outbox_forensics import function
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--domain', choices=('word', 'note'))
@@ -66,7 +70,7 @@ def main():
                           '\n// Every public operation below' if word else '\n// Parsed journal cached')
         validation = section(body, 'bool ValidMode(', '\nbool ValidPurpose(' if word else '\nbool ValidOrdering(')
         if not word:
-            validation += '\n' + section(body, 'bool ValidAction(', '\nbool EncodeSession(')
+            validation += '\n' + function(body, 'bool ValidAction(')
         io = section(body, 'uint32_t RecordCrc(', '\nconstexpr size_t kOutboxMaxRecords =' if word else '\n// Bounded rolling forensic journal')
         if word:
             io += '\n' + section(body, 'constexpr size_t kOutboxMaxRecords =', '\n// The rejected journal is forensic data')

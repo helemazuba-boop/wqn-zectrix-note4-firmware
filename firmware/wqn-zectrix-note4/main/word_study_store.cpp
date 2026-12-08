@@ -1,10 +1,18 @@
 #include "word_study_store.h"
+#include "runtime/bounded_word_session.h"
+#include "runtime/bounded_word_descriptor.h"
+#include "device_protocol/receipt_values.h"
+#include <new>
+#include "word_local_session.h"
 
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
+#include <iterator>
+#include <new>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -201,6 +209,32 @@ bool AppendString(std::vector<uint8_t>* output, const std::string& value, size_t
     return output->size() <= kMaxSessionPayloadBytes;
 }
 
+
+template<class T>
+void AppendScalar(wqn::storage_codec::Comparator* output, T value)
+{
+    output->Append(&value, sizeof(value));
+}
+template<class Text>
+bool AppendString(wqn::storage_codec::Comparator* output, const Text& value, size_t maximum)
+{
+    const std::string_view text = wqn::storage_codec::View(value);
+    if (output == nullptr || text.size() > maximum || text.size() > UINT16_MAX) return false;
+    AppendScalar<uint16_t>(output, static_cast<uint16_t>(text.size()));
+    output->Append(text.data(), text.size());
+    return output->size() <= kMaxSessionPayloadBytes;
+}
+// Only the recovery comparator needs fixed text; normal vector encoding keeps
+// its established std::string conversion and allocation policy.
+template<size_t N>
+bool CopySessionText(char* output, size_t output_size, const wqn::storage_codec::Text<N>& value)
+{
+    if (output == nullptr || output_size == 0 || value.size() >= output_size) return false;
+    std::memset(output, 0, output_size);
+    std::memcpy(output, value.data(), value.size());
+    return true;
+}
+
 class PayloadReader {
 public:
     PayloadReader(const uint8_t* bytes, size_t size) : bytes_(bytes), size_(size) {}
@@ -222,6 +256,16 @@ public:
             return false;
         }
         value->assign(reinterpret_cast<const char*>(bytes_ + offset_), length);
+        offset_ += length;
+        return true;
+    }
+
+    template<size_t N>
+    bool String(wqn::storage_codec::Text<N>* value, size_t maximum)
+    {
+        uint16_t length = 0;
+        if (value == nullptr || !Scalar(&length) || length > maximum ||
+            offset_ + length > size_ || !value->assign(reinterpret_cast<const char*>(bytes_ + offset_), length)) return false;
         offset_ += length;
         return true;
     }
@@ -250,9 +294,119 @@ bool ValidOrdering(uint8_t value)
         static_cast<uint8_t>(wqn::protocol::word_study_v1::Ordering::kMistakeWordsV1);
 }
 
-bool EncodeSession(
-    const wqn::PersistedWordSession& session,
-    std::vector<uint8_t>* payload)
+template <typename Session>
+bool DecodeSessionPayloadInto(
+    const uint8_t* bytes, size_t size,
+    Session* session)
+{
+    using namespace wqn::protocol::word_study_v1;
+    if (session == nullptr) return false;
+    if (bytes == nullptr) return false;
+    PayloadReader reader(bytes, size);
+    uint8_t active = 0;
+    uint8_t paused = 0;
+    uint8_t phase = 0;
+    uint8_t mode = 0;
+    uint8_t purpose = 0;
+    uint8_t ordering = 0;
+    uint8_t include_mastered = 0;
+    uint8_t has_more = 0;
+    uint32_t optional_count = 0;
+    Session& parsed = *session;
+    if (!reader.Scalar(&active) || !reader.Scalar(&paused) ||
+        !reader.Scalar(&phase) || !reader.Scalar(&mode) ||
+        !reader.Scalar(&purpose) || !reader.Scalar(&ordering) ||
+        !reader.Scalar(&include_mastered) || !reader.Scalar(&has_more) ||
+        !reader.Scalar(&parsed.position) ||
+        !reader.Scalar(&parsed.start_index) ||
+        !reader.Scalar(&optional_count) ||
+        !reader.Scalar(&parsed.remote.next_sequence) ||
+        !reader.Scalar(&parsed.deck_scope_generation) ||
+        !reader.String(&parsed.remote.session_id, 36) ||
+        !reader.String(&parsed.remote.seed, 64) ||
+        !reader.String(&parsed.remote.cursor, kMaxSessionCursorBytes) || phase > 1 ||
+        !ValidMode(mode) || !ValidPurpose(purpose) || !ValidOrdering(ordering) ||
+        optional_count > 500) {
+        return false;
+    }
+    parsed.active = active == 1;
+    parsed.paused = paused == 1;
+    parsed.phase = static_cast<wqn::WordPresentationPhase>(phase);
+    parsed.remote.mode = static_cast<Mode>(mode);
+    parsed.remote.purpose = static_cast<Purpose>(purpose);
+    parsed.remote.ordering = static_cast<Ordering>(ordering);
+    if (active > 1 || paused > 1 || include_mastered > 1 || has_more > 1) {
+        return false;
+    }
+    parsed.remote.include_mastered = include_mastered == 1;
+    parsed.remote.has_more = has_more == 1;
+    parsed.remote.optional_count = static_cast<int>(optional_count);
+
+    uint16_t count = 0;
+    if (!reader.Scalar(&count) || count > kMaxDecks) return false;
+    parsed.remote.deck_ids.reserve(count);
+    for (uint16_t index = 0; index < count; ++index) {
+        wqn::storage_codec::Text<64> value;
+        if (!reader.String(&value, 36)) return false;
+        wqn::StoredWordDeckId deck;
+        if (!CopySessionText(deck.value, sizeof(deck.value), value)) return false;
+        parsed.remote.deck_ids.push_back(deck);
+    }
+    if (!reader.Scalar(&count) || count > kMaxDecks) return false;
+    parsed.remote.snapshot.reserve(count);
+    for (uint16_t index = 0; index < count; ++index) {
+        wqn::StoredWordPackSnapshot snapshot;
+        wqn::storage_codec::Text<64> deck_id;
+        wqn::storage_codec::Text<64> sha256;
+        if (!reader.String(&deck_id, 36) ||
+            !reader.Scalar(&snapshot.content_revision) ||
+            !reader.Scalar(&snapshot.pack_revision) ||
+            !reader.String(&sha256, 64) ||
+            !CopySessionText(snapshot.deck_id, sizeof(snapshot.deck_id), deck_id) ||
+            !CopySessionText(snapshot.sha256, sizeof(snapshot.sha256), sha256)) {
+            return false;
+        }
+        parsed.remote.snapshot.push_back(std::move(snapshot));
+    }
+    if (!reader.Scalar(&count) || count > kMaxSessionItems) return false;
+    parsed.remote.items.reserve(count);
+    for (uint16_t index = 0; index < count; ++index) {
+        wqn::StoredWordSessionItem item;
+        wqn::storage_codec::Text<64> item_id;
+        wqn::storage_codec::Text<64> deck_id;
+        if (!reader.String(&item_id, 36) ||
+            !reader.String(&deck_id, 36) ||
+            !CopySessionText(item.item_id, sizeof(item.item_id), item_id) ||
+            !CopySessionText(item.deck_id, sizeof(item.deck_id), deck_id) ||
+            !reader.Scalar(&item.ordinal)) {
+            return false;
+        }
+        parsed.remote.items.push_back(std::move(item));
+    }
+    if (!reader.Scalar(&parsed.remote.progress_revision)) {
+        return false;
+    }
+    if (!reader.finished() || parsed.position > parsed.remote.items.size()) return false;
+    if (!wqn::storage_codec::Complete(parsed.remote.deck_ids)) return false;
+    if (!wqn::storage_codec::Complete(parsed.remote.snapshot)) return false;
+    if (!wqn::storage_codec::Complete(parsed.remote.items)) return false;
+    return true;
+}
+
+bool DecodeSessionPayload(const uint8_t* bytes, size_t size,
+    wqn::PersistedWordSession* session)
+{
+    if (session == nullptr) return false;
+    wqn::PersistedWordSession parsed;
+    if (!DecodeSessionPayloadInto(bytes, size, &parsed)) return false;
+    *session = std::move(parsed);
+    return true;
+}
+
+template <typename Session, typename Output>
+bool EncodeSessionInto(
+    const Session& session,
+    Output* payload)
 {
     using namespace wqn::protocol::word_study_v1;
     if (payload == nullptr || session.remote.snapshot.size() > kMaxDecks ||
@@ -309,99 +463,16 @@ bool EncodeSession(
     return payload->size() <= kMaxSessionPayloadBytes;
 }
 
+bool EncodeSession(const wqn::PersistedWordSession& session, std::vector<uint8_t>* payload)
+{
+    return EncodeSessionInto(session, payload);
+}
+
 bool DecodeSession(
     const std::vector<uint8_t>& payload,
     wqn::PersistedWordSession* session)
 {
-    using namespace wqn::protocol::word_study_v1;
-    if (session == nullptr) return false;
-    PayloadReader reader(payload.data(), payload.size());
-    uint8_t active = 0;
-    uint8_t paused = 0;
-    uint8_t phase = 0;
-    uint8_t mode = 0;
-    uint8_t purpose = 0;
-    uint8_t ordering = 0;
-    uint8_t include_mastered = 0;
-    uint8_t has_more = 0;
-    uint32_t optional_count = 0;
-    wqn::PersistedWordSession parsed;
-    if (!reader.Scalar(&active) || !reader.Scalar(&paused) ||
-        !reader.Scalar(&phase) || !reader.Scalar(&mode) ||
-        !reader.Scalar(&purpose) || !reader.Scalar(&ordering) ||
-        !reader.Scalar(&include_mastered) || !reader.Scalar(&has_more) ||
-        !reader.Scalar(&parsed.position) ||
-        !reader.Scalar(&parsed.start_index) ||
-        !reader.Scalar(&optional_count) ||
-        !reader.Scalar(&parsed.remote.next_sequence) ||
-        !reader.Scalar(&parsed.deck_scope_generation) ||
-        !reader.String(&parsed.remote.session_id, 36) ||
-        !reader.String(&parsed.remote.seed, 64) ||
-        !reader.String(&parsed.remote.cursor, kMaxSessionCursorBytes) || phase > 1 ||
-        !ValidMode(mode) || !ValidPurpose(purpose) || !ValidOrdering(ordering) ||
-        optional_count > 500) {
-        return false;
-    }
-    parsed.active = active == 1;
-    parsed.paused = paused == 1;
-    parsed.phase = static_cast<wqn::WordPresentationPhase>(phase);
-    parsed.remote.mode = static_cast<Mode>(mode);
-    parsed.remote.purpose = static_cast<Purpose>(purpose);
-    parsed.remote.ordering = static_cast<Ordering>(ordering);
-    if (active > 1 || paused > 1 || include_mastered > 1 || has_more > 1) {
-        return false;
-    }
-    parsed.remote.include_mastered = include_mastered == 1;
-    parsed.remote.has_more = has_more == 1;
-    parsed.remote.optional_count = static_cast<int>(optional_count);
-
-    uint16_t count = 0;
-    if (!reader.Scalar(&count) || count > kMaxDecks) return false;
-    parsed.remote.deck_ids.reserve(count);
-    for (uint16_t index = 0; index < count; ++index) {
-        std::string value;
-        if (!reader.String(&value, 36)) return false;
-        wqn::StoredWordDeckId deck;
-        if (!CopyFixedText(deck.value, sizeof(deck.value), value)) return false;
-        parsed.remote.deck_ids.push_back(deck);
-    }
-    if (!reader.Scalar(&count) || count > kMaxDecks) return false;
-    parsed.remote.snapshot.reserve(count);
-    for (uint16_t index = 0; index < count; ++index) {
-        wqn::StoredWordPackSnapshot snapshot;
-        std::string deck_id;
-        std::string sha256;
-        if (!reader.String(&deck_id, 36) ||
-            !reader.Scalar(&snapshot.content_revision) ||
-            !reader.Scalar(&snapshot.pack_revision) ||
-            !reader.String(&sha256, 64) ||
-            !CopyFixedText(snapshot.deck_id, sizeof(snapshot.deck_id), deck_id) ||
-            !CopyFixedText(snapshot.sha256, sizeof(snapshot.sha256), sha256)) {
-            return false;
-        }
-        parsed.remote.snapshot.push_back(std::move(snapshot));
-    }
-    if (!reader.Scalar(&count) || count > kMaxSessionItems) return false;
-    parsed.remote.items.reserve(count);
-    for (uint16_t index = 0; index < count; ++index) {
-        wqn::StoredWordSessionItem item;
-        std::string item_id;
-        std::string deck_id;
-        if (!reader.String(&item_id, 36) ||
-            !reader.String(&deck_id, 36) ||
-            !CopyFixedText(item.item_id, sizeof(item.item_id), item_id) ||
-            !CopyFixedText(item.deck_id, sizeof(item.deck_id), deck_id) ||
-            !reader.Scalar(&item.ordinal)) {
-            return false;
-        }
-        parsed.remote.items.push_back(std::move(item));
-    }
-    if (!reader.Scalar(&parsed.remote.progress_revision)) {
-        return false;
-    }
-    if (!reader.finished() || parsed.position > parsed.remote.items.size()) return false;
-    *session = std::move(parsed);
-    return true;
+    return DecodeSessionPayload(payload.data(), payload.size(), session);
 }
 
 esp_err_t AtomicWrite(
@@ -455,6 +526,7 @@ esp_err_t SaveSessionRaw(
     const wqn::PersistedWordSession& session,
     bool preserve_backup = false)
 {
+    if (!wqn::IsWordDeckScopeReady()) return ESP_ERR_INVALID_STATE;
     SessionPaths paths = {};
     if (!GetSessionPaths(session.remote.mode, &paths)) {
         return ESP_ERR_INVALID_ARG;
@@ -566,6 +638,7 @@ bool GetSessionCursorPaths(
 
 esp_err_t WriteSessionCursor(const wqn::PersistedWordSession& session)
 {
+    if (!wqn::IsWordDeckScopeReady()) return ESP_ERR_INVALID_STATE;
     // [word-session-cursor-nvs] The .cur/.ctp/.cbk paths are no longer written;
     // they are only read, and only as the one-time migration fallback below.
     // GetSessionCursorNvsKey covers the same seven modes, so it is also the
@@ -603,12 +676,18 @@ esp_err_t WriteSessionCursor(const wqn::PersistedWordSession& session)
 bool ReadSessionCursorPaused(
     wqn::protocol::word_study_v1::Mode mode,
     const std::string& session_id,
-    bool* paused)
+    bool* paused,
+    esp_err_t* error = nullptr)
 {
+    if (error != nullptr) *error = ESP_OK;
+    const auto reject = [error](esp_err_t code) {
+        if (error != nullptr) *error = code;
+        return false;
+    };
     SessionPaths paths = {};
-    if (paused == nullptr || !GetSessionCursorPaths(mode, &paths)) return false;
+    if (paused == nullptr || !GetSessionCursorPaths(mode, &paths)) return reject(ESP_ERR_INVALID_ARG);
     const char* nvs_key = GetSessionCursorNvsKey(mode);
-    if (nvs_key == nullptr) return false;
+    if (nvs_key == nullptr) return reject(ESP_ERR_INVALID_ARG);
 
     // [word-session-cursor-nvs] NVS first. The legacy .cur file is still read
     // because devices that ran the SPIFFS cursor have one on disk and nothing
@@ -618,26 +697,26 @@ bool ReadSessionCursorPaused(
     // after the first successful read NVS is the only copy.
     SessionCursorRecord record = {};
     bool have_nvs_cursor = false;
-    if (wqn::LoadWordSessionCursorNvs(nvs_key, &record, sizeof(record), &have_nvs_cursor) !=
-        ESP_OK) {
-        return false;
-    }
+    const esp_err_t loaded = wqn::LoadWordSessionCursorNvs(
+        nvs_key, &record, sizeof(record), &have_nvs_cursor);
+    if (loaded != ESP_OK) return reject(loaded);
     if (!have_nvs_cursor) {
         FILE* file = std::fopen(paths.primary, "rb");
-        if (file == nullptr) return false;
+        if (file == nullptr) return errno == ENOENT ? false : reject(ESP_FAIL);
         const bool read_ok =
             std::fread(&record, 1, sizeof(record), file) == sizeof(record);
         const int trailing = std::fgetc(file);
-        const bool file_ok = read_ok && trailing == EOF && !std::ferror(file);
-        std::fclose(file);
-        if (!file_ok) return false;
+        const bool io_error = std::ferror(file) != 0;
+        const bool closed = std::fclose(file) == 0;
+        if (io_error || !closed) return reject(ESP_FAIL);
+        if (!read_ok || trailing != EOF) return reject(ESP_ERR_INVALID_SIZE);
     }
     if (record.magic != kSessionCursorMagic ||
         record.version != kSessionCursorVersion ||
         record.paused > 1 ||
         record.session_id[sizeof(record.session_id) - 1] != '\0' ||
         Crc32(&record, sizeof(record) - sizeof(record.crc)) != record.crc) {
-        return false;
+        return reject(ESP_ERR_INVALID_CRC);
     }
     // Reject a leftover cursor from a previous session in the same mode slot.
     if (session_id != record.session_id) return false;
@@ -654,24 +733,33 @@ bool ReadSessionCursorPaused(
     return true;
 }
 
-esp_err_t LoadSessionFile(const char* path, wqn::PersistedWordSession* session)
+esp_err_t LoadSessionFile(const char* path, wqn::PersistedWordSession* session,
+    bool check_scope = true)
 {
+    if (check_scope && !wqn::IsWordDeckScopeReady()) return ESP_ERR_INVALID_STATE;
     if (session == nullptr) return ESP_ERR_INVALID_ARG;
     FILE* file = std::fopen(path, "rb");
-    if (file == nullptr) return errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
+    if (file == nullptr) {
+        return errno == ENOENT ? ESP_ERR_NOT_FOUND : errno == ENOMEM ? ESP_ERR_NO_MEM : ESP_FAIL;
+    }
     SessionHeader header = {};
     const bool header_ok = std::fread(&header, 1, sizeof(header), file) == sizeof(header);
-    if (!header_ok || header.magic != kSessionMagic ||
+    const bool header_io_error = std::ferror(file) != 0 || (!header_ok && !std::feof(file));
+    if (header_io_error || !header_ok || header.magic != kSessionMagic ||
         header.version != kSessionSchemaVersion ||
         header.payload_size > kMaxSessionPayloadBytes) {
-        std::fclose(file);
-        return ESP_ERR_INVALID_VERSION;
+        const bool closed = std::fclose(file) == 0;
+        return header_io_error || !closed ? ESP_FAIL : ESP_ERR_INVALID_VERSION;
     }
     std::vector<uint8_t> payload(header.payload_size);
     const bool payload_ok = payload.empty() ||
         std::fread(payload.data(), 1, payload.size(), file) == payload.size();
+    const bool unknown_payload_short_read = !payload_ok && !std::feof(file);
     const int trailing = std::fgetc(file);
-    std::fclose(file);
+    const bool read_error = std::ferror(file) != 0 || unknown_payload_short_read ||
+        (trailing == EOF && !std::feof(file));
+    const bool closed = std::fclose(file) == 0;
+    if (read_error || !closed) return ESP_FAIL;
     if (!payload_ok || trailing != EOF || Crc32(payload.data(), payload.size()) != header.payload_crc) {
         return ESP_ERR_INVALID_CRC;
     }
@@ -682,7 +770,7 @@ esp_err_t LoadSessionFile(const char* path, wqn::PersistedWordSession* session)
     // snapshot stamped under an older scope generation must not resume after
     // a deck switch (e.g. a switch replayed by boot recovery while this file
     // survived a torn clear). NOT_FOUND matches the "unused mode" contract.
-    if (session->deck_scope_generation != wqn::GetDeckScopeGeneration()) {
+    if (check_scope && session->deck_scope_generation != wqn::GetDeckScopeGeneration()) {
         ESP_LOGW(kTag,
                  "word session rejected: scope generation %u != committed %u",
                  static_cast<unsigned>(session->deck_scope_generation),
@@ -701,22 +789,34 @@ esp_err_t LoadSessionSlotRaw(
     wqn::protocol::word_study_v1::Mode mode,
     wqn::PersistedWordSession* session)
 {
+    if (!wqn::IsWordDeckScopeReady()) return ESP_ERR_INVALID_STATE;
     SessionPaths paths = {};
     if (session == nullptr || !GetSessionPaths(mode, &paths)) {
         return ESP_ERR_INVALID_ARG;
     }
+    // Only established absence or a recognized format/CRC/decode failure may
+    // repair from backup. I/O, allocation, admission and unknown errors retain
+    // both originals; they never authorize a destructive backup promotion.
+    const auto recoverable = [](esp_err_t error) {
+        return error == ESP_ERR_NOT_FOUND || error == ESP_ERR_INVALID_VERSION ||
+            error == ESP_ERR_INVALID_CRC || error == ESP_ERR_INVALID_RESPONSE;
+    };
     esp_err_t result = LoadSessionFile(paths.primary, session);
     if (result == ESP_OK) {
         return session->remote.mode == mode ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
     }
-    if (!FileExists(paths.backup)) return result;
+    if (!recoverable(result)) return result;
     const esp_err_t backup_result = LoadSessionFile(paths.backup, session);
     if (backup_result == ESP_OK) {
         if (session->remote.mode != mode) return ESP_ERR_INVALID_RESPONSE;
         ESP_LOGW(kTag, "recovered word session from backup");
         return SaveSessionRaw(*session, true);
     }
-    return result;
+    // A missing primary does not establish an unused slot when its backup
+    // exists but is unreadable/corrupt. Propagate that failure so checkpoint
+    // and compaction callers cannot skip this session as NOT_FOUND.
+    if (result == ESP_ERR_NOT_FOUND) return backup_result;
+    return recoverable(backup_result) ? result : backup_result;
 }
 
 esp_err_t LoadSessionRaw(
@@ -823,6 +923,32 @@ esp_err_t BuildSuspendRecord(
     record->crc = RecordCrc(*record);
     return ESP_OK;
 }
+
+#ifdef WORD_LOCAL_DESCRIPTOR_HOST_SEAM
+// Host-test seam: the descriptor I/O fixture links this translation unit and
+// must mint REAL v1 200B outbox facts (observation + paired suspend) rather
+// than hand-rolled bytes. These wrappers expose the production builders only
+// for that host build; firmware builds are byte-for-byte unaffected.
+extern "C" esp_err_t WqnHostBuildObservationRecord(
+    const wqn::DurableWordObservation* observation, void* record)
+{
+    return BuildObservationRecord(
+        *observation, OutboxRecordKind::kObservation,
+        static_cast<OutboxRecord*>(record));
+}
+extern "C" esp_err_t WqnHostBuildSuspendRecord(
+    const char* request_id, wqn::OutboxSuspendReason reason, void* record)
+{
+    return BuildSuspendRecord(std::string(request_id), reason,
+                              static_cast<OutboxRecord*>(record));
+}
+extern "C" size_t WqnHostOutboxRecordSize() { return sizeof(OutboxRecord); }
+extern "C" void WqnHostResetWordOutboxCache()
+{
+    g_outbox_cache = {};
+    g_outbox_cache_loaded = false;
+}
+#endif
 
 esp_err_t ScanOutboxFile(const char* path, OutboxScan* scan)
 {
@@ -996,9 +1122,15 @@ esp_err_t EnsureOutboxCache(OutboxScan** scan)
     return ESP_OK;
 }
 
-// Preserve the existing 1000 live-observation capacity. A parked observation
-// needs two records; retain the EXISTING 64-record maintenance slack, independent
-// of maintenance frequency. Reserve one terminal slot for EVERY pending event.
+// Live capacity is now 8192 (header). A parked observation needs two records;
+// retain the EXISTING 64-record maintenance slack, independent of maintenance
+// frequency. Reserve one terminal slot for EVERY pending event. Derived:
+//   kOutboxMaxRecords = 2*8192 + 64   = 16448 records
+//   kOutboxMaxBytes   = 16448 * 200   = 3,289,600 B (~3.14 MiB) per journal
+// Compaction can briefly hold primary+backup+temp (~3x) and a full ~4 MiB pack
+// also lives on the 8 MiB partition, so this byte bound is an admission cap,
+// NOT a free-space guarantee. Real ENOSPC/flush/fsync/close/rename failures
+// propagate (ESP_FAIL) and are retryable; no fact is evicted or deleted.
 constexpr size_t kOutboxMaxRecords =
     2 * wqn::kWordObservationOutboxCapacity + 64;
 constexpr size_t kOutboxMaxBytes = kOutboxMaxRecords * sizeof(OutboxRecord);
@@ -1023,7 +1155,7 @@ esp_err_t CheckOutboxAppendBudget(const OutboxScan& scan, bool observation)
 // [word-batch] One open/write/flush/sync/close for a bounded contiguous batch.
 // Every record keeps the existing v1 CRC and identity. A failed call may leave
 // a complete prefix plus a torn tail: callers must rescan before any retry.
-constexpr size_t kOutboxAppendBatchCapacity = 10;
+constexpr size_t kOutboxAppendBatchCapacity = wqn::kWordOutboxJournalBatchCapacity;
 
 esp_err_t AppendOutboxRecordsTo(
     const char* path,
@@ -1342,6 +1474,16 @@ void ReconcileSession(
         }
         session->phase = static_cast<wqn::WordPresentationPhase>(observation.next_phase);
         session->remote.next_sequence = observation.sequence + 1;
+        // The final journal fact advances the cursor without rewriting the
+        // session file. Restore segment completion as well as its position,
+        // otherwise a reset at 500 resumes an active but exhausted window.
+        if ((session->remote.mode == wqn::protocol::word_study_v1::Mode::kSequential ||
+             session->remote.mode == wqn::protocol::word_study_v1::Mode::kShuffle) &&
+            session->position == session->remote.items.size() &&
+            !session->remote.has_more) {
+            session->active = false;
+            session->paused = false;
+        }
         *changed = true;
     }
 }
@@ -1442,15 +1584,22 @@ esp_err_t OutboxMaintenanceStepTransaction(void* opaque)
 {
     auto* context = static_cast<OutboxMaintenanceContext*>(opaque);
     if (context == nullptr) return ESP_ERR_INVALID_ARG;
+    if (!wqn::IsWordDeckScopeReady()) {
+        context->done = context->deferred = true;
+        return ESP_OK;  // ACK facts stay durable; unknown scope cannot authorize GC.
+    }
     if (context->done) return ESP_OK;
-    if (context->deadline_us > 0 && esp_timer_get_time() >= context->deadline_us) {
+    const auto deadline_reached = [context]() {
+        if (context->deadline_us <= 0 || esp_timer_get_time() < context->deadline_us) return false;
         context->done = context->deferred = true;
         ESP_LOGI(kTag, "word outbox maintenance deferred: reason=deadline step=%u",
                  static_cast<unsigned>(context->next_mode));
-        return ESP_OK;
-    }
+        return true;
+    };
+    if (deadline_reached()) return ESP_OK;
     OutboxScan* scan = nullptr;
     ESP_RETURN_ON_ERROR(EnsureOutboxCache(&scan), kTag, "load outbox maintenance step");
+    if (deadline_reached()) return ESP_OK;
     if (!context->started) {
         if (!context->force_compact && (context->for_sleep
                 ? scan->ack_records < kRuntimeCompactAckThreshold && !scan->partial_tail && !scan->backup_source &&
@@ -1498,6 +1647,7 @@ esp_err_t OutboxMaintenanceStepTransaction(void* opaque)
                  static_cast<unsigned>(context->next_mode));
         return ESP_OK;
     }
+    if (deadline_reached()) return ESP_OK;
     constexpr size_t mode_count = sizeof(kPersistedSessionModes) / sizeof(kPersistedSessionModes[0]);
     if (context->next_mode < mode_count) {
         const auto mode = kPersistedSessionModes[context->next_mode];
@@ -1534,6 +1684,7 @@ struct LoadSessionContext {
 // checkpoint their progress, then compact, within the same owner transaction.
 esp_err_t LoadSessionTransaction(void* opaque)
 {
+    if (!wqn::IsWordDeckScopeReady()) return ESP_ERR_INVALID_STATE;
     auto* context = static_cast<LoadSessionContext*>(opaque);
     if (context == nullptr || context->session == nullptr) {
         return ESP_ERR_INVALID_ARG;
@@ -1590,8 +1741,11 @@ esp_err_t LoadSessionTransaction(void* opaque)
     // snapshot on disk may still read unpaused; position/phase/sequence were
     // already reconciled from the outbox above.
     bool cursor_paused = false;
-    if (ReadSessionCursorPaused(
-            context->mode, session->remote.session_id, &cursor_paused)) {
+    esp_err_t cursor_error = ESP_OK;
+    const bool cursor_found = ReadSessionCursorPaused(
+        context->mode, session->remote.session_id, &cursor_paused, &cursor_error);
+    ESP_RETURN_ON_ERROR(cursor_error, kTag, "read authoritative word pause cursor");
+    if (cursor_found) {
         session->paused = cursor_paused;
     }
     ESP_LOGI(
@@ -1620,6 +1774,7 @@ esp_err_t SaveSessionProgressProtected(
     const wqn::PersistedWordSession& incoming,
     bool refresh_cursor)
 {
+    if (!wqn::IsWordDeckScopeReady()) return ESP_ERR_INVALID_STATE;
     // The runner may have captured this candidate-page snapshot before newer
     // observations were committed and checkpointed. A late save or old retry
     // must not overwrite their only durable progress after ACK reclamation.
@@ -1692,6 +1847,8 @@ struct ClearSessionContext {
 
 esp_err_t ClearSessionTransaction(void* opaque)
 {
+    if (!wqn::IsWordDeckScopeReady() && !wqn::IsDeckScopeCleanupOnStorageOwner())
+        return ESP_ERR_INVALID_STATE;
     auto* context = static_cast<ClearSessionContext*>(opaque);
     SessionPaths paths = {};
     if (context == nullptr || !GetSessionPaths(context->mode, &paths)) {
@@ -1735,6 +1892,7 @@ struct CommitContext {
 
 esp_err_t CommitObservationTransaction(void* opaque)
 {
+    if (!wqn::IsWordDeckScopeReady()) return ESP_ERR_INVALID_STATE;
     auto* context = static_cast<CommitContext*>(opaque);
     if (context == nullptr || context->observation == nullptr ||
         context->advanced_session == nullptr) {
@@ -1829,6 +1987,7 @@ struct CommitBatchContext {
 
 esp_err_t CommitObservationBatchTransaction(void* opaque)
 {
+    if (!wqn::IsWordDeckScopeReady()) return ESP_ERR_INVALID_STATE;
     auto* context = static_cast<CommitBatchContext*>(opaque);
     if (context == nullptr || context->observations == nullptr ||
         context->advanced_session == nullptr || context->observations->empty() ||
@@ -1912,7 +2071,7 @@ esp_err_t PeekObservationExcludingTransaction(void* opaque)
 {
     auto* context = static_cast<PeekBatchContext*>(opaque);
     if (context == nullptr || context->observation == nullptr ||
-        (context->excluded != nullptr && context->excluded->size() > kOutboxAppendBatchCapacity))
+        (context->excluded != nullptr && context->excluded->size() > wqn::kWordOutboxReadExclusionCapacity))
         return ESP_ERR_INVALID_ARG;
     auto* observation = context->observation;
     OutboxScan* scan = nullptr;
@@ -2188,6 +2347,866 @@ esp_err_t SnapshotTransaction(void* context)
     return ESP_OK;
 }
 
+// ===========================================================================
+// Local (offline) long-sequence descriptor storage.
+//
+// Independent per-segment file family, deliberately NOT the per-mode session
+// slots: the PersistedWordSession v4 disk format is unchanged, and a descriptor
+// keeps ALL <=500 candidates of its segment forever (until safe GC), even after
+// the current published session snapshot advances.  Old-scope descriptors must
+// remain loadable/registerable for pending upload facts, so LOAD does NOT apply
+// the current deck-scope generation filter; only NEW SAVE rejects a stale gen.
+// ===========================================================================
+constexpr uint32_t kLocalDescriptorMagic = UINT32_C(0x534c4457);  // WDLS
+constexpr uint16_t kLocalDescriptorVersion = 1;
+constexpr size_t kLocalDescriptorTokenChars = 24;  // first 24 hex of UUID
+constexpr size_t kLocalDescriptorMaxFiles = 32;
+constexpr size_t kLocalDescriptorMaxFileBytes = 96U * 1024U;
+// 32 descriptors * 96 KiB ceiling. The real 8 MiB partition also holds a pack
+// and journals; this is an admission cap, not a free-space guarantee.
+constexpr size_t kLocalDescriptorMaxTotalBytes =
+    kLocalDescriptorMaxFiles * kLocalDescriptorMaxFileBytes;
+
+esp_err_t PruneLocalDescriptorsImpl(const std::string& active_session_id);
+
+// The descriptor header is serialized MANUALLY as fixed little-endian scalars
+// into a byte vector (no #pragma pack, so the file's single existing
+// #pragma pack(push,1) / SessionHeader boundary stays unique for the existing
+// host-test section() extractors). Layout (all little-endian, no padding):
+//   [0..3]   magic (u32)      [4..5]  version (u16)   [6..7]  reserved (u16)
+//   [8..11]  session_size u32 [12..15] session_crc u32 [16..19] total_count u32
+//   [20..56] session_uuid[37] (36 hex+hyphen + NUL)
+//   [57..60] header_crc u32   (CRC32 over bytes [0..56])
+constexpr size_t kLocalDescriptorHeaderBytes = 61;
+constexpr size_t kLocalDescriptorCrcOffset = 57;
+static_assert(kLocalDescriptorCrcOffset + 4 == kLocalDescriptorHeaderBytes,
+              "descriptor header layout");
+
+void AppendLe(std::vector<uint8_t>* out, uint64_t value, size_t width)
+{
+    for (size_t i = 0; i < width; ++i) {
+        out->push_back(static_cast<uint8_t>((value >> (8 * i)) & 0xff));
+    }
+}
+
+uint64_t ReadLe(const uint8_t* bytes, size_t width)
+{
+    uint64_t value = 0;
+    for (size_t i = 0; i < width; ++i) {
+        value |= static_cast<uint64_t>(bytes[i]) << (8 * i);
+    }
+    return value;
+}
+
+std::vector<uint8_t> EncodeLocalDescriptorHeaderBytes(
+    uint32_t session_size, uint32_t session_crc, uint32_t total_count,
+    const std::string& session_uuid)
+{
+    std::vector<uint8_t> out;
+    out.reserve(kLocalDescriptorHeaderBytes);
+    AppendLe(&out, kLocalDescriptorMagic, 4);
+    AppendLe(&out, kLocalDescriptorVersion, 2);
+    AppendLe(&out, 0, 2);  // reserved
+    AppendLe(&out, session_size, 4);
+    AppendLe(&out, session_crc, 4);
+    AppendLe(&out, total_count, 4);
+    for (size_t i = 0; i < 37; ++i) {
+        out.push_back(i < session_uuid.size()
+            ? static_cast<uint8_t>(session_uuid[i]) : 0);
+    }
+    const uint32_t crc = Crc32(out.data(), out.size());
+    AppendLe(&out, crc, 4);
+    return out;
+}
+
+// Basename is "/storage/wl" + 24 hex + 3-char ext = 29 (<=31 SPIFFS
+// SPIFFS_OBJ_NAME_LEN-1). The short token is derived from the UUID; the FULL
+// UUID lives in the header/payload and is compared on load/save.
+bool DeriveLocalDescriptorPaths(
+    const std::string& session_id,
+    char primary[40],
+    char temporary[40],
+    char backup[40])
+{
+    if (!wqn::IsValidLocalSessionUuid(session_id)) return false;
+    char token[kLocalDescriptorTokenChars + 1] = {};
+    size_t out = 0;
+    for (char ch : session_id) {
+        if (ch == '-') continue;
+        if (out >= kLocalDescriptorTokenChars) break;
+        token[out++] = ch;
+    }
+    if (out != kLocalDescriptorTokenChars) return false;
+    for (size_t i = 0; i < out; ++i) {
+        if (!((token[i] >= '0' && token[i] <= '9') ||
+              (token[i] >= 'a' && token[i] <= 'f') ||
+              (token[i] >= 'A' && token[i] <= 'F'))) {
+            return false;
+        }
+    }
+    std::snprintf(primary, 40, "/storage/wl%s.v1", token);
+    std::snprintf(temporary, 40, "/storage/wl%s.tmp", token);
+    std::snprintf(backup, 40, "/storage/wl%s.bak", token);
+    // Strict bound: every basename (path minus "/storage/") <= 31 chars.
+    return std::strlen(primary) <= 9 + 31 &&
+        std::strlen(temporary) <= 9 + 31 &&
+        std::strlen(backup) <= 9 + 31;
+}
+
+// Separate, bounded cache. It never contains or replaces learning facts.
+constexpr uint32_t kEligibilityMagic = UINT32_C(0x4c455157); // WQEL
+constexpr size_t kEligibilityMaxBytes = 20U * 1024U;
+
+bool EligibilityPaths(const std::string& id, char p[40], char t[40], char b[40])
+{
+    if (id.empty())
+    {
+        std::snprintf(p, 40, "/storage/welig.v1");
+        std::snprintf(t, 40, "/storage/welig.tmp");
+        std::snprintf(b, 40, "/storage/welig.bak");
+        return true;
+    }
+    if (!DeriveLocalDescriptorPaths(id, p, t, b))
+        return false;
+    p[10] = 'e';
+    t[10] = 'e';
+    b[10] = 'e'; // wl -> we; full UUID is inside the CRC payload
+    return true;
+}
+
+bool EncodeEligibility(const wqn::LocalWordEligibility& e, std::vector<uint8_t>* bytes)
+{
+    if ((!e.round_id.empty() && !wqn::IsValidLocalSessionUuid(e.round_id)) ||
+        (!e.scope_deck_id.empty() && !wqn::IsValidLocalSessionUuid(e.scope_deck_id)) ||
+        e.actor_binding.size() != 64 || e.item_ids_sha256.size() != 64 ||
+        e.progress_revision > wqn::protocol::v3::kMaxSafeJsonInteger || e.mastered_bitmap.empty() ||
+        e.mastered_bitmap.size() > 10000 || e.snapshot.empty() || e.snapshot.size() > 32)
+        return false;
+    const auto hex = [](const std::string& v)
+    {
+        return std::all_of(v.begin(), v.end(),
+                           [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+    };
+    if (!hex(e.actor_binding) || !hex(e.item_ids_sha256) ||
+        !std::all_of(e.mastered_bitmap.begin(), e.mastered_bitmap.end(),
+                     [](char c) { return c == '0' || c == '1'; }))
+        return false;
+    std::vector<uint8_t> payload;
+    AppendScalar<uint32_t>(&payload, e.deck_scope_generation);
+    AppendScalar<uint64_t>(&payload, e.progress_revision);
+    if (!AppendString(&payload, e.round_id, 36) || !AppendString(&payload, e.scope_deck_id, 36) ||
+        !AppendString(&payload, e.actor_binding, 64) ||
+        !AppendString(&payload, e.item_ids_sha256, 64) ||
+        !AppendString(&payload, e.mastered_bitmap, 10000))
+        return false;
+    AppendScalar<uint16_t>(&payload, static_cast<uint16_t>(e.snapshot.size()));
+    for (size_t i = 0; i < e.snapshot.size(); ++i)
+    {
+        const auto& pin = e.snapshot[i];
+        if (std::memchr(pin.deck_id, 0, sizeof(pin.deck_id)) != pin.deck_id + 36 ||
+            std::memchr(pin.sha256, 0, sizeof(pin.sha256)) != pin.sha256 + 64 ||
+            !wqn::IsValidLocalSessionUuid(pin.deck_id) || !hex(pin.sha256) ||
+            pin.pack_revision == 0 || pin.pack_revision > wqn::protocol::v3::kMaxSafeJsonInteger ||
+            pin.content_revision > wqn::protocol::v3::kMaxSafeJsonInteger)
+            return false;
+        for (size_t j = 0; j < i; ++j)
+            if (std::strcmp(pin.deck_id, e.snapshot[j].deck_id) == 0)
+                return false;
+        if (!AppendString(&payload, pin.deck_id, 36) || !AppendString(&payload, pin.sha256, 64))
+            return false;
+        AppendScalar<uint64_t>(&payload, pin.content_revision);
+        AppendScalar<uint64_t>(&payload, pin.pack_revision);
+    }
+    bytes->clear();
+    AppendScalar<uint32_t>(bytes, kEligibilityMagic);
+    AppendScalar<uint16_t>(bytes, 1);
+    AppendScalar<uint16_t>(bytes, 0);
+    AppendScalar<uint32_t>(bytes, static_cast<uint32_t>(payload.size()));
+    AppendScalar<uint32_t>(bytes, Crc32(payload.data(), payload.size()));
+    bytes->insert(bytes->end(), payload.begin(), payload.end());
+    return bytes->size() <= kEligibilityMaxBytes;
+}
+
+esp_err_t ReadEligibilityFile(const char* path, const std::string& id,
+                              wqn::LocalWordEligibility* out)
+{
+    FILE* f = std::fopen(path, "rb");
+    if (!f)
+        return errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
+    std::vector<uint8_t> bytes;
+    uint8_t buf[512];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0)
+    {
+        if (bytes.size() + n > kEligibilityMaxBytes)
+        {
+            std::fclose(f);
+            return ESP_ERR_INVALID_SIZE;
+        }
+        bytes.insert(bytes.end(), buf, buf + n);
+    }
+    const bool failed = std::ferror(f) != 0;
+    const bool closed = std::fclose(f) == 0;
+    if (failed || !closed)
+        return ESP_FAIL;
+    if (bytes.size() < 16 || ReadLe(bytes.data(), 4) != kEligibilityMagic ||
+        ReadLe(bytes.data() + 4, 2) != 1 || ReadLe(bytes.data() + 6, 2) != 0 ||
+        ReadLe(bytes.data() + 8, 4) != bytes.size() - 16 ||
+        ReadLe(bytes.data() + 12, 4) != Crc32(bytes.data() + 16, bytes.size() - 16))
+        return ESP_ERR_INVALID_CRC;
+    PayloadReader reader(bytes.data() + 16, bytes.size() - 16);
+    wqn::LocalWordEligibility e;
+    uint16_t count = 0;
+    if (!reader.Scalar(&e.deck_scope_generation) || !reader.Scalar(&e.progress_revision) ||
+        !reader.String(&e.round_id, 36) || e.round_id != id ||
+        !reader.String(&e.scope_deck_id, 36) || !reader.String(&e.actor_binding, 64) ||
+        !reader.String(&e.item_ids_sha256, 64) || !reader.String(&e.mastered_bitmap, 10000) ||
+        !reader.Scalar(&count) || count > 32)
+        return ESP_ERR_INVALID_RESPONSE;
+    for (size_t i = 0; i < count; ++i)
+    {
+        wqn::StoredWordPackSnapshot pin;
+        std::string deck, sha;
+        if (!reader.String(&deck, 36) || !reader.String(&sha, 64) ||
+            !CopyFixedText(pin.deck_id, sizeof(pin.deck_id), deck) ||
+            !CopyFixedText(pin.sha256, sizeof(pin.sha256), sha) ||
+            !reader.Scalar(&pin.content_revision) || !reader.Scalar(&pin.pack_revision))
+            return ESP_ERR_INVALID_RESPONSE;
+        e.snapshot.push_back(pin);
+    }
+    std::vector<uint8_t> canonical;
+    if (!reader.finished() || !EncodeEligibility(e, &canonical) || canonical != bytes)
+        return ESP_ERR_INVALID_RESPONSE;
+    *out = std::move(e);
+    return ESP_OK;
+}
+
+esp_err_t ReadEligibilityRaw(const std::string& id, wqn::LocalWordEligibility* out)
+{
+    char p[40], t[40], b[40];
+    if (!EligibilityPaths(id, p, t, b))
+        return ESP_ERR_INVALID_ARG;
+    const auto primary = ReadEligibilityFile(p, id, out);
+    if (primary == ESP_OK || primary == ESP_FAIL)
+        return primary;
+    const auto backup = ReadEligibilityFile(b, id, out);
+    if (backup == ESP_OK || backup == ESP_FAIL)
+        return backup;
+    return primary == ESP_ERR_NOT_FOUND ? backup : primary;
+}
+
+esp_err_t WriteEligibilityRaw(const wqn::LocalWordEligibility& e)
+{
+    if (!wqn::IsWordDeckScopeReady() ||
+        e.deck_scope_generation != wqn::GetDeckScopeGeneration())
+        return ESP_ERR_INVALID_STATE;
+    std::vector<uint8_t> bytes;
+    if (!EncodeEligibility(e, &bytes))
+        return ESP_ERR_INVALID_ARG;
+    char p[40], t[40], b[40];
+    if (!EligibilityPaths(e.round_id, p, t, b))
+        return ESP_ERR_INVALID_ARG;
+    if (!e.round_id.empty())
+    {
+        wqn::LocalWordEligibility existing;
+        auto old = ReadEligibilityRaw(e.round_id, &existing);
+        if (old == ESP_OK)
+        {
+            std::vector<uint8_t> prior;
+            return EncodeEligibility(existing, &prior) && prior == bytes ? ESP_OK
+                                                                         : ESP_ERR_INVALID_STATE;
+        }
+        if (old != ESP_ERR_NOT_FOUND)
+            return old;
+        // Only the current shuffle slot can need a round bitmap. Descriptors
+        // already preserve every upload candidate; pending facts need no cache.
+        wqn::PersistedWordSession active;
+        auto loaded = LoadSessionSlotRaw(wqn::protocol::word_study_v1::Mode::kShuffle, &active);
+        if (loaded != ESP_OK && loaded != ESP_ERR_NOT_FOUND)
+            return loaded;
+        char keep[40] = {}, kt[40], kb[40], keep_backup[40] = {};
+        if (loaded == ESP_OK && wqn::IsValidLocalSessionUuid(active.remote.seed))
+            EligibilityPaths(active.remote.seed, keep, kt, kb);
+        SessionPaths paths;
+        if (!GetSessionPaths(wqn::protocol::word_study_v1::Mode::kShuffle, &paths))
+            return ESP_ERR_INVALID_ARG;
+        wqn::PersistedWordSession backup_session;
+        if (LoadSessionFile(paths.backup, &backup_session, false) == ESP_OK &&
+            wqn::IsValidLocalSessionUuid(backup_session.remote.seed))
+            EligibilityPaths(backup_session.remote.seed, keep_backup, kt, kb);
+        DIR* dir = opendir("/storage");
+        if (!dir)
+            return ESP_FAIL;
+        std::vector<std::string> stems;
+        bool failed = false;
+        for (;;)
+        {
+            errno = 0;
+            auto* entry = readdir(dir);
+            if (!entry)
+            {
+                failed = errno != 0;
+                break;
+            }
+            std::string name(entry->d_name);
+            if (name.size() != 29 || name.compare(0, 2, "we") != 0 || name.substr(26) != ".v1")
+                continue;
+            std::string path = "/storage/" + name;
+            if (!std::all_of(name.begin() + 2, name.begin() + 26,
+                             [](char c) {
+                                 return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                                        (c >= 'A' && c <= 'F');
+                             }))
+                continue;
+            if (path != keep && path != keep_backup && path != p)
+                stems.push_back(path.substr(0, path.size() - 3));
+            if (stems.size() > 32)
+            {
+                failed = true;
+                break;
+            }
+        }
+        if (closedir(dir) != 0 || failed)
+            return ESP_FAIL;
+        for (const auto& stem : stems)
+        {
+            // Unknown/corrupt cache families are evidence, not deletion proof.
+            FILE* f = std::fopen((stem + ".v1").c_str(), "rb");
+            if (!f)
+                return ESP_FAIL;
+            uint8_t prefix[66];
+            const bool read = std::fread(prefix, 1, sizeof(prefix), f) == sizeof(prefix);
+            const bool closed = std::fclose(f) == 0;
+            if (!read || !closed || ReadLe(prefix + 28, 2) != 36)
+                return ESP_FAIL;
+            const std::string id(reinterpret_cast<const char*>(prefix + 30), 36);
+            wqn::LocalWordEligibility proof;
+            char canonical[40], unused_t[40], unused_b[40];
+            if (!EligibilityPaths(id, canonical, unused_t, unused_b) ||
+                std::string(canonical) != stem + ".v1" ||
+                ReadEligibilityFile(canonical, id, &proof) != ESP_OK)
+                return ESP_FAIL;
+            for (const char* ext : {".v1", ".bak", ".tmp"})
+                if (std::remove((stem + ext).c_str()) != 0 && errno != ENOENT)
+                    return ESP_FAIL;
+        }
+    }
+    return AtomicWrite(p, t, b, bytes.data(), bytes.size());
+}
+
+// Full descriptor validation shared by save and load.  Independent of I/O so a
+// corrupt/oversized/duplicate descriptor can never be published or recovered.
+template<class Descriptor>
+bool LocalDescriptorSemanticsValid(const Descriptor& descriptor)
+{
+    const auto& s = descriptor.session;
+    const auto& r = s.remote;
+    using namespace wqn::protocol::word_study_v1;
+    const auto seed=wqn::storage_codec::View(r.seed);
+    const auto uuid = [](const char* v) {
+        return v[36] == '\0' && std::memchr(v, '\0', 36) == nullptr &&
+            wqn::protocol::outbox::values::Uuid(std::string_view(v,36));
+    };
+    if (!s.active || s.paused || s.position != 0 ||
+        s.phase != wqn::WordPresentationPhase::kFront ||
+        !((r.mode == Mode::kSequential && r.ordering == Ordering::kSequential && r.include_mastered) ||
+          (r.mode == Mode::kShuffle && r.ordering == Ordering::kPureRandomV1 && !r.include_mastered)) || r.purpose != Purpose::kStudy ||
+        r.next_sequence != 0 || r.progress_revision > wqn::protocol::v3::kMaxSafeJsonInteger || r.has_more ||
+        !r.cursor.empty() || r.optional_count < 1 || r.optional_count > 500 ||
+        r.seed.empty() || r.seed.size() > 64 ||
+        !std::all_of(seed.begin(), seed.end(), [](unsigned char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '-' || c == '_';
+        }) || !wqn::protocol::outbox::values::Uuid(wqn::storage_codec::View(r.session_id)) ||
+        descriptor.total_count > 10000 || descriptor.total_count <= s.start_index ||
+        r.items.empty() || r.items.size() > kMaxSessionItems ||
+        r.items.size() > descriptor.total_count - s.start_index ||
+        r.deck_ids.empty() || r.deck_ids.size() > kMaxDecks ||
+        r.deck_ids.size() != r.snapshot.size() ||
+        !wqn::storage_codec::Complete(r.items) || !wqn::storage_codec::Complete(r.deck_ids) ||
+        !wqn::storage_codec::Complete(r.snapshot)) return false;
+    for (size_t i = 0; i < r.deck_ids.size(); ++i) {
+        const auto& snap = r.snapshot[i];
+        if (!uuid(r.deck_ids[i].value) || !uuid(snap.deck_id) ||
+            std::strcmp(r.deck_ids[i].value, snap.deck_id) != 0 ||
+            snap.sha256[64] != '\0' || snap.pack_revision == 0 ||
+            snap.pack_revision > wqn::protocol::v3::kMaxSafeJsonInteger ||
+            snap.content_revision > wqn::protocol::v3::kMaxSafeJsonInteger) return false;
+        for (size_t c = 0; c < 64; ++c) {
+            const char ch = snap.sha256[c];
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return false;
+        }
+        for (size_t j = 0; j < i; ++j)
+            if (std::strcmp(r.deck_ids[i].value, r.deck_ids[j].value) == 0) return false;
+    }
+    for (size_t i = 0; i < r.items.size(); ++i) {
+        const auto& item = r.items[i];
+        if (item.ordinal != i || !uuid(item.item_id) || !uuid(item.deck_id) ||
+            std::none_of(r.deck_ids.begin(), r.deck_ids.end(), [&](const auto& d) {
+                return std::strcmp(d.value, item.deck_id) == 0;
+            })) return false;
+        for (size_t j = 0; j < i; ++j)
+            if (std::strcmp(item.item_id, r.items[j].item_id) == 0) return false;
+    }
+    return true;
+}
+
+// Encode descriptor = manual header bytes + EncodeSession(payload).
+// Reuses the EXISTING EncodeSession / Crc32; no new session disk format.
+esp_err_t EncodeLocalDescriptor(
+    const wqn::LocalWordSessionDescriptor& descriptor,
+    std::vector<uint8_t>* bytes)
+{
+    if (bytes == nullptr) return ESP_ERR_INVALID_ARG;
+    std::vector<uint8_t> payload;
+    if (!EncodeSession(descriptor.session, &payload)) return ESP_ERR_INVALID_ARG;
+    const std::vector<uint8_t> header = EncodeLocalDescriptorHeaderBytes(
+        static_cast<uint32_t>(payload.size()),
+        Crc32(payload.data(), payload.size()),
+        descriptor.total_count,
+        descriptor.session.remote.session_id);
+    bytes->clear();
+    bytes->reserve(header.size() + payload.size());
+    bytes->insert(bytes->end(), header.begin(), header.end());
+    bytes->insert(bytes->end(), payload.begin(), payload.end());
+    if (bytes->size() > kLocalDescriptorMaxFileBytes) return ESP_ERR_INVALID_SIZE;
+    return ESP_OK;
+}
+
+// Decode helper: parse a manual header out of a byte buffer.
+struct LocalDescriptorFields {
+    uint32_t session_size = 0;
+    uint32_t session_crc = 0;
+    uint32_t total_count = 0;
+    std::string session_uuid;
+};
+
+esp_err_t ParseLocalDescriptorHeader(
+    const uint8_t* data, size_t size, LocalDescriptorFields* fields)
+{
+    if (fields == nullptr || data == nullptr) return ESP_ERR_INVALID_ARG;
+    if (size < kLocalDescriptorHeaderBytes) return ESP_ERR_INVALID_SIZE;
+    if (ReadLe(data, 4) != kLocalDescriptorMagic ||
+        ReadLe(data + 4, 2) != kLocalDescriptorVersion ||
+        ReadLe(data + 6, 2) != 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const uint32_t crc = static_cast<uint32_t>(
+        ReadLe(data + kLocalDescriptorCrcOffset, 4));
+    if (Crc32(data, kLocalDescriptorCrcOffset) != crc) {
+        return ESP_ERR_INVALID_CRC;
+    }
+    fields->session_size = static_cast<uint32_t>(ReadLe(data + 8, 4));
+    fields->session_crc = static_cast<uint32_t>(ReadLe(data + 12, 4));
+    fields->total_count = static_cast<uint32_t>(ReadLe(data + 16, 4));
+    // Bounded fixed 37-byte field: must be NUL-terminated within it.
+    const char* uuid = reinterpret_cast<const char*>(data + 20);
+    size_t len = 0;
+    while (len < 37 && uuid[len] != '\0') ++len;
+    if (len != 36) return ESP_ERR_INVALID_STATE;
+    fields->session_uuid.assign(uuid, len);
+    return ESP_OK;
+}
+
+esp_err_t DecodeLocalDescriptor(
+    const std::vector<uint8_t>& bytes,
+    const std::string& expected_session_id,
+    wqn::LocalWordSessionDescriptor* out)
+{
+    if (out == nullptr) return ESP_ERR_INVALID_ARG;
+    if (bytes.size() < kLocalDescriptorHeaderBytes) return ESP_ERR_INVALID_SIZE;
+    if (bytes.size() > kLocalDescriptorMaxFileBytes) return ESP_ERR_NOT_SUPPORTED;
+    LocalDescriptorFields header;
+    esp_err_t parsed = ParseLocalDescriptorHeader(bytes.data(), bytes.size(),
+                                                  &header);
+    if (parsed != ESP_OK) return parsed;
+    // Full UUID in the header must equal BOTH the requested id and the encoded
+    // session's id (path-collision / mislabeled-file defence).
+    if (!wqn::IsValidLocalSessionUuid(header.session_uuid) ||
+        header.session_uuid != expected_session_id) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (header.session_size > kMaxSessionPayloadBytes ||
+        kLocalDescriptorHeaderBytes + header.session_size != bytes.size()) {
+        return ESP_ERR_INVALID_SIZE;  // known framing length, no trailing bytes
+    }
+    std::vector<uint8_t> payload(
+        bytes.begin() + kLocalDescriptorHeaderBytes, bytes.end());
+    if (Crc32(payload.data(), payload.size()) != header.session_crc) {
+        return ESP_ERR_INVALID_CRC;
+    }
+    wqn::PersistedWordSession session;
+    if (!DecodeSession(payload, &session)) return ESP_ERR_INVALID_STATE;
+    wqn::storage_codec::Comparator canonical(payload.data(),payload.size());
+    if (!EncodeSessionInto(session,&canonical) || !canonical.matches()) return ESP_ERR_INVALID_STATE;
+    if (!wqn::IsValidLocalSessionUuid(session.remote.session_id) ||
+        session.remote.session_id != expected_session_id ||
+        session.remote.session_id != header.session_uuid) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    wqn::LocalWordSessionDescriptor descriptor;
+    descriptor.session = std::move(session);
+    descriptor.total_count = header.total_count;
+    if (!LocalDescriptorSemanticsValid(descriptor)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    *out = std::move(descriptor);
+    return ESP_OK;
+}
+
+// Read one descriptor file (primary or backup). NEVER a .tmp.  Distinguishes
+// NOT_FOUND (ENOENT) from corrupt/IO errors so an unknown failure is not
+// reinterpreted as a deletable/missing proof.
+esp_err_t ReadLocalDescriptorFile(
+    const char* path,
+    const std::string& expected_session_id,
+    wqn::LocalWordSessionDescriptor* out,
+    std::vector<uint8_t>* raw)
+{
+    FILE* file = std::fopen(path, "rb");
+    if (file == nullptr) {
+        return errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
+    }
+    std::vector<uint8_t> bytes;
+    uint8_t buffer[512];
+    size_t read = 0;
+    while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+        if (bytes.size() + read > kLocalDescriptorMaxFileBytes) {
+            std::fclose(file);
+            return ESP_ERR_NOT_SUPPORTED;  // unknown complete material is held
+        }
+        bytes.insert(bytes.end(), buffer, buffer + read);
+    }
+    const bool io_error = std::ferror(file) != 0;
+    const bool at_eof = std::feof(file) != 0;
+    const bool closed = std::fclose(file) == 0;
+    if (io_error || !at_eof || !closed) return ESP_FAIL;  // unknown IO -> conservative
+    if (raw != nullptr) *raw = bytes;
+    return DecodeLocalDescriptor(bytes, expected_session_id, out);
+}
+
+esp_err_t ReadLocalDescriptorFamily(
+    const std::string& id, wqn::LocalWordSessionDescriptor* out,
+    std::vector<uint8_t>* raw = nullptr)
+{
+    char p[40] = {}, t[40] = {}, b[40] = {};
+    if (!DeriveLocalDescriptorPaths(id, p, t, b)) return ESP_ERR_INVALID_ARG;
+    const esp_err_t primary = ReadLocalDescriptorFile(p, id, out, raw);
+    if (primary == ESP_OK) return ESP_OK;
+    // Explicit full-SID loads may recover only known absence/framing/CRC
+    // corruption. An unknown primary cannot authorize an older backup.
+    if (primary != ESP_ERR_NOT_FOUND && primary != ESP_ERR_INVALID_SIZE &&
+        primary != ESP_ERR_INVALID_CRC) return primary;
+    const esp_err_t backup = ReadLocalDescriptorFile(b, id, out, raw);
+    if (backup == ESP_OK) return ESP_OK;
+    if (primary != ESP_ERR_NOT_FOUND) return primary;
+    if (backup != ESP_ERR_NOT_FOUND) return backup;
+    struct stat st = {};
+    if (stat(t, &st) == 0) return ESP_ERR_INVALID_RESPONSE;
+    return errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
+}
+
+// Read ONLY the full session UUID from a descriptor's header (bounded, with
+// CRC check).  Used by GC / collect to identify a family without decoding the
+// whole session.  An unreadable header is an unknown fact -> ESP_FAIL.
+esp_err_t ReadLocalDescriptorSessionId(const char* path, std::string* session_id)
+{
+    if (session_id == nullptr) return ESP_ERR_INVALID_ARG;
+    FILE* file = std::fopen(path, "rb");
+    if (file == nullptr) return errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
+    uint8_t header[kLocalDescriptorHeaderBytes] = {};
+    const bool header_ok =
+        std::fread(header, 1, sizeof(header), file) == sizeof(header);
+    const bool io_error = std::ferror(file) != 0;
+    const bool closed = std::fclose(file) == 0;
+    if (!header_ok || io_error || !closed) return ESP_FAIL;
+    LocalDescriptorFields fields;
+    esp_err_t parsed = ParseLocalDescriptorHeader(
+        header, sizeof(header), &fields);
+    if (parsed != ESP_OK) return parsed;
+    if (!wqn::IsValidLocalSessionUuid(fields.session_uuid)) return ESP_FAIL;
+    *session_id = fields.session_uuid;
+    return ESP_OK;
+}
+
+// Enumerate existing descriptor families by scanning the /storage dir for the
+// "wl" + 24hex + ".v1" primary pattern.  Read-only; returns the primary paths.
+esp_err_t ListLocalDescriptorPrimaries(
+    std::vector<std::string, wqn::WordStorePsramAllocator<std::string>>* out)
+{
+    out->clear();
+    DIR* dir = opendir("/storage");
+    if (dir == nullptr) return ESP_FAIL;
+    esp_err_t result = ESP_OK;
+    for (;;) {
+        errno = 0;
+        const auto* entry = readdir(dir);
+        if (entry == nullptr) { if (errno != 0) result = ESP_FAIL; break; }
+        const std::string name(entry->d_name);
+        if (name.size() < 29 || name.compare(0, 2, "wl") != 0) continue;
+        const std::string ext = name.substr(26);
+        if (ext != ".v1" && ext != ".bak" && ext != ".tmp") continue;
+        if (!std::all_of(name.begin() + 2, name.begin() + 26, [](unsigned char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                (c >= 'A' && c <= 'F');
+        })) continue;
+        const std::string canonical = "/storage/" + name.substr(0, 26) + ".v1";
+        if (std::find(out->begin(), out->end(), canonical) == out->end()) {
+            out->push_back(canonical);
+            if (out->size() > kLocalDescriptorMaxFiles + 1) { result = ESP_ERR_INVALID_SIZE; break; }
+        }
+    }
+    if (closedir(dir) != 0) result = ESP_FAIL;
+    return result;
+}
+
+esp_err_t ReadCanonicalLocalFamily(const std::string& canonical,
+    wqn::LocalWordSessionDescriptor* out)
+{
+    const std::string backup = canonical.substr(0, canonical.size() - 3) + ".bak";
+    std::string id;
+    esp_err_t result = ReadLocalDescriptorSessionId(canonical.c_str(), &id);
+    // GC/pin collection has no independently supplied full SID. A corrupt or
+    // unreadable primary header cannot be identified by a colliding backup.
+    // Explicit SID loads above still support known-corrupt primary recovery.
+    if (result == ESP_ERR_NOT_FOUND) result = ReadLocalDescriptorSessionId(backup.c_str(), &id);
+    if (result != ESP_OK) return result;
+    char p[40] = {}, t[40] = {}, b[40] = {};
+    if (!DeriveLocalDescriptorPaths(id, p, t, b) || canonical != p)
+        return ESP_ERR_INVALID_RESPONSE;
+    return ReadLocalDescriptorFamily(id, out);
+}
+
+esp_err_t LocalFamiliesBytes(
+    const std::vector<std::string, wqn::WordStorePsramAllocator<std::string>>& paths,
+    size_t* bytes)
+{
+    *bytes = 0;
+    for (const auto& canonical : paths) {
+        const std::string stem = canonical.substr(0, canonical.size() - 3);
+        for (const char* ext : {".v1", ".bak", ".tmp"}) {
+            struct stat st = {};
+            if (stat((stem + ext).c_str(), &st) != 0) {
+                if (errno == ENOENT) continue;
+                return ESP_FAIL;
+            }
+            if (!S_ISREG(st.st_mode) || st.st_size < 0 ||
+                st.st_size > static_cast<off_t>(kLocalDescriptorMaxFileBytes))
+                return ESP_ERR_INVALID_SIZE;
+            *bytes += static_cast<size_t>(st.st_size);
+        }
+    }
+    return ESP_OK;
+}
+
+
+
+// Proof: does any durable outbox fact (pending / suspended / blocked-pending /
+// acknowledged) still reference this session_id? The caller supplies a FRESH
+// OutboxScan read from real disk via ScanOutbox (NOT the resident cache: a slot
+// written directly by the sync worker after the cache was first loaded would be
+// invisible there). A read error is NOT proof of "no reference" -- the caller
+// refuses to clean anything when ScanOutbox fails.
+// Destructive GC acts on a shortened filename family. A different full SID
+// sharing that exact (case-preserving) token must protect the same files.
+bool LocalDescriptorSameFamily(std::string_view a,std::string_view b)
+{
+    if (!wqn::protocol::outbox::values::Uuid(a) || !wqn::protocol::outbox::values::Uuid(b)) return false;
+    size_t hex=0;
+    for (size_t i=0;i<a.size();++i) {
+        if (a[i]=='-') continue;
+        if (a[i]!=b[i]) return false;
+        if (++hex==kLocalDescriptorTokenChars) return true;
+    }
+    return false;
+}
+esp_err_t LocalDescriptorHasOutboxReference(
+    const OutboxScan& scan,
+    const std::string& session_id,
+    bool* referenced,
+    bool* scan_ok)
+{
+    if (referenced == nullptr || scan_ok == nullptr) return ESP_ERR_INVALID_ARG;
+    *referenced = true;   // conservative default
+    *scan_ok = false;
+    bool unknown=false;
+    const auto references = [&](const OutboxRecord& record) {
+        const auto id=wqn::storage_codec::View(record.session_id);
+        if (!wqn::protocol::outbox::values::Uuid(id)) { unknown=true;return true; }
+        return LocalDescriptorSameFamily(id,session_id);
+    };
+    bool found =
+        std::any_of(scan.pending.begin(), scan.pending.end(), references) ||
+        std::any_of(scan.suspended.begin(), scan.suspended.end(), references) ||
+        std::any_of(scan.acknowledged.begin(), scan.acknowledged.end(), references);
+    // blocked pending = pending in a session that also has suspended records.
+    if (!found) {
+        for (const OutboxRecord& pending : scan.pending) {
+            const bool blocked = std::any_of(
+                scan.suspended.begin(), scan.suspended.end(),
+                [&](const OutboxRecord& parked) {
+                    return std::strcmp(pending.session_id,
+                                       parked.session_id) == 0;
+                });
+            if (blocked && references(pending)) { found = true; break; }
+        }
+    }
+    if (unknown) return ESP_ERR_INVALID_STATE;
+    *referenced = found;
+    *scan_ok = true;
+    return ESP_OK;
+}
+
+// Proof: is this session_id one of the resumable/active per-mode session slots?
+// LoadSessionRaw applies its own scope-gen filter; for GC we only need the
+// session_id, so read the slot WITHOUT that filter via a raw file decode.
+esp_err_t LocalDescriptorIsResumableSlot(
+    const std::string& session_id, bool* resumable, bool* slots_ok)
+{
+    *resumable = true;
+    *slots_ok = false;
+    for (const auto mode : kPersistedSessionModes) {
+        SessionPaths paths = {};
+        if (!GetSessionPaths(mode, &paths)) return ESP_ERR_INVALID_ARG;
+        wqn::PersistedWordSession parsed;
+        esp_err_t result = LoadSessionFile(paths.primary, &parsed, false);
+        if (result == ESP_ERR_NOT_FOUND) result = LoadSessionFile(paths.backup, &parsed, false);
+        if (result == ESP_ERR_NOT_FOUND) continue;
+        if (result != ESP_OK) return result;
+        // Completed current slots carry the hand-off cursor until their
+        // successor is durably published; active=false does not authorize GC.
+        if (!parsed.remote.session_id.empty() &&
+            !wqn::protocol::outbox::values::Uuid(wqn::storage_codec::View(parsed.remote.session_id))) return ESP_ERR_INVALID_STATE;
+        if (LocalDescriptorSameFamily(parsed.remote.session_id,session_id)) { *slots_ok = true; return ESP_OK; }
+    }
+    *resumable = false;
+    *slots_ok = true;
+    return ESP_OK;
+}
+
+struct SaveLocalDescriptorContext {
+    const wqn::LocalWordSessionDescriptor* descriptor;
+    esp_err_t result;
+};
+
+esp_err_t SaveLocalDescriptorTransaction(void* opaque)
+{
+    if (!wqn::IsWordDeckScopeReady()) return ESP_ERR_INVALID_STATE;
+    auto* context = static_cast<SaveLocalDescriptorContext*>(opaque);
+    if (context == nullptr || context->descriptor == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const wqn::LocalWordSessionDescriptor& descriptor = *context->descriptor;
+    // NEW SAVE: reject a stale deck-scope generation (old-scope descriptors
+    // remain LOADable, but must not be minted after a scope switch).
+    if (descriptor.session.deck_scope_generation !=
+        wqn::GetDeckScopeGeneration()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!LocalDescriptorSemanticsValid(descriptor)) return ESP_ERR_INVALID_ARG;
+    char primary[40] = {}, temporary[40] = {}, backup[40] = {};
+    if (!DeriveLocalDescriptorPaths(descriptor.session.remote.session_id,
+                                    primary, temporary, backup)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    std::vector<uint8_t> bytes;
+    esp_err_t encode = EncodeLocalDescriptor(descriptor, &bytes);
+    if (encode != ESP_OK) return encode;
+
+    wqn::LocalWordSessionDescriptor existing;
+    std::vector<uint8_t> existing_raw;
+    const esp_err_t read = ReadLocalDescriptorFamily(
+        descriptor.session.remote.session_id, &existing, &existing_raw);
+    if (read == ESP_OK) return existing_raw == bytes ? ESP_OK : ESP_ERR_INVALID_STATE;
+    if (read != ESP_ERR_NOT_FOUND) return read;
+
+    std::vector<std::string, wqn::WordStorePsramAllocator<std::string>> primaries;
+    size_t total_bytes = 0;
+    ESP_RETURN_ON_ERROR(ListLocalDescriptorPrimaries(&primaries), kTag, "list local descriptors");
+    ESP_RETURN_ON_ERROR(LocalFamiliesBytes(primaries, &total_bytes), kTag, "size local descriptors");
+    if (primaries.size() >= kLocalDescriptorMaxFiles ||
+        total_bytes + bytes.size() > kLocalDescriptorMaxTotalBytes) {
+        ESP_RETURN_ON_ERROR(PruneLocalDescriptorsImpl(descriptor.session.remote.session_id),
+                            kTag, "prune local descriptors");
+        ESP_RETURN_ON_ERROR(ListLocalDescriptorPrimaries(&primaries), kTag, "relist local descriptors");
+        ESP_RETURN_ON_ERROR(LocalFamiliesBytes(primaries, &total_bytes), kTag, "resize local descriptors");
+        if (primaries.size() >= kLocalDescriptorMaxFiles ||
+            total_bytes + bytes.size() > kLocalDescriptorMaxTotalBytes) return ESP_ERR_NO_MEM;
+    }
+
+    // descriptor FIRST, then AtomicWrite (temp -> rename, old primary kept as
+    // backup). A flush/fsync/close/rename failure keeps the original intact.
+    return AtomicWrite(primary, temporary, backup, bytes.data(), bytes.size());
+}
+
+struct LoadLocalDescriptorContext {
+    const std::string* session_id;
+    wqn::LocalWordSessionDescriptor* out;
+    esp_err_t result;
+};
+
+esp_err_t LoadLocalDescriptorTransaction(void* opaque)
+{
+    auto* context = static_cast<LoadLocalDescriptorContext*>(opaque);
+    if (context == nullptr || context->session_id == nullptr || context->out == nullptr)
+        return ESP_ERR_INVALID_ARG;
+    *context->out = {};
+    return ReadLocalDescriptorFamily(*context->session_id, context->out);
+}
+
+esp_err_t PruneLocalDescriptorsImpl(const std::string& active_session_id)
+{
+    if (!wqn::IsWordDeckScopeReady()) return ESP_ERR_INVALID_STATE;
+    if (!active_session_id.empty() && !wqn::protocol::outbox::values::Uuid(active_session_id)) return ESP_ERR_INVALID_ARG;
+    std::vector<std::string, wqn::WordStorePsramAllocator<std::string>> primaries;
+    ESP_RETURN_ON_ERROR(ListLocalDescriptorPrimaries(&primaries), kTag, "list descriptor GC");
+    OutboxScan fresh_scan;
+    if (ScanOutbox(&fresh_scan) != ESP_OK || fresh_scan.partial_tail || fresh_scan.backup_source)
+        return ESP_FAIL;
+    bool retained = true, proof = false;
+    ESP_RETURN_ON_ERROR(LocalDescriptorIsResumableSlot("", &retained, &proof),
+                        kTag, "validate descriptor slot proof");
+    for (const auto& canonical : primaries) {
+        wqn::LocalWordSessionDescriptor descriptor;
+        if (ReadCanonicalLocalFamily(canonical, &descriptor) != ESP_OK) continue;
+        const std::string& id = descriptor.session.remote.session_id;
+        bool referenced = true, outbox_ok = false, slots_ok = false;
+        ESP_RETURN_ON_ERROR(LocalDescriptorHasOutboxReference(fresh_scan, id, &referenced, &outbox_ok),
+                            kTag, "descriptor outbox proof");
+        ESP_RETURN_ON_ERROR(LocalDescriptorIsResumableSlot(id, &retained, &slots_ok),
+                            kTag, "descriptor slot proof");
+        if (!outbox_ok || !slots_ok) return ESP_FAIL;
+        if (referenced || retained || LocalDescriptorSameFamily(id,active_session_id)) continue;
+        const std::string stem = canonical.substr(0, canonical.size() - 3);
+        for (const char* ext : {".v1", ".bak", ".tmp"}) {
+            if (std::remove((stem + ext).c_str()) != 0 && errno != ENOENT) return ESP_FAIL;
+        }
+    }
+    return ESP_OK;
+}
+
+struct CollectRetainedContext {
+    wqn::LocalDescriptorRetention* out;
+    esp_err_t result;
+};
+
+esp_err_t CollectRetainedLocalSnapshotsTransaction(void* opaque)
+{
+    if (!wqn::IsWordDeckScopeReady()) return ESP_ERR_INVALID_STATE;
+    auto* context = static_cast<CollectRetainedContext*>(opaque);
+    if (context == nullptr || context->out == nullptr) return ESP_ERR_INVALID_ARG;
+    context->out->pinned_sha256.clear();
+    std::vector<std::string, wqn::WordStorePsramAllocator<std::string>> families;
+    ESP_RETURN_ON_ERROR(ListLocalDescriptorPrimaries(&families), kTag, "list retained local pins");
+    for (const auto& path : families) {
+        wqn::LocalWordSessionDescriptor descriptor;
+        ESP_RETURN_ON_ERROR(ReadCanonicalLocalFamily(path, &descriptor), kTag, "read retained local pin");
+        for (const auto& snap : descriptor.session.remote.snapshot)
+            context->out->pinned_sha256.push_back(std::string(snap.sha256));
+    }
+    return ESP_OK;
+}
+
 template <typename Transaction>
 esp_err_t ExecuteWithStorageLease(
     const char* holder,
@@ -2259,9 +3278,186 @@ esp_err_t ExecuteWithOutboxMaintenance(
 }
 
 
+struct SleepOutboxMaintenanceRequest {
+    OutboxMaintenanceContext maintenance;
+    wqn::runtime::SleepLease lease;
+
+    SleepOutboxMaintenanceRequest(wqn::runtime::SleepLease&& hold, int64_t deadline_us)
+        : lease(std::move(hold))
+    {
+        maintenance.for_sleep = true;
+        maintenance.deadline_us = deadline_us;
+    }
+};
+
+esp_err_t SleepOutboxMaintenanceTransaction(void* opaque)
+{
+    auto* request = static_cast<SleepOutboxMaintenanceRequest*>(opaque);
+    const esp_err_t result = RunOutboxMaintenance(
+        &request->maintenance, "word-outbox-sleep-compact");
+    // All VFS work has returned. Release before completion publication, so a
+    // Ready result cannot race a still-held preparation blocker. Queued and
+    // detached requests instead retain it until their owned cleanup runs.
+    request->lease.Reset();
+    return result;
+}
+
+void CleanupSleepOutboxMaintenance(void* opaque)
+{
+    delete static_cast<SleepOutboxMaintenanceRequest*>(opaque);
+}
+
 }  // namespace
 
 namespace wqn {
+
+// Recovery uses the actual native codec, without scope/cache checks or backup
+// repair. Canonical bytes are required; unsupported/ambiguous data stays held.
+esp_err_t DecodeRetainedWordSessionBytes(const uint8_t* bytes, size_t size,
+    PersistedWordSession* output)
+{
+    if (bytes == nullptr || output == nullptr) return ESP_ERR_INVALID_ARG;
+    if (size < sizeof(SessionHeader) || size > sizeof(SessionHeader) + kMaxSessionPayloadBytes)
+        return ESP_ERR_INVALID_SIZE;
+    SessionHeader header{};
+    std::memcpy(&header, bytes, sizeof(header));
+    if (header.magic != kSessionMagic) return ESP_ERR_INVALID_VERSION;
+    if (header.version > kSessionSchemaVersion || header.reserved != 0) return ESP_ERR_INVALID_STATE;
+    if (header.version != kSessionSchemaVersion) return ESP_ERR_INVALID_VERSION;
+    if (header.payload_size != size - sizeof(header)) return ESP_ERR_INVALID_SIZE;
+    const uint8_t* payload = bytes + sizeof(header);
+    if (Crc32(payload, header.payload_size) != header.payload_crc) return ESP_ERR_INVALID_CRC;
+    PersistedWordSession parsed;
+    if (!DecodeSessionPayload(payload, header.payload_size, &parsed)) return ESP_ERR_INVALID_RESPONSE;
+    std::vector<uint8_t> canonical;
+    if (!EncodeSession(parsed, &canonical) || canonical.size() != header.payload_size ||
+        std::memcmp(canonical.data(), payload, canonical.size()) != 0) return ESP_ERR_INVALID_STATE;
+    *output = std::move(parsed);
+    return ESP_OK;
+}
+
+static esp_err_t ReadBoundedSessionPayload(const uint8_t* bytes, size_t size,
+    const uint8_t** payload, size_t* payload_size)
+{
+    if (bytes == nullptr) return ESP_ERR_INVALID_ARG;
+    if (size < sizeof(SessionHeader) || size > sizeof(SessionHeader) + kMaxSessionPayloadBytes)
+        return ESP_ERR_INVALID_SIZE;
+    SessionHeader header{};
+    std::memcpy(&header, bytes, sizeof(header));
+    if (header.magic != kSessionMagic) return ESP_ERR_INVALID_VERSION;
+    if (header.version > kSessionSchemaVersion || header.reserved != 0) return ESP_ERR_INVALID_STATE;
+    if (header.version != kSessionSchemaVersion) return ESP_ERR_INVALID_VERSION;
+    if (header.payload_size != size - sizeof(header)) return ESP_ERR_INVALID_SIZE;
+    const auto* value = bytes + sizeof(header);
+    if (Crc32(value, header.payload_size) != header.payload_crc) return ESP_ERR_INVALID_CRC;
+    *payload = value;
+    *payload_size = header.payload_size;
+    return ESP_OK;
+}
+
+esp_err_t MatchBoundedRetainedWordSessionBytes(const uint8_t* bytes, size_t size,
+    const BoundedWordSession& expected)
+{
+    const uint8_t* payload = nullptr;
+    size_t payload_size = 0;
+    const auto error = ReadBoundedSessionPayload(bytes, size, &payload, &payload_size);
+    if (error != ESP_OK) return error;
+    storage_codec::Comparator comparison(payload, payload_size);
+    return EncodeSessionInto(expected, &comparison) && comparison.matches() ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
+}
+
+esp_err_t DecodeBoundedRetainedWordSessionBytes(const uint8_t* bytes, size_t size,
+    BoundedWordSession* output)
+{
+    if (output == nullptr) return ESP_ERR_INVALID_ARG;
+    const uint8_t* payload = nullptr;
+    size_t payload_size = 0;
+    const auto error = ReadBoundedSessionPayload(bytes, size, &payload, &payload_size);
+    if (error != ESP_OK) return error;
+    // Caller supplies discardable large scratch storage, never an owner stack
+    // local. Placement construction performs no allocation.
+    new (output) BoundedWordSession{};
+    if (!DecodeSessionPayloadInto(payload, payload_size, output)) return ESP_ERR_INVALID_RESPONSE;
+    wqn::storage_codec::Comparator canonical(payload, payload_size);
+    if (!EncodeSessionInto(*output, &canonical) || !canonical.matches()) return ESP_ERR_INVALID_STATE;
+    return ESP_OK;
+}
+
+size_t RetainedWordSessionMaxBytes()
+{
+    return sizeof(SessionHeader) + kMaxSessionPayloadBytes;
+}
+
+esp_err_t DecodeBoundedWordDescriptorBytes(const uint8_t* bytes,size_t size,BoundedWordDescriptor* output)
+{
+    if(!bytes||!output)return ESP_ERR_INVALID_ARG;
+    if(size<kLocalDescriptorHeaderBytes||size>kLocalDescriptorMaxFileBytes)return ESP_ERR_INVALID_SIZE;
+    if(ReadLe(bytes,4)!=kLocalDescriptorMagic||ReadLe(bytes+4,2)!=kLocalDescriptorVersion||ReadLe(bytes+6,2)!=0)
+        return ESP_ERR_INVALID_STATE;
+    if(Crc32(bytes,kLocalDescriptorCrcOffset)!=ReadLe(bytes+kLocalDescriptorCrcOffset,4))return ESP_ERR_INVALID_CRC;
+    const uint32_t length=ReadLe(bytes+8,4);
+    if(length>kMaxSessionPayloadBytes||length!=size-kLocalDescriptorHeaderBytes)return ESP_ERR_INVALID_SIZE;
+    const auto* payload=bytes+kLocalDescriptorHeaderBytes;
+    if(Crc32(payload,length)!=ReadLe(bytes+12,4))return ESP_ERR_INVALID_CRC;
+    const char* sid=reinterpret_cast<const char*>(bytes+20);
+    if(sid[36]!=0||!protocol::outbox::values::Uuid(std::string_view(sid,36)))return ESP_ERR_INVALID_STATE;
+    new(output) BoundedWordDescriptor{};
+    // A complete CRC-valid payload that this reader cannot represent is held,
+    // never used as permission to choose an older descriptor backup.
+    if(!DecodeSessionPayloadInto(payload,length,output))return ESP_ERR_INVALID_STATE;
+    storage_codec::Comparator canonical(payload,length);
+    if(!EncodeSessionInto(*output,&canonical)||!canonical.matches())return ESP_ERR_INVALID_STATE;
+    output->total_count=ReadLe(bytes+16,4);
+    if(storage_codec::View(output->remote.session_id)!=std::string_view(sid,36))return ESP_ERR_INVALID_STATE;
+    return ValidateBoundedWordDescriptor(*output);
+}
+esp_err_t ValidateBoundedWordDescriptor(const BoundedWordDescriptor& descriptor)
+{
+    struct View {const BoundedWordSession& session;uint32_t total_count;};
+    return LocalDescriptorSemanticsValid(View{descriptor,descriptor.total_count})?ESP_OK:ESP_ERR_INVALID_STATE;
+}
+size_t RetainedWordDescriptorMaxBytes(){return kLocalDescriptorMaxFileBytes;}
+
+const char* RetainedWordSessionPath(protocol::word_study_v1::Mode mode, bool backup)
+{
+    SessionPaths paths{};
+    return GetSessionPaths(mode, &paths) ? (backup ? paths.backup : paths.primary) : nullptr;
+}
+
+bool IsRetainedWordSessionId(const std::array<char, 37>& session_id)
+{
+    if (session_id[36] != '\0') return false;
+    for (size_t i = 0; i < 36; ++i) {
+        const char c = session_id[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-') return false;
+        } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+esp_err_t DecodeRetainedWordCursor(const uint8_t* bytes, size_t size, RetainedWordCursor* cursor)
+{
+    if (cursor == nullptr) return ESP_ERR_INVALID_ARG;
+    *cursor = {};
+    if (bytes == nullptr) return ESP_ERR_INVALID_ARG;
+    if (size != sizeof(SessionCursorRecord)) return ESP_ERR_INVALID_SIZE;
+    SessionCursorRecord record{};
+    std::memcpy(&record, bytes, sizeof(record));
+    if (record.magic != kSessionCursorMagic || record.version != kSessionCursorVersion ||
+        record.paused > 1 || record.crc != Crc32(&record, sizeof(record)-sizeof(record.crc)))
+        return ESP_ERR_INVALID_CRC;
+    RetainedWordCursor parsed;
+    std::copy(std::begin(record.session_id), std::end(record.session_id), parsed.session_id.begin());
+    if (!IsRetainedWordSessionId(parsed.session_id) ||
+        std::any_of(std::begin(record.reserved), std::end(record.reserved), [](char c) { return c != 0; }))
+        return ESP_ERR_INVALID_RESPONSE;
+    parsed.paused = record.paused != 0;
+    *cursor = parsed;
+    return ESP_OK;
+}
 
 
 esp_err_t CompactWordSessionData(
@@ -2439,6 +3635,25 @@ esp_err_t ClearPersistedWordSession(protocol::word_study_v1::Mode mode)
         "word-session-clear", ClearSessionTransaction, &context);
 }
 
+esp_err_t ClearPersistedWordSessionIfMatches(protocol::word_study_v1::Mode mode,
+    const std::string& session_id, uint32_t generation)
+{
+    struct Context { protocol::word_study_v1::Mode mode; const std::string* id; uint32_t generation; };
+    Context context{mode, &session_id, generation};
+    const auto transaction = [](void* opaque) -> esp_err_t {
+        const auto& ctx = *static_cast<Context*>(opaque);
+        if (ctx.generation != GetDeckScopeGeneration()) return ESP_ERR_INVALID_STATE;
+        PersistedWordSession current;
+        const esp_err_t result = LoadSessionSlotRaw(ctx.mode, &current);
+        if (result == ESP_ERR_NOT_FOUND) return ESP_OK;
+        if (result != ESP_OK) return result;
+        if (current.remote.session_id != *ctx.id) return ESP_ERR_INVALID_STATE;
+        ClearSessionContext clear{ctx.mode};
+        return ClearSessionTransaction(&clear);
+    };
+    return ExecuteWithStorageLease("word-session-retire", transaction, &context, true);
+}
+
 esp_err_t CommitWordObservation(
     const DurableWordObservation& observation,
     const PersistedWordSession& advanced_session)
@@ -2527,15 +3742,99 @@ esp_err_t ReadWordOutboxSnapshot(WordOutboxSnapshot* snapshot)
     return ExecuteWithStorageLease("word-outbox-snapshot", SnapshotTransaction, snapshot);
 }
 
-esp_err_t PrepareWordObservationOutboxForSleep(int64_t deadline_us)
+// ----- Local (offline) long-sequence descriptor durable APIs ----------------
+// All I/O runs on the StorageService sole owner via ExecuteWithStorageLease
+// (+ SleepLease). UI reaches these through the persist worker, never directly.
+// Kept BEFORE PrepareWordObservationOutboxForSleep so the existing host replay
+// fixture's section() boundaries stay unchanged.
+
+esp_err_t SaveLocalWordEligibility(const LocalWordEligibility& eligibility)
 {
-    OutboxMaintenanceContext context;
-    context.for_sleep = true;
-    context.deadline_us = deadline_us;
-    // Sleep quiescing rejects new SleepLeases. PowerCoordinator calls this
-    // only after existing storage blockers are drained, so submit directly to
-    // the sole storage owner.
-    return RunOutboxMaintenance(&context, "word-outbox-sleep-compact");
+    auto transaction = [](void* opaque) -> esp_err_t
+    { return WriteEligibilityRaw(*static_cast<const LocalWordEligibility*>(opaque)); };
+    return ExecuteWithStorageLease("word-eligibility-save", transaction,
+                                   const_cast<LocalWordEligibility*>(&eligibility));
+}
+
+esp_err_t LoadLocalWordEligibility(const std::string& round_id, LocalWordEligibility* out)
+{
+    if (out == nullptr)
+        return ESP_ERR_INVALID_ARG;
+    struct Context
+    {
+        const std::string* id;
+        LocalWordEligibility* out;
+    } context{&round_id, out};
+    auto transaction = [](void* opaque) -> esp_err_t
+    {
+        if (!wqn::IsWordDeckScopeReady()) return ESP_ERR_INVALID_STATE;
+        auto* c = static_cast<Context*>(opaque);
+        return ReadEligibilityRaw(*c->id, c->out);
+    };
+    *out = {};
+    return ExecuteWithStorageLease("word-eligibility-load", transaction, &context);
+}
+
+esp_err_t SaveLocalWordSessionDescriptor(
+    const LocalWordSessionDescriptor& descriptor)
+{
+    SaveLocalDescriptorContext context{&descriptor, ESP_OK};
+    return ExecuteWithStorageLease(
+        "word-local-descriptor-save",
+        SaveLocalDescriptorTransaction, &context);
+}
+
+esp_err_t LoadLocalWordSessionDescriptor(
+    const std::string& session_id,
+    LocalWordSessionDescriptor* out)
+{
+    if (out == nullptr) return ESP_ERR_INVALID_ARG;
+    *out = {};
+    LoadLocalDescriptorContext context{&session_id, out, ESP_OK};
+    return ExecuteWithStorageLease(
+        "word-local-descriptor-load",
+        LoadLocalDescriptorTransaction, &context);
+}
+
+esp_err_t PruneLocalWordSessionDescriptors(
+    const std::string& active_session_id)
+{
+    struct Context {
+        const std::string* active;
+        esp_err_t result;
+    } context{&active_session_id, ESP_OK};
+    auto transaction = [](void* opaque) -> esp_err_t {
+        auto* ctx = static_cast<Context*>(opaque);
+        ctx->result = PruneLocalDescriptorsImpl(*ctx->active);
+        return ctx->result;
+    };
+    return ExecuteWithStorageLease(
+        "word-local-descriptor-prune", transaction, &context);
+}
+
+esp_err_t CollectRetainedLocalSnapshots(LocalDescriptorRetention* out)
+{
+    if (out == nullptr) return ESP_ERR_INVALID_ARG;
+    out->pinned_sha256.clear();
+    CollectRetainedContext context{out, ESP_OK};
+    return ExecuteWithStorageLease(
+        "word-local-descriptor-collect",
+        CollectRetainedLocalSnapshotsTransaction, &context);
+}
+
+esp_err_t PrepareWordObservationOutboxForSleep(int64_t deadline_us, uint32_t generation)
+{
+    if (deadline_us <= 0 || esp_timer_get_time() >= deadline_us) return ESP_ERR_TIMEOUT;
+    auto lease = runtime::SleepLease::TryAcquireStoragePreparation(
+        generation, "word-outbox-sleep-compact", __FILE__, __LINE__);
+    if (!lease) return ESP_ERR_INVALID_STATE;
+    auto* request = new (std::nothrow) SleepOutboxMaintenanceRequest(std::move(lease), deadline_us);
+    if (request == nullptr) return ESP_ERR_NO_MEM;
+    // Neither payload nor completion refers to this caller's stack. The owner
+    // retains both and the blocker when a running VFS step outlives the wait.
+    return services::ExecuteOwnedStorageTransactionUntil(
+        SleepOutboxMaintenanceTransaction, request, CleanupSleepOutboxMaintenance,
+        "word-outbox-sleep-compact", deadline_us);
 }
 
 }  // namespace wqn

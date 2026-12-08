@@ -1,4 +1,6 @@
 #include "note_store.h"
+#include "runtime/bounded_note_session.h"
+#include <new>
 
 #include <algorithm>
 #include <cerrno>
@@ -146,6 +148,32 @@ bool AppendString(std::vector<uint8_t>* output, const std::string& value, size_t
     return output->size() <= kMaxSessionPayloadBytes;
 }
 
+
+template<class T>
+void AppendScalar(wqn::storage_codec::Comparator* output, T value)
+{
+    output->Append(&value, sizeof(value));
+}
+template<class Text>
+bool AppendString(wqn::storage_codec::Comparator* output, const Text& value, size_t maximum)
+{
+    const std::string_view text = wqn::storage_codec::View(value);
+    if (output == nullptr || text.size() > maximum || text.size() > UINT16_MAX) return false;
+    AppendScalar<uint16_t>(output, static_cast<uint16_t>(text.size()));
+    output->Append(text.data(), text.size());
+    return output->size() <= kMaxSessionPayloadBytes;
+}
+// Only the recovery comparator needs fixed text; normal vector encoding keeps
+// its established std::string conversion and allocation policy.
+template<size_t N>
+bool CopySessionText(char* output, size_t output_size, const wqn::storage_codec::Text<N>& value)
+{
+    if (output == nullptr || output_size == 0 || value.size() >= output_size) return false;
+    std::memset(output, 0, output_size);
+    std::memcpy(output, value.data(), value.size());
+    return true;
+}
+
 class PayloadReader {
 public:
     PayloadReader(const uint8_t* bytes, size_t size) : bytes_(bytes), size_(size) {}
@@ -167,6 +195,16 @@ public:
             return false;
         }
         value->assign(reinterpret_cast<const char*>(bytes_ + offset_), length);
+        offset_ += length;
+        return true;
+    }
+
+    template<size_t N>
+    bool String(wqn::storage_codec::Text<N>* value, size_t maximum)
+    {
+        uint16_t length = 0;
+        if (value == nullptr || !Scalar(&length) || length > maximum ||
+            offset_ + length > size_ || !value->assign(reinterpret_cast<const char*>(bytes_ + offset_), length)) return false;
         offset_ += length;
         return true;
     }
@@ -196,9 +234,100 @@ bool ValidAction(uint8_t value)
         static_cast<uint8_t>(wqn::protocol::note_study_v1::ObservationAction::kSessionPaused);
 }
 
-bool EncodeSession(
-    const wqn::PersistedNoteSession& session,
-    std::vector<uint8_t>* payload)
+template <typename Session>
+bool DecodeSessionPayloadInto(
+    const uint8_t* bytes, size_t size,
+    Session* session)
+{
+    using namespace wqn::protocol::note_study_v1;
+    if (session == nullptr) return false;
+    if (bytes == nullptr) return false;
+    PayloadReader reader(bytes, size);
+    uint8_t active = 0;
+    uint8_t paused = 0;
+    uint8_t mode = 0;
+    uint8_t ordering = 0;
+    uint8_t include_archived = 0;
+    uint8_t has_more = 0;
+    uint32_t optional_count = 0;
+    Session& parsed = *session;
+    if (!reader.Scalar(&active) || !reader.Scalar(&paused) ||
+        !reader.Scalar(&mode) || !reader.Scalar(&ordering) ||
+        !reader.Scalar(&include_archived) || !reader.Scalar(&has_more) ||
+        !reader.Scalar(&parsed.position) || !reader.Scalar(&optional_count) ||
+        !reader.Scalar(&parsed.remote.next_sequence) ||
+        !reader.Scalar(&parsed.remote.progress_revision) ||
+        !reader.String(&parsed.remote.session_id, 36) ||
+        !reader.String(&parsed.remote.seed, 64) ||
+        !reader.String(&parsed.remote.notebook_id, 36) ||
+        !reader.String(&parsed.remote.cursor, kMaxSessionCursorBytes) ||
+        !ValidMode(mode) || !ValidOrdering(ordering) || optional_count > 500 ||
+        active > 1 || paused > 1 || include_archived > 1 || has_more > 1) {
+        return false;
+    }
+    parsed.active = active == 1;
+    parsed.paused = paused == 1;
+    parsed.remote.mode = static_cast<Mode>(mode);
+    parsed.remote.ordering = static_cast<Ordering>(ordering);
+    parsed.remote.include_archived = include_archived == 1;
+    parsed.remote.has_more = has_more == 1;
+    parsed.remote.optional_count = static_cast<int>(optional_count);
+
+    uint16_t count = 0;
+    if (!reader.Scalar(&count) || count > kMaxSnapshot) return false;
+    parsed.remote.snapshot.reserve(count);
+    for (uint16_t index = 0; index < count; ++index) {
+        wqn::StoredNotePackSnapshot snapshot;
+        wqn::storage_codec::Text<64> notebook_id;
+        wqn::storage_codec::Text<64> sha256;
+        if (!reader.String(&notebook_id, 36) ||
+            !reader.Scalar(&snapshot.content_revision) ||
+            !reader.Scalar(&snapshot.pack_revision) ||
+            !reader.String(&sha256, 64) ||
+            !CopySessionText(snapshot.notebook_id, sizeof(snapshot.notebook_id), notebook_id) ||
+            !CopySessionText(snapshot.sha256, sizeof(snapshot.sha256), sha256)) {
+            return false;
+        }
+        parsed.remote.snapshot.push_back(std::move(snapshot));
+    }
+    if (!reader.Scalar(&count) || count > kMaxSessionItems) return false;
+    parsed.remote.items.reserve(count);
+    for (uint16_t index = 0; index < count; ++index) {
+        wqn::StoredNoteSessionItem item;
+        wqn::storage_codec::Text<64> item_id;
+        wqn::storage_codec::Text<64> notebook_id;
+        wqn::storage_codec::Text<64> last_opened_at;
+        if (!reader.String(&item_id, 36) ||
+            !reader.String(&notebook_id, 36) ||
+            !reader.Scalar(&item.ordinal) ||
+            !reader.String(&last_opened_at, 32) ||
+            !CopySessionText(item.item_id, sizeof(item.item_id), item_id) ||
+            !CopySessionText(item.notebook_id, sizeof(item.notebook_id), notebook_id) ||
+            !CopySessionText(item.last_opened_at, sizeof(item.last_opened_at), last_opened_at)) {
+            return false;
+        }
+        parsed.remote.items.push_back(std::move(item));
+    }
+    if (!reader.finished() || parsed.position > parsed.remote.items.size()) return false;
+    if (!wqn::storage_codec::Complete(parsed.remote.snapshot)) return false;
+    if (!wqn::storage_codec::Complete(parsed.remote.items)) return false;
+    return true;
+}
+
+bool DecodeSessionPayload(const uint8_t* bytes, size_t size,
+    wqn::PersistedNoteSession* session)
+{
+    if (session == nullptr) return false;
+    wqn::PersistedNoteSession parsed;
+    if (!DecodeSessionPayloadInto(bytes, size, &parsed)) return false;
+    *session = std::move(parsed);
+    return true;
+}
+
+template <typename Session, typename Output>
+bool EncodeSessionInto(
+    const Session& session,
+    Output* payload)
 {
     if (payload == nullptr || session.remote.snapshot.size() > kMaxSnapshot ||
         session.remote.items.size() > kMaxSessionItems ||
@@ -243,81 +372,16 @@ bool EncodeSession(
     return payload->size() <= kMaxSessionPayloadBytes;
 }
 
+bool EncodeSession(const wqn::PersistedNoteSession& session, std::vector<uint8_t>* payload)
+{
+    return EncodeSessionInto(session, payload);
+}
+
 bool DecodeSession(
     const std::vector<uint8_t>& payload,
     wqn::PersistedNoteSession* session)
 {
-    using namespace wqn::protocol::note_study_v1;
-    if (session == nullptr) return false;
-    PayloadReader reader(payload.data(), payload.size());
-    uint8_t active = 0;
-    uint8_t paused = 0;
-    uint8_t mode = 0;
-    uint8_t ordering = 0;
-    uint8_t include_archived = 0;
-    uint8_t has_more = 0;
-    uint32_t optional_count = 0;
-    wqn::PersistedNoteSession parsed;
-    if (!reader.Scalar(&active) || !reader.Scalar(&paused) ||
-        !reader.Scalar(&mode) || !reader.Scalar(&ordering) ||
-        !reader.Scalar(&include_archived) || !reader.Scalar(&has_more) ||
-        !reader.Scalar(&parsed.position) || !reader.Scalar(&optional_count) ||
-        !reader.Scalar(&parsed.remote.next_sequence) ||
-        !reader.Scalar(&parsed.remote.progress_revision) ||
-        !reader.String(&parsed.remote.session_id, 36) ||
-        !reader.String(&parsed.remote.seed, 64) ||
-        !reader.String(&parsed.remote.notebook_id, 36) ||
-        !reader.String(&parsed.remote.cursor, kMaxSessionCursorBytes) ||
-        !ValidMode(mode) || !ValidOrdering(ordering) || optional_count > 500 ||
-        active > 1 || paused > 1 || include_archived > 1 || has_more > 1) {
-        return false;
-    }
-    parsed.active = active == 1;
-    parsed.paused = paused == 1;
-    parsed.remote.mode = static_cast<Mode>(mode);
-    parsed.remote.ordering = static_cast<Ordering>(ordering);
-    parsed.remote.include_archived = include_archived == 1;
-    parsed.remote.has_more = has_more == 1;
-    parsed.remote.optional_count = static_cast<int>(optional_count);
-
-    uint16_t count = 0;
-    if (!reader.Scalar(&count) || count > kMaxSnapshot) return false;
-    parsed.remote.snapshot.reserve(count);
-    for (uint16_t index = 0; index < count; ++index) {
-        wqn::StoredNotePackSnapshot snapshot;
-        std::string notebook_id;
-        std::string sha256;
-        if (!reader.String(&notebook_id, 36) ||
-            !reader.Scalar(&snapshot.content_revision) ||
-            !reader.Scalar(&snapshot.pack_revision) ||
-            !reader.String(&sha256, 64) ||
-            !CopyFixedText(snapshot.notebook_id, sizeof(snapshot.notebook_id), notebook_id) ||
-            !CopyFixedText(snapshot.sha256, sizeof(snapshot.sha256), sha256)) {
-            return false;
-        }
-        parsed.remote.snapshot.push_back(std::move(snapshot));
-    }
-    if (!reader.Scalar(&count) || count > kMaxSessionItems) return false;
-    parsed.remote.items.reserve(count);
-    for (uint16_t index = 0; index < count; ++index) {
-        wqn::StoredNoteSessionItem item;
-        std::string item_id;
-        std::string notebook_id;
-        std::string last_opened_at;
-        if (!reader.String(&item_id, 36) ||
-            !reader.String(&notebook_id, 36) ||
-            !reader.Scalar(&item.ordinal) ||
-            !reader.String(&last_opened_at, 32) ||
-            !CopyFixedText(item.item_id, sizeof(item.item_id), item_id) ||
-            !CopyFixedText(item.notebook_id, sizeof(item.notebook_id), notebook_id) ||
-            !CopyFixedText(item.last_opened_at, sizeof(item.last_opened_at), last_opened_at)) {
-            return false;
-        }
-        parsed.remote.items.push_back(std::move(item));
-    }
-    if (!reader.finished() || parsed.position > parsed.remote.items.size()) return false;
-    *session = std::move(parsed);
-    return true;
+    return DecodeSessionPayload(payload.data(), payload.size(), session);
 }
 
 esp_err_t AtomicWrite(
@@ -394,20 +458,27 @@ esp_err_t LoadSessionFile(const char* path, wqn::PersistedNoteSession* session)
 {
     if (session == nullptr) return ESP_ERR_INVALID_ARG;
     FILE* file = std::fopen(path, "rb");
-    if (file == nullptr) return errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
+    if (file == nullptr) {
+        return errno == ENOENT ? ESP_ERR_NOT_FOUND : errno == ENOMEM ? ESP_ERR_NO_MEM : ESP_FAIL;
+    }
     SessionHeader header = {};
     const bool header_ok = std::fread(&header, 1, sizeof(header), file) == sizeof(header);
-    if (!header_ok || header.magic != kSessionMagic ||
+    const bool header_io_error = std::ferror(file) != 0 || (!header_ok && !std::feof(file));
+    if (header_io_error || !header_ok || header.magic != kSessionMagic ||
         header.version != kSessionSchemaVersion ||
         header.payload_size > kMaxSessionPayloadBytes) {
-        std::fclose(file);
-        return ESP_ERR_INVALID_VERSION;
+        const bool closed = std::fclose(file) == 0;
+        return header_io_error || !closed ? ESP_FAIL : ESP_ERR_INVALID_VERSION;
     }
     std::vector<uint8_t> payload(header.payload_size);
     const bool payload_ok = payload.empty() ||
         std::fread(payload.data(), 1, payload.size(), file) == payload.size();
+    const bool unknown_payload_short_read = !payload_ok && !std::feof(file);
     const int trailing = std::fgetc(file);
-    std::fclose(file);
+    const bool read_error = std::ferror(file) != 0 || unknown_payload_short_read ||
+        (trailing == EOF && !std::feof(file));
+    const bool closed = std::fclose(file) == 0;
+    if (read_error || !closed) return ESP_FAIL;
     if (!payload_ok || trailing != EOF ||
         Crc32(payload.data(), payload.size()) != header.payload_crc) {
         return ESP_ERR_INVALID_CRC;
@@ -422,15 +493,26 @@ esp_err_t LoadSessionFile(const char* path, wqn::PersistedNoteSession* session)
 esp_err_t LoadSessionRaw(wqn::PersistedNoteSession* session)
 {
     if (session == nullptr) return ESP_ERR_INVALID_ARG;
+    // Only established absence or a recognized format/CRC/decode failure may
+    // repair from backup. I/O, allocation, admission and unknown errors retain
+    // both originals; they never authorize a destructive backup promotion.
+    const auto recoverable = [](esp_err_t error) {
+        return error == ESP_ERR_NOT_FOUND || error == ESP_ERR_INVALID_VERSION ||
+            error == ESP_ERR_INVALID_CRC || error == ESP_ERR_INVALID_RESPONSE;
+    };
     esp_err_t result = LoadSessionFile(kSessionPath, session);
     if (result == ESP_OK) return ESP_OK;
-    if (!FileExists(kSessionBackupPath)) return result;
+    if (!recoverable(result)) return result;
     const esp_err_t backup_result = LoadSessionFile(kSessionBackupPath, session);
     if (backup_result == ESP_OK) {
         ESP_LOGW(kTag, "recovered note session from backup");
         return SaveSessionRaw(*session, true);
     }
-    return result;
+    // A missing primary does not establish an unused slot when its backup
+    // exists but is unreadable/corrupt. Propagate that failure so checkpoint
+    // and compaction callers cannot skip this session as NOT_FOUND.
+    if (result == ESP_ERR_NOT_FOUND) return backup_result;
+    return recoverable(backup_result) ? result : backup_result;
 }
 
 uint32_t RecordCrc(const OutboxRecord& record)
@@ -894,25 +976,6 @@ void ReconcileSession(
         if (session->remote.session_id != observation.session_id) {
             continue;
         }
-        // [last-viewed-pin] Replay opened actions into the pinned last-viewed
-        // label regardless of cursor progress: the observation commit hot path
-        // does not rewrite the session snapshot, so after a reboot the pins
-        // only exist in these outbox records until a checkpoint persists them.
-        if (observation.action ==
-            static_cast<uint8_t>(wqn::protocol::note_study_v1::ObservationAction::kOpened)) {
-            for (auto& item : session->remote.items) {
-                if (std::strcmp(item.item_id, observation.item_id) != 0) continue;
-                if (std::strcmp(item.last_opened_at, observation.occurred_at) != 0) {
-                    std::snprintf(
-                        item.last_opened_at,
-                        sizeof(item.last_opened_at),
-                        "%s",
-                        observation.occurred_at);
-                    *changed = true;
-                }
-                break;
-            }
-        }
         if (observation.sequence < session->remote.next_sequence) {
             continue;
         }
@@ -924,6 +987,47 @@ void ReconcileSession(
     }
 }
 
+
+// [last-viewed-pin] ACK/pending/suspended are lifecycle partitions, not time
+// order. Restore each item's latest retained opened fact by sequence across
+// ALL partitions, once. This also avoids treating an intermediate older pin
+// as a session mutation when the final snapshot was already checkpointed.
+void ReconcileSessionFromOutbox(
+    const OutboxScan& scan,
+    wqn::PersistedNoteSession* session,
+    bool* changed)
+{
+    if (session == nullptr || changed == nullptr) return;
+    ReconcileSession(scan.acknowledged, session, changed);
+    ReconcileSession(scan.pending, session, changed);
+    ReconcileSession(scan.suspended, session, changed);
+    for (auto& item : session->remote.items) {
+        const OutboxRecord* latest = nullptr;
+        const auto consider = [&](const auto& records) {
+            for (const OutboxRecord& record : records) {
+                if (record.action != static_cast<uint8_t>(
+                        wqn::protocol::note_study_v1::ObservationAction::kOpened) ||
+                    session->remote.session_id != record.session_id ||
+                    std::strcmp(item.item_id, record.item_id) != 0) {
+                    continue;
+                }
+                if (latest == nullptr || record.sequence > latest->sequence) {
+                    latest = &record;
+                }
+            }
+        };
+        consider(scan.acknowledged);
+        consider(scan.pending);
+        consider(scan.suspended);
+        if (latest != nullptr &&
+            std::strcmp(item.last_opened_at, latest->occurred_at) != 0) {
+            std::snprintf(item.last_opened_at, sizeof(item.last_opened_at),
+                          "%s", latest->occurred_at);
+            *changed = true;
+        }
+    }
+}
+
 esp_err_t CheckpointSessionFromOutbox(const OutboxScan& scan)
 {
     wqn::PersistedNoteSession session;
@@ -931,9 +1035,7 @@ esp_err_t CheckpointSessionFromOutbox(const OutboxScan& scan)
     if (load_result == ESP_ERR_NOT_FOUND) return ESP_OK;
     ESP_RETURN_ON_ERROR(load_result, kTag, "load session for outbox checkpoint");
     bool changed = false;
-    ReconcileSession(scan.acknowledged, &session, &changed);
-    ReconcileSession(scan.pending, &session, &changed);
-    ReconcileSession(scan.suspended, &session, &changed);
+    ReconcileSessionFromOutbox(scan, &session, &changed);
     if (changed) {
         ESP_RETURN_ON_ERROR(
             SaveSessionRaw(session), kTag, "checkpoint session before outbox compaction");
@@ -971,9 +1073,7 @@ esp_err_t LoadSessionTransaction(void* opaque)
     OutboxScan* scan = nullptr;
     ESP_RETURN_ON_ERROR(EnsureOutboxCache(&scan), kTag, "load note outbox");
     bool changed = false;
-    ReconcileSession(scan->acknowledged, session, &changed);
-    ReconcileSession(scan->pending, session, &changed);
-    ReconcileSession(scan->suspended, session, &changed);
+    ReconcileSessionFromOutbox(*scan, session, &changed);
     if (changed) {
         ESP_RETURN_ON_ERROR(SaveSessionRaw(*session), kTag, "repair note session cursor");
     }
@@ -1300,6 +1400,88 @@ esp_err_t ExecuteWithStorageLease(
 }  // namespace
 
 namespace wqn {
+
+// Recovery uses the actual native codec, without scope/cache checks or backup
+// repair. Canonical bytes are required; unsupported/ambiguous data stays held.
+esp_err_t DecodeRetainedNoteSessionBytes(const uint8_t* bytes, size_t size,
+    PersistedNoteSession* output)
+{
+    if (bytes == nullptr || output == nullptr) return ESP_ERR_INVALID_ARG;
+    if (size < sizeof(SessionHeader) || size > sizeof(SessionHeader) + kMaxSessionPayloadBytes)
+        return ESP_ERR_INVALID_SIZE;
+    SessionHeader header{};
+    std::memcpy(&header, bytes, sizeof(header));
+    if (header.magic != kSessionMagic) return ESP_ERR_INVALID_VERSION;
+    if (header.version > kSessionSchemaVersion || header.reserved != 0) return ESP_ERR_INVALID_STATE;
+    if (header.version != kSessionSchemaVersion) return ESP_ERR_INVALID_VERSION;
+    if (header.payload_size != size - sizeof(header)) return ESP_ERR_INVALID_SIZE;
+    const uint8_t* payload = bytes + sizeof(header);
+    if (Crc32(payload, header.payload_size) != header.payload_crc) return ESP_ERR_INVALID_CRC;
+    PersistedNoteSession parsed;
+    if (!DecodeSessionPayload(payload, header.payload_size, &parsed)) return ESP_ERR_INVALID_RESPONSE;
+    std::vector<uint8_t> canonical;
+    if (!EncodeSession(parsed, &canonical) || canonical.size() != header.payload_size ||
+        std::memcmp(canonical.data(), payload, canonical.size()) != 0) return ESP_ERR_INVALID_STATE;
+    *output = std::move(parsed);
+    return ESP_OK;
+}
+
+static esp_err_t ReadBoundedSessionPayload(const uint8_t* bytes, size_t size,
+    const uint8_t** payload, size_t* payload_size)
+{
+    if (bytes == nullptr) return ESP_ERR_INVALID_ARG;
+    if (size < sizeof(SessionHeader) || size > sizeof(SessionHeader) + kMaxSessionPayloadBytes)
+        return ESP_ERR_INVALID_SIZE;
+    SessionHeader header{};
+    std::memcpy(&header, bytes, sizeof(header));
+    if (header.magic != kSessionMagic) return ESP_ERR_INVALID_VERSION;
+    if (header.version > kSessionSchemaVersion || header.reserved != 0) return ESP_ERR_INVALID_STATE;
+    if (header.version != kSessionSchemaVersion) return ESP_ERR_INVALID_VERSION;
+    if (header.payload_size != size - sizeof(header)) return ESP_ERR_INVALID_SIZE;
+    const auto* value = bytes + sizeof(header);
+    if (Crc32(value, header.payload_size) != header.payload_crc) return ESP_ERR_INVALID_CRC;
+    *payload = value;
+    *payload_size = header.payload_size;
+    return ESP_OK;
+}
+
+esp_err_t MatchBoundedRetainedNoteSessionBytes(const uint8_t* bytes, size_t size,
+    const BoundedNoteSession& expected)
+{
+    const uint8_t* payload = nullptr;
+    size_t payload_size = 0;
+    const auto error = ReadBoundedSessionPayload(bytes, size, &payload, &payload_size);
+    if (error != ESP_OK) return error;
+    storage_codec::Comparator comparison(payload, payload_size);
+    return EncodeSessionInto(expected, &comparison) && comparison.matches() ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
+}
+
+esp_err_t DecodeBoundedRetainedNoteSessionBytes(const uint8_t* bytes, size_t size,
+    BoundedNoteSession* output)
+{
+    if (output == nullptr) return ESP_ERR_INVALID_ARG;
+    const uint8_t* payload = nullptr;
+    size_t payload_size = 0;
+    const auto error = ReadBoundedSessionPayload(bytes, size, &payload, &payload_size);
+    if (error != ESP_OK) return error;
+    // Caller supplies discardable large scratch storage, never an owner stack
+    // local. Placement construction performs no allocation.
+    new (output) BoundedNoteSession{};
+    if (!DecodeSessionPayloadInto(payload, payload_size, output)) return ESP_ERR_INVALID_RESPONSE;
+    wqn::storage_codec::Comparator canonical(payload, payload_size);
+    if (!EncodeSessionInto(*output, &canonical) || !canonical.matches()) return ESP_ERR_INVALID_STATE;
+    return ESP_OK;
+}
+
+size_t RetainedNoteSessionMaxBytes()
+{
+    return sizeof(SessionHeader) + kMaxSessionPayloadBytes;
+}
+
+const char* RetainedNoteSessionPath(bool backup)
+{
+    return backup ? kSessionBackupPath : kSessionPath;
+}
 
 esp_err_t CompactNoteSessionData(
     const protocol::note_study_v1::SessionData& source,

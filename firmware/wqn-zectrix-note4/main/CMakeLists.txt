@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS
         "main.cpp"
+        "runtime/ota_boot_state.cpp"
         "ai_feature.cpp"
         "ai_history.cpp"
         "ai_session.cpp"
@@ -21,7 +22,32 @@ idf_component_register(
         "pcf8563.cpp"
         "provision_manager.cpp"
         "runtime/storage_schema.cpp"
+        "runtime/storage_preservation_boot.cpp"
         "runtime/storage_temp_file_lease.cpp"
+        "runtime/storage_evidence.cpp"
+        "runtime/storage_evidence_mode.cpp"
+        "runtime/recovery_nvs_guard.cpp"
+        "runtime/raw_flash_evidence.cpp"
+        "runtime/evidence_transfer.cpp"
+        "runtime/recovery_candidate.cpp"
+        "runtime/recovery_candidate_stage.cpp"
+        "runtime/recovery_install_material.cpp"
+        "runtime/recovery_install_evidence.cpp"
+        "runtime/recovery_candidate_journal.cpp"
+        "runtime/recovery_candidate_checkpoint.cpp"
+        "runtime/recovery_candidate_metadata.cpp"
+        "runtime/recovery_word_context.cpp"
+        "runtime/recovery_session_source.cpp"
+        "runtime/bounded_word_eligibility.cpp"
+        "runtime/recovery_journal.cpp"
+        "runtime/recovery_journal_source.cpp"
+        "runtime/recovery_reconstructed_candidate.cpp"
+        "runtime/recovery_native_state.cpp"
+        "runtime/recovery_material_policy.cpp"
+        "runtime/recovery_pack_source.cpp"
+        "runtime/recovery_content_binding.cpp"
+        "runtime/recovery_descriptor_binding.cpp"
+        "runtime/recovery_word_traversal.cpp"
         "runtime/pack_stream_path_lease.cpp"
         "runtime/memory_diagnostics.cpp"
         "runtime/wall_clock.cpp"
@@ -29,6 +55,12 @@ idf_component_register(
         "services/connectivity_service.cpp"
         "services/audio_service.cpp"
         "services/storage_service.cpp"
+        "services/storage_recovery_service.cpp"
+        "services/storage_recovery_export.cpp"
+        "services/storage_recovery_receipts.cpp"
+        "services/storage_recovery_verification.cpp"
+        "services/storage_recovery_plan.cpp"
+        "services/storage_recovery_candidate.cpp"
         "services/sync_service.cpp"
         "sse_chunk.cpp"
         "storage.cpp"
@@ -37,6 +69,7 @@ idf_component_register(
         "ui/clock.cpp"
         "ui/cloud_runner.cpp"
         "ui/persist_worker.cpp"
+        "ui/storage_recovery_ui.cpp"
         "ui/diagnostics.cpp"
         "ui/graphics.cpp"
         "ui/ui_fonts.c"
@@ -87,6 +120,7 @@ idf_component_register(
         "problem_app.cpp"
         "word_pack.cpp"
         "word_app.cpp"
+        "word_local_session.cpp"
         "word_study_store.cpp"
         "wqn_api.cpp"
         "wqn_api_stream.cpp"
@@ -94,6 +128,7 @@ idf_component_register(
         "stdpro_ws_transport.cpp"
     INCLUDE_DIRS "."
     REQUIRES
+        recovery_usb
         driver
         esp_hw_support
         esp_http_server
@@ -129,6 +164,13 @@ if(CONFIG_WQN_WIFI_STA_ENABLE AND NOT CONFIG_WQN_DEVICE_CONTROL_V3_ENABLE)
     message(FATAL_ERROR
         "WiFi-enabled firmware must use device-control v3; legacy /poll pairing returns HTTP 426")
 endif()
+
+# Intercept undefined SDK/application references across the NVS component
+# boundary. PHY init/store share one object, so wrapping the PHY helper itself
+# cannot protect its internal call. Normal boot and the storage owner retain
+# the existing NVS API; boot recovery refuses all other readwrite opens.
+target_link_options(${COMPONENT_LIB} INTERFACE
+    "-Wl,--wrap=nvs_open" "-Wl,--wrap=nvs_open_from_partition")
 
 set(WQN_API_BASE "" CACHE STRING "Override the WQN ESP32 API base URL")
 set(WQN_VOICE_WS_URL "" CACHE STRING "Override the full STD/PRO and Flash v2 WebSocket URL")

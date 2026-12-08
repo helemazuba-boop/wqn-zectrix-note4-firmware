@@ -5,6 +5,7 @@
 #include <utility>
 #include <vector>
 #include "device_protocol/word_study.h"
+#include "runtime/session_codec_storage.h"
 constexpr int ESP_OK=0, ESP_FAIL=1, ESP_ERR_INVALID_ARG=2, ESP_ERR_INVALID_STATE=3;
 constexpr int ESP_ERR_INVALID_RESPONSE=4, ESP_ERR_INVALID_SIZE=5, ESP_ERR_TIMEOUT=6;
 constexpr char kTag[]="host";
@@ -20,6 +21,15 @@ namespace wqn {
 template<typename T> using WordStorePsramAllocator=std::allocator<T>;
 enum class WordPresentationPhase : uint8_t { kFront=0,kBack=1 };
 struct WordPackIndex {};
+// [deck-autorepair] Minimal real struct matching main/word_app.h so the
+// WordCloudResult extraction (std::vector<wqn::WordDeckInfo> catalog) compiles.
+// This is the actual payload the bulk runner builds, not a stub of the
+// behaviour under test (snapshot coalescing).
+struct WordDeckInfo {
+    std::string deck_id;
+    std::string title;
+    size_t entry_count = 0;
+};
 @@STRUCTS@@
 }
 using S=wqn::PersistedWordSession;

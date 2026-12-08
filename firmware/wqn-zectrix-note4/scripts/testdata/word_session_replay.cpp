@@ -4,7 +4,9 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <new>
 #include <string>
+#include <utility>
 #include <vector>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -17,6 +19,7 @@ constexpr esp_err_t ESP_ERR_INVALID_STATE = 0x103;
 constexpr esp_err_t ESP_ERR_INVALID_SIZE = 0x104;
 constexpr esp_err_t ESP_ERR_NOT_FOUND = 0x105;
 constexpr esp_err_t ESP_ERR_NO_MEM = 0x101;
+constexpr esp_err_t ESP_ERR_TIMEOUT = 0x107;
 constexpr const char* kTag = "replay-fixture";
 @@BATCH_ENABLED@@
 void FixtureLog(const char*, const char*, ...) {}
@@ -45,6 +48,7 @@ struct PersistedWordSession {
         uint64_t next_sequence = 0;
         std::vector<Item> items;
         std::string cursor;
+        bool has_more = false;
     } remote;
     uint32_t position = 0;
     WordPresentationPhase phase = WordPresentationPhase::kFront;
@@ -55,6 +59,8 @@ struct PersistedWordSession {
 template <typename T> using WordStorePsramAllocator = std::allocator<T>;
 uint32_t scope_generation = 7;
 uint32_t GetDeckScopeGeneration() { return scope_generation; }
+bool scope_ready=true;
+bool IsWordDeckScopeReady() { return scope_ready; }
 constexpr size_t kWordObservationOutboxCapacity = 1000;
 @@MAINTENANCE_GATE@@
 enum class OutboxSuspendReason : uint8_t { kProtocol = 1 };
@@ -93,6 +99,7 @@ Session disk[7];
 bool present[7] = {};
 OutboxScan journal, cache;
 bool cache_loaded = false, cursor_found = false, cursor_paused = false;
+esp_err_t cursor_read_error = ESP_OK;
 esp_err_t read_error = ESP_OK, scan_error = ESP_OK;
 esp_err_t save_error = ESP_OK, compact_error = ESP_OK;
 int reads = 0, scans = 0, saves = 0, compactions = 0, cursor_reads = 0;
@@ -215,8 +222,10 @@ esp_err_t CompactCachedOutbox(OutboxScan* scan) {
     journal = *scan;
     return ESP_OK;
 }
-bool ReadSessionCursorPaused(Mode, const std::string& session_id, bool* out) {
+bool ReadSessionCursorPaused(Mode, const std::string& session_id, bool* out, esp_err_t* error = nullptr) {
     ++cursor_reads;
+    if (error) *error = cursor_read_error;
+    if (cursor_read_error != ESP_OK) return false;
     if (!cursor_found || session_id != sid) return false;
     *out = cursor_paused;
     return true;
@@ -236,21 +245,30 @@ enum class SleepBlocker { kStorage };
 int active_leases = 0, acquired_leases = 0, released_leases = 0;
 bool lease_allowed = true;
 struct SleepLease {
-    bool held;
+    bool held=false;
+    SleepLease()=default;
     explicit SleepLease(bool acquired) : held(acquired) {
         if (held) { ++active_leases; ++acquired_leases; }
     }
     SleepLease(const SleepLease&) = delete;
-    ~SleepLease() { if (held) { --active_leases; ++released_leases; } }
+    SleepLease(SleepLease&& other) : held(std::exchange(other.held,false)) {}
+    ~SleepLease() { Reset(); }
+    void Reset() { if (held) { held=false; --active_leases; ++released_leases; } }
     explicit operator bool() const { return held; }
     static SleepLease TryAcquire(SleepBlocker, const char*, const char*, int) {
         return SleepLease(lease_allowed);
+    }
+    static SleepLease TryAcquireStoragePreparation(uint32_t generation, const char*, const char*, int) {
+        return SleepLease(generation!=0);
     }
 };
 }
 namespace wqn::services {
 esp_err_t ExecuteForegroundStorageTransaction(esp_err_t (*)(void*), void*, const char*);
 using StorageTransaction = esp_err_t (*)(void*);
+using StorageContextCleanup = void (*)(void*);
+esp_err_t ExecuteOwnedStorageTransactionUntil(StorageTransaction,void*,StorageContextCleanup,const char*,int64_t);
+int owned_dispatches=0;
 int dispatches = 0, inject_at = 0, fail_dispatch_at = 0;
 bool lease_expected = true, lease_continuous = true;
 std::function<void()> interleave;
@@ -265,6 +283,13 @@ esp_err_t ExecuteStorageTransactionNamed(StorageTransaction transaction, void* c
 }
 @@MAINTENANCE_DRIVER@@
 namespace wqn::services {
+esp_err_t ExecuteOwnedStorageTransactionUntil(StorageTransaction transaction,void* context,
+        StorageContextCleanup cleanup,const char*,int64_t deadline) {
+    ++owned_dispatches;
+    const auto result=transaction(context);
+    cleanup(context);
+    return esp_timer_get_time()>=deadline ? ESP_ERR_TIMEOUT : result;
+}
 esp_err_t ExecuteForegroundStorageTransaction(esp_err_t (*transaction)(void*), void* context, const char* owner) {
     return ExecuteStorageTransactionNamed(transaction, context, owner);
 }
@@ -277,6 +302,7 @@ void Check(bool condition, const char* name) {
     condition ? ++passes : ++failures;
 }
 void Reset() {
+    wqn::scope_ready = true;
     for (auto& session : disk) session = {};
     std::fill(std::begin(present), std::end(present), false);
     present[0] = present[1] = true;
@@ -290,6 +316,7 @@ void Reset() {
     journal = {}; cache = {}; cache_loaded = false;
     g_session_mutation_generation = 0; wqn::scope_generation = 7; fixture_now = 0;
     cursor_found = false; cursor_paused = false;
+    cursor_read_error = ESP_OK;
     read_error = scan_error = save_error = compact_error = ESP_OK;
     reads = scans = saves = compactions = cursor_reads = 0;
     fail_save_call = 0;
@@ -300,6 +327,7 @@ void Reset() {
     wqn::runtime::active_leases = wqn::runtime::acquired_leases = wqn::runtime::released_leases = 0;
     wqn::runtime::lease_allowed = true;
     wqn::services::dispatches = wqn::services::inject_at = wqn::services::fail_dispatch_at = 0;
+    wqn::services::owned_dispatches=0;
     wqn::services::lease_expected = wqn::services::lease_continuous = true;
     wqn::services::interleave = {}; wqn::services::owners.clear();
     io_order.clear();
@@ -580,13 +608,24 @@ void TestMaintenanceDriver() {
           "maintenance dispatch failure does not lose the durable ACK and still reports an error");
 
     DueMaintenance(); wqn::runtime::lease_allowed = false; wqn::services::lease_expected = false;
+#if FIXTURE_OWNED_SLEEP
+    Check(wqn::PrepareWordObservationOutboxForSleep(1000000,42) == ESP_OK && compactions == 1 &&
+          wqn::services::dispatches == 8 && wqn::services::owned_dispatches == 1 &&
+          wqn::runtime::acquired_leases == 1 && wqn::runtime::released_leases == 1,
+          "sleep preparation owns its payload and generation-authorized lease across all owner steps");
+    DueMaintenance(); wqn::services::lease_expected = false;
+    Check(wqn::PrepareWordObservationOutboxForSleep(1,42) == ESP_ERR_TIMEOUT && compactions == 0 && reads == 0 &&
+          cache.acknowledged.size() == 1 && wqn::services::dispatches == 0,
+          "expired public sleep preparation returns timeout before starting maintenance");
+#else
     Check(wqn::PrepareWordObservationOutboxForSleep(0) == ESP_OK && compactions == 1 &&
           wqn::services::dispatches == 8 && wqn::runtime::acquired_leases == 0,
-          "sleep quiesce path uses owner steps directly without trying to acquire a rejected new lease");
+          "legacy sleep preparation directly dispatches caller-owned context");
     DueMaintenance(); wqn::services::lease_expected = false;
     Check(wqn::PrepareWordObservationOutboxForSleep(1) == ESP_OK && compactions == 0 && reads == 0 &&
           cache.acknowledged.size() == 1 && wqn::services::dispatches == 1,
-          "public sleep maintenance checks the absolute deadline inside the dispatched owner step");
+          "legacy sleep maintenance defers on its in-step deadline check");
+#endif
 }
 #endif
 
@@ -1187,8 +1226,40 @@ int main() {
     TestMaintenanceDriver();
     TestOutboxQuota();
 #endif
+    for (esp_err_t error : {ESP_FAIL, ESP_ERR_INVALID_SIZE, ESP_ERR_INVALID_STATE}) {
+        Reset(); cursor_read_error = error;
+        Check(Load(&out) == error && cursor_reads == 1 && saves == 0 && compactions == 0,
+              "cursor read failure prevents successfully restoring an unpaused snapshot");
+    }
     TestObservationBatch();
     TestAckBatch();
+    Reset(); wqn::scope_ready=false;
+    Check(Load(&out)==ESP_ERR_INVALID_STATE && reads==0 && scans==0 && saves==0,
+          "unready scope refuses session load before replay or repair");
+    Reset(); captured=disk[0]; wqn::scope_ready=false;
+    Check(SaveSessionTransaction(&captured)==ESP_ERR_INVALID_STATE && reads==0 && scans==0 &&
+          saves==0 && cursor_writes==0,"unready scope refuses stale snapshot save despite matching generation");
+    Reset(); captured=disk[0]; captured.position=1; captured.remote.next_sequence=1;
+    captured.phase=wqn::WordPresentationPhase::kBack;
+    observation=ObservationFromRecord(Record()); retry={&observation,&captured}; wqn::scope_ready=false;
+    Check(CommitObservationTransaction(&retry)==ESP_ERR_INVALID_STATE && appends==0 && scans==0 && saves==0,
+          "unready scope refuses observation append despite matching generation");
+    Reset(); wqn::scope_ready=false;
+    const std::vector<wqn::DurableWordObservation> blocked_batch={observation};
+    CommitBatchContext blocked{&blocked_batch,&captured};
+    Check(CommitObservationBatchTransaction(&blocked)==ESP_ERR_INVALID_STATE && appends==0 && scans==0,
+          "unready scope refuses observation batch before journal side effects");
+#if FIXTURE_STEPPED_MAINTENANCE
+    Reset(); wqn::scope_ready=false;
+    OutboxMaintenanceContext blocked_maintenance;
+    Check(OutboxMaintenanceStepTransaction(&blocked_maintenance)==ESP_OK && blocked_maintenance.done &&
+          blocked_maintenance.deferred && scans==0 && saves==0 && compactions==0,
+          "unready scope defers GC without discarding durable ACK facts");
+    Reset();cache_loaded=true;cache.pending.push_back(Record());cache.total_records=1;wqn::scope_ready=false;
+    Check(wqn::AcknowledgeWordObservations({"request-0"},{})==ESP_OK && appends==1 &&
+          cache.pending.empty() && cache.acknowledged.size()==1 && saves==0 && compactions==0,
+          "unready scope still persists an independent known ACK without session GC");
+#endif
     std::printf("%d PASS / %d FAIL (host storage mocks; NOT power-loss or concurrency HIL)\n",
                 passes, failures);
     return failures ? 1 : 0;

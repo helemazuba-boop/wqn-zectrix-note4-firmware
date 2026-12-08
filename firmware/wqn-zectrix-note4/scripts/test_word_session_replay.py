@@ -25,7 +25,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path,
                         default=root / 'main/word_study_store.cpp')
-    parser.add_argument('--mutation', choices=('disable-interaction-gate', 'gate-forced-repair'))
+    parser.add_argument('--mutation', choices=('disable-interaction-gate', 'gate-forced-repair', 'swallow-cursor-error', 'ignore-scope-fence'))
     args = parser.parse_args()
     compiler = shutil.which('g++')
     if compiler is None:
@@ -41,6 +41,16 @@ def main():
         if source.count(needle) != 1:
             raise SystemExit('FAIL: mandatory maintenance mutation boundary drift')
         source = source.replace(needle, 'if (!context->for_sleep &&')
+    elif args.mutation == 'swallow-cursor-error':
+        needle = 'ESP_RETURN_ON_ERROR(cursor_error, kTag, "read authoritative word pause cursor");'
+        if source.count(needle) != 1:
+            raise SystemExit('FAIL: cursor error mutation boundary drift')
+        source = source.replace(needle, '(void)cursor_error;')
+    elif args.mutation == 'ignore-scope-fence':
+        needle = '!wqn::IsWordDeckScopeReady()'
+        if source.count(needle) < 10:
+            raise SystemExit('FAIL: scope fence mutation boundary drift')
+        source = source.replace(needle, 'false')
     header = (root / 'main/word_study_store.h').read_text(encoding='utf-8')
     pieces = {
         '@@MAINTENANCE_GATE@@': section(header, 'struct WordOutboxMaintenanceGate {',
@@ -49,7 +59,10 @@ def main():
             if line.startswith('constexpr size_t kRuntimeCompactAckThreshold =')),
         '@@BATCH_ENABLED@@': (
             '#define FIXTURE_BATCH ' + str(int('struct CommitBatchContext {' in source)) +
-            '\nconstexpr size_t kOutboxAppendBatchCapacity = 10;\n'),
+            '\nnamespace wqn {\n' + '\n'.join(n for n in header.splitlines()
+                if n.startswith('inline constexpr size_t kWordOutbox')) + '\n}\n' +
+            next(n for n in source.splitlines() if n.startswith('constexpr size_t kOutboxAppendBatchCapacity =')) + '\n' +
+            '#define FIXTURE_OWNED_SLEEP ' + str(int('SleepOutboxMaintenanceRequest' in source)) + '\n'),
         '@@SESSION_GENERATION@@': next(
             (line for line in source.splitlines()
              if line.startswith('uint64_t g_session_mutation_generation =')),

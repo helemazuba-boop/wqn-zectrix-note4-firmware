@@ -1,0 +1,16 @@
+{
+  "commit": "d56e7827a09453b21fb8c7c68f866c9931717f81",
+  "purpose": "frozen independent pre-refactor native codec oracle; host only",
+  "files": {
+    "session_codec_baseline_word.cpp": {
+      "source": "firmware/wqn-zectrix-note4/main/word_study_store.cpp",
+      "source_sha256": "ebfd5fc17ac63a2935ac5dccdc0e1ca4e12b7830181a9c48b0fa08682c03fba9",
+      "fixture_sha256": "fb3a38eb23c0cce3672a2ae5bbc2ab8bae073d0b8ec708f885ebb65ff10a967f"
+    },
+    "session_codec_baseline_note.cpp": {
+      "source": "firmware/wqn-zectrix-note4/main/note_store.cpp",
+      "source_sha256": "73e663da17430e024ffd6e7a2ed541fd8cae97fe66cbd89f223db488040f0bc8",
+      "fixture_sha256": "e401452123cbac82601c3a610fa1a3338bd886b6bf6d270b4fbcde5fbcb6241b"
+    }
+  }
+}

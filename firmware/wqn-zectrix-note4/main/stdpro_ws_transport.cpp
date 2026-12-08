@@ -16,6 +16,9 @@
 #include "audio_capture.h"
 #include "voice_idle_disconnect.h"
 #include "voice_diagnostics.h"
+#include "network_response_limits.h"
+#include "turn_release_deadline.h"
+#include "ws_event_mailbox.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -131,6 +134,7 @@ constexpr uint32_t kEvtBitResetRequired       = (1 << 5);
 constexpr uint32_t kEvtBitEmergencyAbort      = (1 << 6);
 constexpr uint32_t kEvtBitEmergencyDisconnect = (1 << 7);
 constexpr uint32_t kEvtBitPcmPending           = (1 << 8);
+constexpr uint32_t kEvtBitWsCallbackPending   = (1 << 9);
 
 // Global synchronization and queue primitives
 QueueHandle_t g_pcm_queue = nullptr;
@@ -171,6 +175,9 @@ std::atomic<bool> g_is_connected{false};
 std::atomic<bool> g_session_ready{false};
 std::atomic<uint32_t> g_seq{0};
 std::atomic<bool> g_prefinal_pcm_lost{false};
+// Published before kRecording by the owner, consumed only by the capture tap.
+// Early taps cannot consume it; the first admitted tap queues prefix + live.
+std::atomic<bool> g_pcm_preroll_pending{false};
 
 portMUX_TYPE g_idle_disconnect_mux = portMUX_INITIALIZER_UNLOCKED;
 wqn::stdpro_ws::IdleDisconnectGate g_idle_disconnect_gate;
@@ -203,15 +210,75 @@ void* g_sse_user_ctx = nullptr;
 
 // Owned strictly inside VoiceWsTransportTask
 esp_websocket_client_handle_t g_ws_client = nullptr;
+
+// Context fields are immutable from registration until stop/destroy joins the
+// component's synchronous event dispatch. Retire only the protected mailbox
+// before joining; never overwrite context while a callback can still read it.
+struct WsCallbackContext {
+    esp_websocket_client_handle_t client = nullptr;
+    uint32_t generation = 0;
+};
+WsCallbackContext g_ws_callback_context;
+portMUX_TYPE g_ws_event_mux = portMUX_INITIALIZER_UNLOCKED;
+wqn::stdpro_ws::WsEventMailbox g_ws_events;
+constexpr uint32_t kWsCallbackEventBits = kEvtBitWsConnected |
+    kEvtBitWsDisconnected | kEvtBitWsError | kEvtBitTextData;
+
+bool BeginWsEvents(esp_websocket_client_handle_t client)
+{
+    portENTER_CRITICAL(&g_ws_event_mux);
+    const uint32_t generation = g_ws_events.Begin();
+    g_ws_callback_context = {client, generation};
+    portEXIT_CRITICAL(&g_ws_event_mux);
+    return generation != 0;
+}
+
+void RetireWsEvents()
+{
+    portENTER_CRITICAL(&g_ws_event_mux);
+    g_ws_events.Retire();
+    portEXIT_CRITICAL(&g_ws_event_mux);
+}
+
+bool IsCurrentWsCallback(const WsCallbackContext* context,
+                         const esp_websocket_event_data_t* event)
+{
+    if (context == nullptr || event == nullptr || context->client == nullptr ||
+        event->client != context->client) return false;
+    portENTER_CRITICAL(&g_ws_event_mux);
+    const bool current = g_ws_events.Matches(context->generation);
+    portEXIT_CRITICAL(&g_ws_event_mux);
+    return current;
+}
+
+void PostWsEvent(const WsCallbackContext* context, uint32_t bits)
+{
+    portENTER_CRITICAL(&g_ws_event_mux);
+    const bool posted = g_ws_events.Post(context->generation, bits);
+    portEXIT_CRITICAL(&g_ws_event_mux);
+    if (posted) xTaskNotify(g_transport_task, kEvtBitWsCallbackPending, eSetBits);
+}
+
+uint32_t TakeWsEvents()
+{
+    portENTER_CRITICAL(&g_ws_event_mux);
+    const uint32_t bits = g_ws_events.Take();
+    portEXIT_CRITICAL(&g_ws_event_mux);
+    return bits;
+}
+
 uint32_t g_active_conn_op_gen = 0;
 int64_t g_conn_deadline_ms = 0;
 
 uint32_t g_active_turn_gen = 0;
 char g_active_turn_req_id[64] = {};
+bool g_active_turn_asr_only = false;
+wqn::stdpro_ws::TurnReleaseDeadline g_turn_release_deadline;
 wqn::stdpro_ws::TurnStreamObservation g_active_turn_stream_obs =
     wqn::stdpro_ws::TurnStreamObservation::kNone;
 
 TurnTerminalRecord g_terminal_turn_record = {};
+portMUX_TYPE g_terminal_turn_mux = portMUX_INITIALIZER_UNLOCKED;
 
 std::string g_current_token;
 std::string g_current_req_id;
@@ -276,12 +343,14 @@ void PublishTurnTerminalRecord(uint32_t turn_gen,
     if (turn_gen == 0 || req_id == nullptr || req_id[0] == '\0') {
         return;
     }
+    portENTER_CRITICAL(&g_terminal_turn_mux);
     g_terminal_turn_record.turn_gen = turn_gen;
     std::strncpy(g_terminal_turn_record.request_id, req_id,
                  sizeof(g_terminal_turn_record.request_id) - 1);
     g_terminal_turn_record.request_id[sizeof(g_terminal_turn_record.request_id) - 1] = '\0';
     g_terminal_turn_record.release_state = release_state;
     g_terminal_turn_record.stream_observation = stream_obs;
+    portEXIT_CRITICAL(&g_terminal_turn_mux);
 
     ESP_LOGI(kTag,
              "event=ai.ws stage=turn_terminal req=%s turn_gen=%lu release=%u observation=%u at_ms=%lld",
@@ -332,6 +401,11 @@ void DumpResourceLedger(const char* stage);
 
 void DoDestroyWs()
 {
+    // A pending fault may have been posted after the owner's last notify read.
+    // Retire its payload before joining; the wake bit can safely arrive later.
+    RetireWsEvents();
+    g_turn_release_deadline.Reset();
+    g_active_turn_asr_only = false;
     bool destroyed = false;
     if (g_ws_client != nullptr) {
         esp_websocket_client_stop(g_ws_client);
@@ -342,7 +416,7 @@ void DoDestroyWs()
     g_conn_state.store(ConnectionState::kDisconnected, std::memory_order_release);
     g_is_connected.store(false, std::memory_order_release);
     g_session_ready.store(false, std::memory_order_release);
-    g_control_reassembly_buf.clear();
+    std::string().swap(g_control_reassembly_buf);
     g_sse_parser.reset();
 
     if (g_active_conn_op_gen != 0) {
@@ -473,7 +547,7 @@ void TeardownFailedTurn(TeardownReason reason = TeardownReason::kTransportFault)
     g_turn_state.store(TurnState::kIdle, std::memory_order_release);
 }
 
-void WebsocketEventHandler(void*, esp_event_base_t, int32_t event_id,
+void WebsocketEventHandler(void* handler_arg, esp_event_base_t, int32_t event_id,
                            void* event_data)
 {
     if (g_transport_task == nullptr) {
@@ -481,6 +555,8 @@ void WebsocketEventHandler(void*, esp_event_base_t, int32_t event_id,
     }
     const auto* event =
         static_cast<const esp_websocket_event_data_t*>(event_data);
+    const auto* context = static_cast<const WsCallbackContext*>(handler_arg);
+    if (!IsCurrentWsCallback(context, event)) return;
 
     switch (static_cast<esp_websocket_event_id_t>(event_id)) {
         case WEBSOCKET_EVENT_CONNECTED: {
@@ -492,7 +568,7 @@ void WebsocketEventHandler(void*, esp_event_base_t, int32_t event_id,
             if (result != ESP_OK) {
                 ESP_LOGW(kTag, "set TCP_NODELAY failed: %s", esp_err_to_name(result));
             }
-            xTaskNotify(g_transport_task, kEvtBitWsConnected, eSetBits);
+            PostWsEvent(context, kEvtBitWsConnected);
             break;
         }
 
@@ -502,13 +578,13 @@ void WebsocketEventHandler(void*, esp_event_base_t, int32_t event_id,
                      event == nullptr ? 0 : event->close_status_code,
                      static_cast<long long>(esp_timer_get_time() / 1000));
             LogWsSocketEvent("socket_disconnected_detail", event);
-            xTaskNotify(g_transport_task, kEvtBitWsDisconnected, eSetBits);
+            PostWsEvent(context, kEvtBitWsDisconnected);
             break;
         }
 
         case WEBSOCKET_EVENT_ERROR: {
             LogWsSocketEvent("socket_error", event);
-            xTaskNotify(g_transport_task, kEvtBitWsError, eSetBits);
+            PostWsEvent(context, kEvtBitWsError);
             break;
         }
 
@@ -523,11 +599,9 @@ void WebsocketEventHandler(void*, esp_event_base_t, int32_t event_id,
                                  "StreamBuffer overflow (sent %u of %d) — "
                                  "fatal stream loss",
                                  static_cast<unsigned>(sent), event->data_len);
-                        xTaskNotify(g_transport_task, kEvtBitResetRequired,
-                                    eSetBits);
+                        PostWsEvent(context, kEvtBitResetRequired);
                     } else {
-                        xTaskNotify(g_transport_task, kEvtBitTextData,
-                                    eSetBits);
+                        PostWsEvent(context, kEvtBitTextData);
                     }
                 }
             }
@@ -550,14 +624,20 @@ void ProcessTextStream()
     while ((bytes_read = xStreamBufferReceive(g_text_stream, buf, sizeof(buf),
                                              0)) > 0) {
         if (!g_session_ready.load(std::memory_order_acquire)) {
+            constexpr size_t cap = wqn::network_limits::kMaxSessionControlBytes;
+            if (bytes_read > cap || g_control_reassembly_buf.size() > cap - bytes_read) {
+                ESP_LOGE(kTag, "session control JSON exceeded byte budget (%u bytes)",
+                         static_cast<unsigned>(cap));
+                TeardownFailedTurn();
+                return;
+            }
             g_control_reassembly_buf.append(buf, bytes_read);
-            if (!wqn::protocol::JsonNestingWithinLimit(
+            if (!wqn::protocol::JsonInputWithinLimits(
                     g_control_reassembly_buf.data(),
                     g_control_reassembly_buf.size())) {
-                ESP_LOGE(kTag, "session control JSON nesting too deep");
-                g_control_reassembly_buf.clear();
-                xTaskNotify(g_transport_task, kEvtBitResetRequired, eSetBits);
-                continue;
+                ESP_LOGE(kTag, "session control JSON depth/string representation invalid");
+                TeardownFailedTurn();
+                return;
             }
             cJSON* root = cJSON_ParseWithLength(
                 g_control_reassembly_buf.data(),
@@ -587,7 +667,7 @@ void ProcessTextStream()
                     }
                 }
                 cJSON_Delete(root);
-                g_control_reassembly_buf.clear();
+                std::string().swap(g_control_reassembly_buf);
             }
             continue;
         }
@@ -661,6 +741,21 @@ void ProcessTextStream()
                     g_sse_callback(ev, g_sse_user_ctx);
                 }
 
+                const bool asr_terminal = g_active_turn_asr_only &&
+                    (ev.kind == wqn::WqnAiSseEvent::Kind::kAsrComplete ||
+                     ev.kind == wqn::WqnAiSseEvent::Kind::kAsrFailed ||
+                     ev.kind == wqn::WqnAiSseEvent::Kind::kError);
+                if (state == TurnState::kRemoteHandoff && g_active_turn_gen != 0 &&
+                    (asr_terminal || ev.kind == wqn::WqnAiSseEvent::Kind::kTurnDone) &&
+                    (ev.request_id.empty() || ev.request_id == g_active_turn_req_id)) {
+                    // Legacy business frames omit request_id. They belong to
+                    // this owner's active handoff; store its full identity so
+                    // no later turn can inherit a stale timeout.
+                    g_turn_release_deadline.Arm(g_active_turn_gen, g_active_turn_req_id,
+                        esp_timer_get_time() / 1000,
+                        wqn::stdpro_ws::TurnReleaseDeadline::kResultGraceMs);
+                }
+
                 // Transport-level release ONLY occurs on matching turn.released in RemoteHandoff
                 if (ev_name == "turn.released") {
                     if (g_active_turn_gen != 0 && !ev.request_id.empty() &&
@@ -675,6 +770,8 @@ void ProcessTextStream()
                             wqn::stdpro_ws::TurnReleaseState::kReleased,
                             g_active_turn_stream_obs);
                         g_active_turn_gen = 0;
+                        g_turn_release_deadline.Reset();
+                        g_active_turn_asr_only = false;
                         g_active_turn_req_id[0] = '\0';
                         g_active_turn_stream_obs =
                             wqn::stdpro_ws::TurnStreamObservation::kNone;
@@ -767,9 +864,21 @@ void ExecuteCtrlCmdSingleStep(const CtrlCmd& cmd)
                 return;
             }
 
-            esp_websocket_register_events(
+            if (!BeginWsEvents(g_ws_client)) {
+                LogWsPhase("callback_generation_exhausted", cmd.request_id, cmd.gen, ESP_ERR_INVALID_STATE);
+                DoDestroyWs();
+                PublishCompletion(cmd.gen, ESP_ERR_INVALID_STATE, CmdDisposition::kExecuted);
+                return;
+            }
+            const esp_err_t register_err = esp_websocket_register_events(
                 g_ws_client, WEBSOCKET_EVENT_ANY,
-                WebsocketEventHandler, nullptr);
+                WebsocketEventHandler, &g_ws_callback_context);
+            if (register_err != ESP_OK) {
+                LogWsPhase("event_register_failed", cmd.request_id, cmd.gen, register_err);
+                DoDestroyWs();
+                PublishCompletion(cmd.gen, register_err, CmdDisposition::kExecuted);
+                return;
+            }
 
             ESP_LOGI(kTag,
                      "event=ai.ws stage=handshake_begin req=%s op=%lu client=%p remaining_ms=%lld at_ms=%lld",
@@ -873,6 +982,8 @@ void ExecuteCtrlCmdSingleStep(const CtrlCmd& cmd)
 
             // ATOMIC COMMIT UPON EXACT FULL SEND CONFIRMATION:
             g_current_req_id = cmd.request_id;
+            g_turn_release_deadline.Reset();
+            g_active_turn_asr_only = std::strcmp(cmd.tier, "agent") == 0;
             g_active_turn_gen = ++g_turn_gen;
             std::strncpy(g_active_turn_req_id, cmd.request_id,
                          sizeof(g_active_turn_req_id) - 1);
@@ -881,10 +992,11 @@ void ExecuteCtrlCmdSingleStep(const CtrlCmd& cmd)
                 wqn::stdpro_ws::TurnStreamObservation::kNone;
 
             g_seq.store(0, std::memory_order_release);
+            g_prefinal_pcm_lost.store(false, std::memory_order_release);
+            g_pcm_preroll_pending.store(true, std::memory_order_release);
+            g_sse_parser.reset();
             g_turn_state.store(TurnState::kRecording,
                                std::memory_order_release);
-            g_prefinal_pcm_lost.store(false, std::memory_order_release);
-            g_sse_parser.reset();
 
             ESP_LOGI(kTag,
                      "event=ai.ws stage=start_turn_committed req=%s op=%lu turn_gen=%lu client=%p at_ms=%lld",
@@ -938,6 +1050,10 @@ void ExecuteCtrlCmdSingleStep(const CtrlCmd& cmd)
 
 void HandleAllNotificationBits(uint32_t bits)
 {
+    // Raw task bits carry no client identity and can outlive stop/destroy.
+    // Only the active lifetime's payload may change socket state or feed text.
+    // PCM reset and emergency/control bits retain their existing semantics.
+    bits = (bits & ~kWsCallbackEventBits) | TakeWsEvents();
     if (bits & kEvtBitWsConnected) {
         g_is_connected.store(true, std::memory_order_release);
     }
@@ -1065,6 +1181,14 @@ void VoiceWsTransportTask(void*)
             PublishCompletion(expired_gen, ESP_ERR_TIMEOUT, CmdDisposition::kExpired);
         }
 
+        if (g_turn_state.load(std::memory_order_acquire) == TurnState::kRemoteHandoff &&
+            g_turn_release_deadline.Expired(g_active_turn_gen, g_active_turn_req_id, now_ms)) {
+            LogWsPhase("release_deadline", g_active_turn_req_id, g_active_turn_gen, ESP_ERR_TIMEOUT);
+            // Local ownership ends with an unknown remote release outcome.
+            // Never issue a second FINAL, HTTP request, or remote abort here.
+            TeardownFailedTurn(TeardownReason::kLocalDisconnect);
+        }
+
         // Single PCM / FINAL frame step: process at most ONE block per root loop iteration
         TryIdleDisconnect();
         if (g_turn_state.load(std::memory_order_acquire) == TurnState::kRecording &&
@@ -1089,6 +1213,11 @@ void VoiceWsTransportTask(void*)
                                  static_cast<unsigned long>(block.seq));
                         g_turn_state.store(TurnState::kRemoteHandoff,
                                            std::memory_order_release);
+                        if (g_active_turn_asr_only) {
+                            g_turn_release_deadline.Arm(g_active_turn_gen, g_active_turn_req_id,
+                                esp_timer_get_time() / 1000,
+                                wqn::stdpro_ws::TurnReleaseDeadline::kMaxAsrHandoffMs);
+                        }
                         g_final_result =
                             wqn::stdpro_ws::FinalHandoffResult::kFinalSent;
                         if (g_final_sem != nullptr) {
@@ -1687,37 +1816,66 @@ void PushPcm(const int16_t* samples, size_t count)
         return;
     }
 
-    while (count > 0) {
-        const size_t chunk_count = std::min(count, kPcmFramesPerBlock);
-
-        PcmBlock block = {};
-        block.seq = g_seq.fetch_add(1, std::memory_order_relaxed);
-        block.flags = wqn::kWflvFlagStream;
-        block.sample_count = static_cast<uint16_t>(chunk_count);
-        std::memcpy(block.samples, samples, chunk_count * sizeof(int16_t));
-
-        if (xQueueSend(g_pcm_queue, &block, 0) != pdTRUE) {
-            bool expected = false;
-            if (g_prefinal_pcm_lost.compare_exchange_strong(
-                    expected, true, std::memory_order_acq_rel,
-                    std::memory_order_acquire)) {
-                ESP_LOGW(kTag,
-                         "PCM queue overflow: queued=%u capacity=%u; latching pre-FINAL failure",
-                         static_cast<unsigned>(uxQueueMessagesWaiting(g_pcm_queue)),
-                         static_cast<unsigned>(kPcmQueueLength));
-                if (g_transport_task != nullptr) {
-                    xTaskNotify(
-                        g_transport_task, kEvtBitResetRequired, eSetBits);
-                }
+    const int16_t* backlog = nullptr;
+    size_t backlog_count = 0;
+    if (g_pcm_preroll_pending.exchange(false, std::memory_order_acq_rel)) {
+        // Called by the sole capture producer after this live block has been
+        // appended. Keep the readiness check and replay in one entry point:
+        // a tap rejected before commit must not fall through into live PCM
+        // if the owner commits immediately afterwards.
+        const size_t captured = wqn::PeekAudioCaptureSamples(&backlog);
+        if (backlog == nullptr || captured < count) {
+            // Missing prefix evidence must not become a successful truncated
+            // turn. The existing pre-FINAL failure path permits batch recovery.
+            g_prefinal_pcm_lost.store(true, std::memory_order_release);
+            if (g_transport_task != nullptr) {
+                xTaskNotify(g_transport_task, kEvtBitResetRequired, eSetBits);
             }
-            break;
+            return;
         }
-        if (g_transport_task != nullptr) {
-            xTaskNotify(g_transport_task, kEvtBitPcmPending, eSetBits);
-        }
+        backlog_count = captured - count;
+        ESP_LOGI(kTag, "preroll replay: samples=%u ms=%u before live tap",
+                 static_cast<unsigned>(backlog_count),
+                 static_cast<unsigned>(backlog_count / 16));
+    }
 
-        samples += chunk_count;
-        count -= chunk_count;
+    // Both spans are enqueued by the same capture task, even when the owner
+    // drains blocks between sends. No later tap can overtake the prefix.
+    for (unsigned span = 0; span < 2; ++span) {
+        const int16_t* cursor = span == 0 ? backlog : samples;
+        size_t remaining = span == 0 ? backlog_count : count;
+        while (remaining > 0) {
+            const size_t chunk_count = std::min(remaining, kPcmFramesPerBlock);
+
+            PcmBlock block = {};
+            block.seq = g_seq.fetch_add(1, std::memory_order_relaxed);
+            block.flags = wqn::kWflvFlagStream;
+            block.sample_count = static_cast<uint16_t>(chunk_count);
+            std::memcpy(block.samples, cursor, chunk_count * sizeof(int16_t));
+
+            if (xQueueSend(g_pcm_queue, &block, 0) != pdTRUE) {
+                bool expected = false;
+                if (g_prefinal_pcm_lost.compare_exchange_strong(
+                        expected, true, std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    ESP_LOGW(kTag,
+                             "PCM queue overflow: queued=%u capacity=%u; latching pre-FINAL failure",
+                             static_cast<unsigned>(uxQueueMessagesWaiting(g_pcm_queue)),
+                             static_cast<unsigned>(kPcmQueueLength));
+                    if (g_transport_task != nullptr) {
+                        xTaskNotify(
+                            g_transport_task, kEvtBitResetRequired, eSetBits);
+                    }
+                }
+                return;
+            }
+            if (g_transport_task != nullptr) {
+                xTaskNotify(g_transport_task, kEvtBitPcmPending, eSetBits);
+            }
+
+            cursor += chunk_count;
+            remaining -= chunk_count;
+        }
     }
 }
 
@@ -1729,6 +1887,17 @@ FinalHandoffResult SendFinalAndWait(const std::string& /*request_id*/,
     if (cur != TurnState::kRecording || g_pcm_queue == nullptr ||
         !g_session_ready.load(std::memory_order_acquire) ||
         g_prefinal_pcm_lost.load(std::memory_order_acquire)) {
+        return FinalHandoffResult::kDefinitelyNotSent;
+    }
+
+    if (g_pcm_preroll_pending.load(std::memory_order_acquire)) {
+        // Capture can stop between turn commit and the next tap. No producer
+        // replayed its prefix, so FINAL must not certify an empty/truncated
+        // clip. Retire this receiving connection and let the caller use its
+        // complete stopped capture through the existing safe batch path.
+        if (g_transport_task != nullptr) {
+            xTaskNotify(g_transport_task, kEvtBitResetRequired, eSetBits);
+        }
         return FinalHandoffResult::kDefinitelyNotSent;
     }
 
@@ -1791,6 +1960,28 @@ void SetSseCallback(WqnAiSseCallback cb, void* user_ctx)
     g_sse_user_ctx = user_ctx;
 }
 
+bool TryGetTurnTerminal(uint32_t expected_turn_gen,
+                        const std::string& expected_request_id,
+                        TurnWaitResult* result)
+{
+    if (result == nullptr || expected_turn_gen == 0 || expected_request_id.empty()) {
+        return false;
+    }
+    TurnTerminalRecord snapshot;
+    portENTER_CRITICAL(&g_terminal_turn_mux);
+    snapshot = g_terminal_turn_record;
+    portEXIT_CRITICAL(&g_terminal_turn_mux);
+    if (snapshot.turn_gen != expected_turn_gen ||
+        expected_request_id != snapshot.request_id) {
+        return false;
+    }
+    result->wait_status = TurnWaitStatus::kTerminalObserved;
+    result->release_state = snapshot.release_state;
+    result->stream_observation = snapshot.stream_observation;
+    result->turn_gen = snapshot.turn_gen;
+    return true;
+}
+
 TurnWaitResult WaitForTurnRelease(uint32_t expected_turn_gen,
                                  const std::string& expected_request_id,
                                  uint32_t timeout_ms)
@@ -1810,6 +2001,11 @@ TurnWaitResult WaitForTurnRelease(uint32_t expected_turn_gen,
         : 0;
 
     while (true) {
+        // The ledger remains observable even if a previous observer consumed
+        // the binary semaphore. It is protected independently of that signal.
+        if (TryGetTurnTerminal(expected_turn_gen, expected_request_id, &result)) {
+            break;
+        }
         const int64_t now_ms = esp_timer_get_time() / 1000;
         if (deadline_ms > 0 && now_ms >= deadline_ms) {
             result.wait_status = TurnWaitStatus::kTimedOut;
@@ -1819,16 +2015,12 @@ TurnWaitResult WaitForTurnRelease(uint32_t expected_turn_gen,
             ? pdMS_TO_TICKS(deadline_ms - now_ms + 10)
             : portMAX_DELAY;
 
-        if (xSemaphoreTake(g_turn_complete_sem, wait_ticks) == pdTRUE) {
-            if (g_terminal_turn_record.turn_gen == expected_turn_gen &&
-                std::strcmp(g_terminal_turn_record.request_id, expected_request_id.c_str()) == 0) {
-                result.wait_status = TurnWaitStatus::kTerminalObserved;
-                result.release_state = g_terminal_turn_record.release_state;
-                result.stream_observation = g_terminal_turn_record.stream_observation;
+        if (xSemaphoreTake(g_turn_complete_sem, wait_ticks) != pdTRUE) {
+            // Publication may race the timeout. Recheck the identity-bound
+            // snapshot once before taking the timeout recovery path.
+            if (TryGetTurnTerminal(expected_turn_gen, expected_request_id, &result)) {
                 break;
             }
-            // Stale terminal record from a previous turn; ignore and continue waiting
-        } else {
             result.wait_status = TurnWaitStatus::kTimedOut;
             break;
         }

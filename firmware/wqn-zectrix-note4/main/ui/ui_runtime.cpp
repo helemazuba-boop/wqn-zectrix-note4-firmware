@@ -72,6 +72,8 @@ const char* AppEventKindName(AppEventKind event)
             return "sync-result";
         case AppEventKind::kDisplayResult:
             return "display-result";
+        case AppEventKind::kDisplayRecovery:
+            return "display-recovery";
         case AppEventKind::kTransferProgress:
             return "transfer-progress";
         case AppEventKind::kWordObservationPersist:
@@ -145,6 +147,23 @@ void UiRuntime::Initialize(wqn::AppState&& initial_state)
     // Bootstrap always owns revision 1, including a degraded load. The UI can
     // therefore submit its recovery frame without using reserved revision 0.
     FinishEvent(AppEventKind::kBootstrap, RefreshSchedule::kImmediate, true);
+}
+
+UiUpdate UiRuntime::DispatchLearningTimeRequired()
+{
+    constexpr const char* message = "请先联网校正时间";
+    bool changed = false;
+    const auto notify = [&](std::string& target) {
+        changed = target != message || changed;
+        target = message;
+    };
+    if (state_.word_app.session.observation_effect_ready) notify(state_.word_app.message);
+    if (state_.note_app.session.observation_effect_ready) notify(state_.note_app.message);
+    if (state_.problem_app.verdict_effect_ready) notify(state_.problem_app.message);
+    const bool visible = state_.screen == wqn::UiScreen::kWord ||
+        state_.screen == wqn::UiScreen::kNote;
+    return FinishEvent(AppEventKind::kStatusReload,
+        changed && visible ? RefreshSchedule::kSelection : RefreshSchedule::kNone, changed);
 }
 
 UiUpdate UiRuntime::DispatchButton(
@@ -449,6 +468,26 @@ UiUpdate UiRuntime::DispatchWordObservationBuffered(const std::string& request_i
         state_.screen == wqn::UiScreen::kWord ? RefreshSchedule::kSelection : RefreshSchedule::kNone, true);
 }
 
+bool UiRuntime::TakeWordSessionCursorEffect(
+    uint32_t operation_id, wqn::PersistedWordSession* session)
+{
+    return wqn::TakeWordSessionCursorEffect(
+        &state_.word_app, operation_id, session);
+}
+
+UiUpdate UiRuntime::DispatchWordSessionCursorResult(
+    esp_err_t result, uint32_t operation_id)
+{
+    const bool applied = wqn::ApplyWordSessionCursorResult(
+        &state_.word_app, operation_id, result);
+    if (!applied) return {};
+    BuildHomeSummary(&state_);
+    return FinishEvent(AppEventKind::kWordObservationPersist,
+        state_.screen == wqn::UiScreen::kWord
+            ? RefreshSchedule::kSelection : RefreshSchedule::kNone,
+        true);
+}
+
 bool UiRuntime::TakeWordObservationBatch(uint32_t operation_id, int64_t now_ms,
     std::vector<wqn::DurableWordObservation>* observations,
     wqn::PersistedWordSession* advanced_session)
@@ -733,6 +772,38 @@ UiUpdate UiRuntime::DispatchDefaultDeckChangeResult(
     esp_err_t result, uint32_t operation_id)
 {
     wqn::SettingsAppState& settings = state_.settings;
+    const int64_t now_ms = esp_timer_get_time() / 1000;
+    // [deck-autorepair] An auto-repair operation is attributed by its OWN
+    // op_id in word_app, NEVER in the manual settings pending pair. Handle it
+    // separately so an automatic result can never overwrite a user switch.
+    if (wqn::OnDefaultDeckRepairAck(
+            &state_.word_app, operation_id, result, now_ms)) {
+        if (result == ESP_OK) {
+            // Durable all-decks repair committed. Install the cleared default
+            // in memory, reset the in-memory session (the worker already did
+            // the durable clears) and refresh note [词] rows. The manual
+            // settings pending pair is NOT touched: this is not a user switch.
+            wqn::SetDefaultWordDeck(
+                &state_.word_app, std::string(), std::string());
+            settings.default_word_deck_id = state_.word_app.default_deck_id;
+            settings.default_word_deck_title =
+                state_.word_app.default_deck_title;
+            wqn::ResetWordSessionsForScopeChange(&state_.word_app, false);
+            RebuildNoteWordDeckRows(&state_);
+            ESP_LOGI(kTag, "default deck autorepair committed: all decks");
+        } else {
+            // [deck-autorepair] A failed accepted transaction may be half-
+            // applied (live recoverable marker). OnDefaultDeckRepairAck keeps
+            // the must_complete obligation + backs off; the pump retries with a
+            // fresh op_id until a success ACK. A reappearing/valid catalog does
+            // NOT cancel this recovery tail. Keep the repair quiet (no notice).
+            ESP_LOGW(kTag, "default deck autorepair failed; will retry tail: %s",
+                     esp_err_to_name(result));
+        }
+        const RefreshSchedule refresh = state_.screen == wqn::UiScreen::kSettings
+            ? RefreshSchedule::kConfig : RefreshSchedule::kNone;
+        return FinishEvent(AppEventKind::kSettingsPersist, refresh, true);
+    }
     if (settings.word_deck_save_op_id == 0 ||
         settings.word_deck_save_op_id != operation_id) {
         ESP_LOGW(kTag, "stale deck change result: op=%lu expected=%lu",
@@ -756,6 +827,7 @@ UiUpdate UiRuntime::DispatchDefaultDeckChangeResult(
         settings.notice = settings.pending_word_deck_id.empty()
             ? "默认词库：全部词库"
             : "默认词库：" + settings.pending_word_deck_title;
+        state_.word_app.default_deck_manual_pending = false;
         settings.pending_word_deck_id.clear();
         settings.pending_word_deck_title.clear();
         settings.word_deck_pending_valid = false;
@@ -768,13 +840,57 @@ UiUpdate UiRuntime::DispatchDefaultDeckChangeResult(
         // re-open preselects the intended deck and re-Confirm retries. If the
         // transaction died mid-way, the NVS marker makes boot recovery replay
         // it -- the UI never shows a half-switched state.
-        settings.notice = "默认词库未保存，请重试";
+        settings.notice = "词库切换未完成，请重试";
+        if (!wqn::IsWordDeckScopeReady())
+            state_.word_app.message = "词库切换未完成，请在设置中重试";
         ESP_LOGW(kTag, "deck change failed: %s", esp_err_to_name(result));
     }
     const RefreshSchedule refresh = state_.screen == wqn::UiScreen::kSettings
         ? RefreshSchedule::kConfig
         : RefreshSchedule::kNone;
     return FinishEvent(AppEventKind::kSettingsPersist, refresh, true);
+}
+
+void UiRuntime::PumpDefaultDeckAutoRepair(int64_t now_ms)
+{
+    wqn::WordAppState& word = state_.word_app;
+    const wqn::SettingsAppState& settings = state_.settings;
+    // [deck-autorepair] Full gate set (gap 2/3): observation buffers and the
+    // unified kPersisting state, a manual switch (pending or in flight) and a
+    // [词]-row scope reset all take priority. The captured scope_generation
+    // lets TickDefaultDeckRepair cancel an intent superseded by a committed
+    // manual/scope switch. Manual always wins; gates only DEFER, never drop.
+    const wqn::DefaultDeckRepairGates gates = {
+        /*.observations_pending=*/
+            wqn::HasBufferedWordObservations(word) ||
+            word.session.observation_effect_ready,
+        /*.persisting=*/
+            word.session.commit_state ==
+                wqn::WordObservationCommitState::kPersisting ||
+            IsPersistKindBusy(PersistKind::kWordObservation),
+        /*.manual_switch_pending=*/
+            settings.word_deck_pending_valid ||
+            settings.word_deck_save_op_id != 0,
+        /*.scope_reset_pending=*/
+            word.scope_reset_pending_valid ||
+            word.scope_reset_save_op_id != 0,
+        /*.current_scope_generation=*/ wqn::GetDeckScopeGeneration(),
+        /*.now_ms=*/ now_ms,
+    };
+    const wqn::DefaultDeckRepairTick tick =
+        wqn::TickDefaultDeckRepair(&word, gates);
+    if (tick != wqn::DefaultDeckRepairTick::kSubmit) {
+        return;  // kIdle (cancelled) or kDefer (gate/backoff/in-flight)
+    }
+    const uint32_t op_id = SubmitDefaultDeckChange(std::string());
+    wqn::OnDefaultDeckRepairSubmitted(&word, op_id, now_ms);
+    if (op_id != 0) {
+        ESP_LOGI(kTag, "default deck autorepair submitted: op=%lu",
+                 static_cast<unsigned long>(op_id));
+    } else {
+        // Reserve/busy failure: intent stays armed with bounded backoff.
+        ESP_LOGW(kTag, "default deck autorepair deferred: worker busy");
+    }
 }
 
 UiUpdate UiRuntime::DispatchAiFollowSaveResult(esp_err_t result, uint32_t operation_id)
@@ -1042,27 +1158,38 @@ UiUpdate UiRuntime::DispatchAiStreamingSnapshot(const wqn::AiStreamingStatusView
         visible_change = true;
         changed = true;
     }
-    if (state_.screen == wqn::UiScreen::kAi && view.force_full_render) {
+    const bool force_full = state_.screen == wqn::UiScreen::kAi && view.force_full_render;
+    if (force_full) {
         visible_change = true;
     }
     if (state_.screen == wqn::UiScreen::kAi) {
         changed = changed || state_.ai.status_detail != view.tool_label;
         state_.ai.status_detail = view.tool_label;
     }
-    return FinishEvent(
+    UiUpdate update = FinishEvent(
         AppEventKind::kAiStreamingSnapshot,
         visible_change ? RefreshSchedule::kAi : RefreshSchedule::kNone,
         changed);
+    update.force_full_refresh = force_full;
+    return update;
 }
 
 UiUpdate UiRuntime::DispatchAiSessionSnapshot(const wqn::AiSessionState& snapshot)
 {
+    if (state_.ai.tier == wqn::AiTier::kFlash && snapshot.tier == wqn::AiTier::kFlash) {
+        // STD owns settings, Flash owns its turn and viewport. A settings or
+        // idle STD snapshot cannot erase a running Flash projection.
+        state_.ai.auto_follow = snapshot.auto_follow;
+        state_.ai.expand_content = snapshot.expand_content;
+        return FinishEvent(AppEventKind::kAiSessionSnapshot, RefreshSchedule::kNone, true);
+    }
     if (state_.ai.interaction.id != snapshot.interaction.id ||
         state_.ai.status != snapshot.status) {
         state_.agent_option.focused = 0;
         state_.gestures.std_decision_press_ms = 0;
     }
-    if (snapshot.status == wqn::AiSessionStatus::kAwaitingConfirmation ||
+    if (snapshot.status == wqn::AiSessionStatus::kTranscribing ||
+        snapshot.status == wqn::AiSessionStatus::kAwaitingConfirmation ||
         snapshot.status == wqn::AiSessionStatus::kAwaitingDecision) {
         state_.status_edit.active = false;
         state_.gestures.last_ai_confirm_tap_ms = 0;
@@ -1096,9 +1223,7 @@ UiUpdate UiRuntime::DispatchAiViewportFollow()
 
     const wqn::AiTier tier = state_.ai.tier;
     const bool agent_tier = tier == wqn::AiTier::kAgent;
-    // Which history channel and which follow flags this tier owns. Flash never
-    // arms the follow (it has no turn to watch), so the check below no-ops
-    // there without needing its own branch.
+    // Each tier follows its own history and input ownership.
     const wqn::AiHistoryChannel channel = agent_tier
         ? wqn::AiHistoryChannel::kAgent
         : (tier == wqn::AiTier::kFlash ? wqn::AiHistoryChannel::kFlash
@@ -1149,7 +1274,9 @@ UiUpdate UiRuntime::DispatchAiViewportFollow()
          state_.agent.ui.phase == wqn::AiFeaturePhase::kIdle);
     // A resumed run must see fresh history before an old assistant can count
     // as its answer. Settled observes may display an existing final answer.
-    const bool finished = agent_tier ? agent_finished :
+    const bool finished = tier == wqn::AiTier::kFlash
+        ? !state_.ai.flash_is_streaming && state_.ai.status != wqn::AiSessionStatus::kListening
+        : agent_tier ? agent_finished :
         (state_.ai.status == wqn::AiSessionStatus::kReplyReady ||
          state_.ai.status == wqn::AiSessionStatus::kError ||
          state_.ai.status == wqn::AiSessionStatus::kIdle);
@@ -1161,7 +1288,7 @@ UiUpdate UiRuntime::DispatchAiViewportFollow()
         (GetAiNewestAnswerTopOffsetLines(snapshot, wqn::AiHistoryContentExpanded(state_.ai),
                                          agent_tier ? AiBottomReserve(state_.agent) : 0,
                                          &answer_top) ||
-         (!agent_tier && !state_.ai.assistant_partial.empty()));
+         (!agent_tier && tier != wqn::AiTier::kFlash && !state_.ai.assistant_partial.empty()));
 
     if (agent_tier) {
         const int32_t target = body_started ? answer_top : min_scroll;
@@ -1177,6 +1304,14 @@ UiUpdate UiRuntime::DispatchAiViewportFollow()
 
     const int32_t target = body_started ? answer_top : min_scroll;
     const bool moved = state_.ai.scroll_offset_lines != target;
+    if (tier == wqn::AiTier::kFlash) {
+        // The UI task is the sole Flash viewport owner; no STD worker receipt
+        // participates in this move. Manual input runs on this same owner.
+        state_.ai.scroll_offset_lines = target;
+        state_.ai.follow_active = !finished;
+        return FinishEvent(kEvent, moved ? RefreshSchedule::kAi : RefreshSchedule::kNone,
+                           moved || finished);
+    }
     if (!wqn::ApplyAiViewportFollow(state_.ai.follow_epoch, target, min_scroll, max_scroll, finished))
         return FinishEvent(kEvent, RefreshSchedule::kNone, false);
     state_.ai.scroll_offset_lines = target;
@@ -1187,6 +1322,16 @@ UiUpdate UiRuntime::DispatchAiViewportFollow()
 
 UiUpdate UiRuntime::DispatchFlashSnapshot(const wqn::FlashUiState& flash)
 {
+    if (state_.ai.tier != wqn::AiTier::kFlash)
+        return FinishEvent(AppEventKind::kFlashSnapshot, RefreshSchedule::kNone, false);
+    if (state_.ai.flash_turn_epoch != flash.turn_epoch) {
+        state_.ai.flash_turn_epoch = flash.turn_epoch;
+        ++state_.ai.follow_epoch;
+        state_.ai.follow_after_revision = flash.history_after_revision;
+        state_.ai.follow_active = state_.ai.auto_follow;
+        state_.ai.user_moved = false;
+        state_.ai.scroll_offset_lines = 0;
+    }
     switch (flash.status) {
         case wqn::FlashStatus::kError:
             state_.ai.status = wqn::AiSessionStatus::kError;
@@ -1194,9 +1339,15 @@ UiUpdate UiRuntime::DispatchFlashSnapshot(const wqn::FlashUiState& flash)
             state_.ai.flash_is_streaming = false;
             break;
         case wqn::FlashStatus::kStreaming:
-            if (flash.capture_started) {
+            if (flash.capture_preparing) {
+                state_.ai.status = wqn::AiSessionStatus::kPreparingCapture;
+                state_.ai.flash_status_label = "准备";
+            } else if (flash.capture_started) {
                 state_.ai.status = wqn::AiSessionStatus::kListening;
                 state_.ai.flash_status_label = "录音";
+            } else if (flash.finalizing) {
+                state_.ai.status = wqn::AiSessionStatus::kWaitingReply;
+                state_.ai.flash_status_label = "上传";
             } else if (flash.playback_active) {
                 state_.ai.status = wqn::AiSessionStatus::kReplyReady;
                 state_.ai.flash_status_label = "播放";
@@ -1210,7 +1361,8 @@ UiUpdate UiRuntime::DispatchFlashSnapshot(const wqn::FlashUiState& flash)
                 state_.ai.status = wqn::AiSessionStatus::kIdle;
                 state_.ai.flash_status_label = "就绪";
             }
-            state_.ai.flash_is_streaming = flash.response_in_flight;
+            state_.ai.flash_is_streaming = flash.response_in_flight || flash.playback_active ||
+                flash.capture_started || flash.capture_preparing || flash.finalizing;
             break;
         case wqn::FlashStatus::kConnecting:
             state_.ai.status = wqn::AiSessionStatus::kListening;
@@ -1468,6 +1620,12 @@ UiUpdate UiRuntime::DispatchDisplayResult(const wqn::display::DisplayResult& res
         failed ? RefreshSchedule::kImmediate : RefreshSchedule::kNone,
         false,
         failed);
+}
+
+UiUpdate UiRuntime::DispatchDisplayRecovery()
+{
+    return FinishEvent(AppEventKind::kDisplayRecovery,
+                       RefreshSchedule::kImmediate, false, true);
 }
 
 }  // namespace device_ui_internal

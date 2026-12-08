@@ -3068,6 +3068,14 @@ bool CheckAgentGatewayV0Contract()
 
 namespace wqn {
 
+bool RunStorageRestartContractSelfTest()
+{
+    // Schema restart must not instantiate page fixtures or touch their storage
+    // adapters before normal services start. These checks use fixed in-memory
+    // protocol inputs and request/response codecs only.
+    return CheckV3ControlContract() && CheckWordStudyV1Contract() && CheckProblemStudyV1Contract();
+}
+
 bool RunContractFixtureSelfTest()
 {
     bool contract_ok =
@@ -3079,9 +3087,7 @@ bool RunContractFixtureSelfTest()
         CheckAiTodoActions() &&
         CheckAiWordActions() &&
         CheckUnauthorizedError() &&
-        CheckV3ControlContract() &&
-        CheckWordStudyV1Contract() &&
-        CheckProblemStudyV1Contract() &&
+        RunStorageRestartContractSelfTest() &&
         CheckAiStreamHttpFailures() &&
         CheckMarkdownLayout() &&
         CheckRtcTimekeepConversions() &&

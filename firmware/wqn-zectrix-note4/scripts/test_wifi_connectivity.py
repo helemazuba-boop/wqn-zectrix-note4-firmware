@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise production WiFi role, retry and handoff paths with host ports; not HIL."""
 from pathlib import Path
+import argparse
 import subprocess
 import tempfile
 
@@ -14,6 +15,11 @@ def section(source, start, end):
 
 def main():
     root = Path(__file__).resolve().parents[1]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--station-source', type=Path, default=root/'main/wifi_manager.cpp')
+    parser.add_argument('--station-header', type=Path, default=root/'main/wifi_manager.h')
+    parser.add_argument('--station-only', action='store_true')
+    args = parser.parse_args()
     service = (root/'main/services/connectivity_service.cpp').read_text()
     header = (root/'main/services/connectivity_service.h').read_text()
     storage = (root/'main/storage.cpp').read_text()
@@ -31,6 +37,8 @@ def main():
     functions = '\n'.join(section(service, start, end) for start, end in (
         ('bool HasPendingUserConnection()', '// [wifi-redundancy] Publishes'),
         ('void PublishSnapshotIdentity()', '// [wifi-redundancy] Reloads'),
+        ('void ReloadCredStoreFromNvs()', '// [wifi-redundancy] Retry'),
+        ('void RetryLegacyWifiMigrationIfNeeded()', '// [wifi-redundancy] Starts'),
         ('esp_err_t KickConnectFromStore()', '// [wifi-redundancy] Switches'),
         ('bool TryPivotToBackupSlot()', '\nbool PostAsyncCommand('),
         ('void ClearScheduledAction()\n{', '\nvoid ScheduleAction('),
@@ -40,24 +48,34 @@ def main():
         ('void ScheduleBackoff(wqn::services::ConnectivityWaitResult failure)\n{', '\nvoid ResetBackoffEscalation()'),
         ('void ResetBackoffEscalation()', '\nvoid RecordAttemptFailure('),
         ('void RecordAttemptFailure(', '\nesp_err_t BeginProvisioning()'),
+        ('esp_err_t StopRadioAndSetOff(', '\nesp_err_t StartConfiguredConnectivity('),
+        ('void HandleDemandPolicyChanged()', '\nesp_err_t StartWithCredentials('),
         ('esp_err_t StartWithCredentials(', '\nesp_err_t PrepareForSleep('),
         ('esp_err_t HandleCommand(', '\nvoid HandleScheduledAction()'),
     ))
     # StartWithCredentials's extraction includes SwitchStoredNetwork as well.
-    public_api = section(service, 'uint32_t RequestWifiNetworkSwitch(', '\nvoid SetConnectivityProvisioning()')
+    public_api = section(service, 'esp_err_t ConfigureStorageRecoveryConnectivityOnOwner()', '\nvoid SetConnectivityProvisioning()')
     report = section(provision, 'void ReportProvisioningConnectionResult(', '\n}  // namespace wqn')
     fixture = (root/'scripts/testdata/wifi_connectivity.cpp').read_text()
     for key, value in {'@@DEFINITIONS@@':definitions, '@@CONSTANTS@@':constants,
+                       '@@POLICY@@':section(service, 'struct DemandPolicySnapshot {', '\nportMUX_TYPE g_demand_lock') +
+                           section(service, 'bool GenerationAfter(', '\nuint32_t NextPolicyGenerationLocked('),
                        '@@STORAGE@@':storage_paths, '@@REPORT@@':report, '@@FUNCTIONS@@':functions,
                        '@@PUBLIC_API@@':public_api}.items():
         assert fixture.count(key) == 1, key
         fixture = fixture.replace(key, value)
     with tempfile.TemporaryDirectory(prefix='wqn-wifi-host-') as temporary:
-        station = (root/'main/wifi_manager.cpp').read_text()
+        station = args.station_source.read_text()
+        signature = next(line for line in args.station_header.read_text().splitlines()
+                         if line.startswith('esp_err_t StartWifiWithCredentials('))
+        handlers = section(station, 'esp_err_t RegisterHandlers()', '\n#endif')
         driver_fixture = (root/'scripts/testdata/wifi_station.cpp').read_text().replace(
             '@@STATION@@', section(station, 'esp_err_t StartWifiWithCredentials(',
-                                    '\nesp_err_t StartWifiStationIfEnabled()'))
-        for name, unit in [('connectivity', fixture), ('station', driver_fixture)]:
+                                    '\nesp_err_t StartWifiStationIfEnabled()')).replace(
+            '@@SIGNATURE@@', signature).replace('@@HANDLERS@@', handlers)
+        driver_fixture = ('#define WQN_TEST_MEMORY_ONLY '+str(int('memory_only' in signature))+'\n')+driver_fixture
+        units = [('station', driver_fixture)] if args.station_only else [('connectivity', fixture), ('station', driver_fixture)]
+        for name, unit in units:
             binary = Path(temporary)/name
             subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined',
                             '-fno-sanitize-recover=all', '-x', 'c++', '-', '-o', str(binary)],

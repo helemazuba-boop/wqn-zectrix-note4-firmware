@@ -46,13 +46,7 @@ constexpr int kMaxAudioDurationMs = 60000;
 constexpr int kMinAudioPeak = 80;
 constexpr int kMinAudioRms = 8;
 constexpr TickType_t kWifiReadyWait = pdMS_TO_TICKS(35000);
-// [mirror-cap] Bound on the streamed answer's accumulated text, and on the
-// one history entry that grows with it. The same figure the Agent tier uses,
-// for the same reason: an entry larger than this evicts the ring's head before
-// the reply finishes. Declared as an alias of the Agent constant rather than a
-// copy so the two tiers cannot drift -- if one is ever retuned, the other
-// moves with it, and the plan's "same shape as Agent" stays true by
-// construction rather than by review.
+// Each history segment stays bounded; longer replies continue in new segments.
 constexpr size_t kMaxStreamingAnswerBytes = wqn::kMaxAgentTextBytes;
 
 SemaphoreHandle_t g_lock = nullptr;
@@ -106,37 +100,10 @@ uint32_t g_current_turn_gen = 0;
 std::string g_prompt_request_id;
 bool g_reply_pending = false;
 std::atomic<bool> g_prompt_cancel_requested{false};
-// Set when a streaming turn becomes ready. The capture tap runs before the
-// WebSocket turn exists and PushPcm() drops everything it receives until the
-// turn reaches kRecording, so the audio captured during the TLS/turn-start
-// handshake never reaches the server. The tap replays it once, on its next
-// block, before forwarding live audio.
-std::atomic<bool> g_preroll_pending{false};
-
 void AudioCaptureTapHandler(const int16_t* samples, size_t count, void*)
 {
-    if (g_preroll_pending.exchange(false, std::memory_order_acq_rel)) {
-        // `samples` is the block that was just appended to the capture buffer,
-        // so everything before it is audio captured while the turn was still
-        // being established. Replaying it here -- rather than from the AI
-        // worker -- keeps the backlog and the live stream strictly ordered:
-        // both are enqueued from this one task, so the capture task cannot
-        // interleave a newer block ahead of the backlog.
-        //
-        // The split is exact because a capture block is kMaxMonoFrames (240)
-        // samples and a PCM queue block is kPcmFramesPerBlock (240). If either
-        // side changes, this replay has to be re-derived from a shared
-        // constant instead of `count`.
-        const int16_t* backlog = nullptr;
-        const size_t captured = wqn::PeekAudioCaptureSamples(&backlog);
-        if (backlog != nullptr && count > 0 && captured > count) {
-            const size_t backlog_samples = captured - count;
-            ESP_LOGI(kTag, "preroll replay: samples=%u ms=%u before live tap",
-                     static_cast<unsigned>(backlog_samples),
-                     static_cast<unsigned>(backlog_samples / 16));
-            wqn::stdpro_ws::PushPcm(backlog, backlog_samples);
-        }
-    }
+    // The transport owns admission and the first-block replay, so an early
+    // tap cannot consume the prefix before StartTurn actually commits.
     wqn::stdpro_ws::PushPcm(samples, count);
 }
 
@@ -157,6 +124,7 @@ struct StdProTurnAssembly {
     // a tool-boundary seal this turn. Drives the authoritative-text
     // reconciliation in ResolveSegmentTextLocked.
     int segments_sealed = 0;
+    uint64_t assistant_bytes = 0;
 };
 StdProTurnAssembly g_turn;
 
@@ -219,18 +187,25 @@ bool EnsureThinkingHistoryLocked(wqn::AiHistory& history, int64_t now_ms)
                                label, now_ms);
 }
 
+void KeepThinkingTailLocked()
+{
+    auto& text = g_turn.thinking_text;
+    if (text.size() <= wqn::kMaxThinkingBytes) return;
+    size_t start = text.size() - wqn::kMaxThinkingBytes;
+    while (start < text.size() &&
+           (static_cast<unsigned char>(text[start]) & 0xc0U) == 0x80U) ++start;
+    text.erase(0, start);
+}
+
+void AppendAssistantDeltaLocked(wqn::AiHistory& history, const std::string& delta,
+                                 int64_t now_ms);
+
 bool FinalizeThinkingLocked(wqn::AiHistory& history, const std::string& authoritative,
                             int64_t now_ms)
 {
     if (!authoritative.empty()) {
-        // [mirror-cap] The authoritative thinking gets the same bound the streamed
-        // deltas do, for the same reason FinalizeAssistantLocked needs one: the
-        // terminal frame is the write that actually reaches history, and capping
-        // only the accumulation leaves kThinkingDone's full_text free to blow
-        // straight through the budget the accumulation was keeping.
-        g_turn.thinking_text.assign(
-            authoritative.data(),
-            wqn::Utf8SafePrefixBytes(authoritative, wqn::kMaxThinkingBytes));
+        g_turn.thinking_text = authoritative;
+        KeepThinkingTailLocked();
     }
     return EnsureThinkingHistoryLocked(history, now_ms);
 }
@@ -239,28 +214,15 @@ bool FinalizeAssistantLocked(wqn::AiHistory& history, const std::string& authori
                              int64_t now_ms)
 {
     if (!authoritative.empty()) {
-        // [mirror-cap] The authoritative text gets the same bound the streamed
-        // accumulation does -- and this is where that bound actually matters most,
-        // not in kTextDelta. Capping only the deltas looked sufficient because
-        // kTextEnd is "a whole-text overwrite", but the overwrite is exactly what
-        // lands in history: ResolveSegmentTextLocked hands back the server's full
-        // text whenever no tool sealed a segment (the plain-text answer, i.e. the
-        // common case), so a turn that streamed under the cap still wrote an
-        // uncapped 30 KiB entry at the terminal frame and evicted the
-        // conversation's head -- the precise failure the cap exists to prevent,
-        // arriving through the one path explicitly declared not to need it.
-        //
-        // Truncating here rather than in the callers covers kTextEnd and kFinal in
-        // one place. kTurnDone passes ResolveSegmentTextLocked's fallback, which is
-        // the already-capped streamed text, so capping it again is a no-op; the
-        // streaming call sites pass the capped accumulation for the same reason.
-        //
-        // Prefer the authoritative text over the streamed prefix when both fit:
-        // it is the server's own reconciliation and carries anything the deltas
-        // dropped. Keeping its first 12 KiB beats keeping the stream's first 12 KiB.
-        g_turn.assistant_text.assign(
-            authoritative.data(),
-            wqn::Utf8SafePrefixBytes(authoritative, kMaxStreamingAnswerBytes));
+        if (authoritative.size() > kMaxStreamingAnswerBytes) {
+            const bool terminal = g_turn.assistant_terminal;
+            g_turn.assistant_text.clear();
+            g_turn.assistant_terminal = false;
+            AppendAssistantDeltaLocked(history, authoritative, now_ms);
+            g_turn.assistant_terminal = terminal;
+        } else {
+            g_turn.assistant_text = authoritative;
+        }
     }
     if (!g_turn.user_committed || g_turn.assistant_text.empty()) {
         return false;
@@ -321,6 +283,25 @@ void SealAssistantSegmentLocked(wqn::AiHistory& history, int64_t now_ms)
     g_state.assistant_partial.clear();
     g_turn.assistant_terminal = false;
     g_turn.text_started = false;
+}
+
+// Continue long answers without growing one history entry or dropping the tail.
+void AppendAssistantDeltaLocked(wqn::AiHistory& history, const std::string& delta,
+                                 int64_t now_ms)
+{
+    size_t offset = 0;
+    while (offset < delta.size()) {
+        const size_t room = kMaxStreamingAnswerBytes - g_turn.assistant_text.size();
+        const std::string_view remaining(delta.data() + offset, delta.size() - offset);
+        const size_t take = wqn::Utf8SafePrefixBytes(remaining, room);
+        if (take == 0) {
+            SealAssistantSegmentLocked(history, now_ms);
+            g_turn.text_started = true;
+            continue;
+        }
+        g_turn.assistant_text.append(delta, offset, take);
+        offset += take;
+    }
 }
 
 // [tool-order] Authoritative-text precedence for text.end / turn.done / final.
@@ -401,15 +382,15 @@ void ReportStuckWorkerIfAnyLocked(const char* entry)
     if (age_ms < kWorkerStuckReportMs) {
         return;
     }
-    ESP_LOGE(kTag,
-             "AI worker stuck: entry=%s command=%d age_ms=%lu; only the worker "
-             "can clear the command, so AI stays wedged until reboot",
+    ESP_LOGW(kTag,
+             "AI worker still busy: entry=%s command=%d age_ms=%lu; "
+             "command remains owned by worker; cancellation may still complete",
              entry, static_cast<int>(g_worker_command),
              static_cast<unsigned long>(age_ms));
-    // [dev-diag] A wedged worker survives every transient SetErrorLocked;
-    // keep it in the ring with the wedged command id.
+    // Long streaming requests can legitimately exceed this diagnostic threshold.
+    // Preserve ownership and report occupancy without claiming an unrecoverable hang.
     wqn::RecordError(
-        "ai", "worker stuck cmd=%d age=%lums", static_cast<int>(g_worker_command),
+        "ai", "worker busy cmd=%d age=%lums", static_cast<int>(g_worker_command),
         static_cast<unsigned long>(age_ms));
 }
 
@@ -462,7 +443,7 @@ std::string RenderStreamingStatusLocked()
     const int elapsed_s = g_state.status_since_ms > 0
         ? static_cast<int>((now_ms - g_state.status_since_ms) / 1000)
         : 0;
-    std::string label = "服务器处理中";
+    std::string label = g_state.toast_label.empty() ? "服务器处理中" : g_state.toast_label;
     if (elapsed_s > 0) {
         label += "·";
         label += std::to_string(elapsed_s);
@@ -471,12 +452,12 @@ std::string RenderStreamingStatusLocked()
     if (!g_state.user_partial.empty()) {
         label += " · 听写 ";
         label += std::to_string(g_state.user_partial.size());
-        label += "字";
+        label += " B";
     }
     if (!g_state.assistant_partial.empty()) {
         label += " · 回复 ";
-        label += std::to_string(g_state.assistant_partial.size());
-        label += "字";
+        label += std::to_string(g_turn.assistant_bytes);
+        label += " B";
     }
     return label;
 }
@@ -503,9 +484,8 @@ void SetCancelledBeforeRecordingLocked()
 // that stack, so we take g_lock only briefly and we never call esp_http_client
 // or cJSON inside the lock.
 //
-// Incremental text/tool updates must not rewrite the entire assistant_text;
-// they go to assistant_partial, and the UI tick renders the partial at the
-// configured throttle.
+// Text lives in bounded history segments; the UI consumes snapshots at its
+// configured throttle. assistant_partial only marks that the answer has begun.
 void ReceiveInteractionLocked(const wqn::AiInteraction& interaction, int64_t now_ms)
 {
     if (g_state.interaction.id != interaction.id) {
@@ -637,25 +617,13 @@ void OnSseEvent(const wqn::WqnAiSseEvent& ev)
             g_turn.thinking_text.clear();
             g_turn.thinking_done = false;
             g_turn.thinking_seen = true;
+            g_state.toast_label = "思考中";
             break;
         case wqn::WqnAiSseEvent::Kind::kThinkingDelta:
             if (!g_turn.thinking_done && !ev.delta.empty()) {
                 g_turn.thinking_seen = true;
                 g_turn.thinking_text += ev.delta;
-                // [mirror-cap] Bound the streamed thinking at the same 2 KiB the
-                // Agent tier uses (kMaxThinkingBytes in agent_round_policy.h).
-                // The answer cap below was written for assistant_text and left
-                // this accumulator untouched, which is the same hole one tier
-                // over: EnsureThinkingHistoryLocked writes `thinking_text` into
-                // a history entry, so an unbounded reasoning stream grows one
-                // entry without limit and evicts the ring's head before the
-                // answer has even started. The reasoning model is where the
-                // longest streams live, so this was the likelier of the two to
-                // fire. Cut on a character boundary, as the answer cap does.
-                if (g_turn.thinking_text.size() > wqn::kMaxThinkingBytes) {
-                    g_turn.thinking_text.resize(
-                        wqn::Utf8SafePrefixBytes(g_turn.thinking_text, wqn::kMaxThinkingBytes));
-                }
+                KeepThinkingTailLocked();
                 if (delta_watermark_open || g_turn.thinking_id == wqn::kInvalidChatMessageId)
                     EnsureThinkingHistoryLocked(history, now_ms);
                 g_state.last_render_ms = now_ms;
@@ -694,62 +662,11 @@ void OnSseEvent(const wqn::WqnAiSseEvent& ev)
                 SealAssistantSegmentLocked(history, now_ms);
                 g_turn.text_started = true;
             }
-            // [mirror-cap] assistant_partial is deliberately NOT bounded here. Its two
-            // consumers (ui_runtime.cpp body_started, ui_input.cpp
-            // AnswerBodyStarted) only test whether it is non-empty, so a bound
-            // would be harmless to them -- but it is also the field the plan
-            // measured as having no renderer, and bounding a field nobody reads
-            // while leaving the one that costs the ring unbounded would be the
-            // wrong fix in the right place. It is cleared at every seal and at
-            // kTextEnd, so its lifetime is one segment, not one answer.
-            g_state.assistant_partial += ev.delta;
-            g_turn.assistant_text += ev.delta;
-            // [mirror-cap] Bound the streamed answer at the same 12 KiB the Agent
-            // tier uses (kMaxAgentTextBytes in agent_round_policy.h). This is not
-            // defensive tidying: with item D1 one entry grows for the whole
-            // answer, and an unbounded entry evicts the ring's head -- the rest
-            // of the conversation -- before the reply finishes. The bound is on
-            // this line because this is the accumulation that feeds the mirror;
-            // the authoritative-text path is bounded in FinalizeAssistantLocked,
-            // which is where an uncapped write actually reached history (see the
-            // [mirror-cap] note there -- bounding only this line left that hole).
-            //
-            // Cut on a character boundary, never through one: the Agent tier
-            // already does this with Utf8SafePrefixBytes and that helper is the
-            // existing implementation (it moved into the shared, ESP-IDF-free
-            // header in f5ff266, so there is nothing to copy -- the plan's D2
-            // note about having to duplicate ~22 lines predates that).
-            if (g_turn.assistant_text.size() > kMaxStreamingAnswerBytes) {
-                g_turn.assistant_text.resize(
-                    wqn::Utf8SafePrefixBytes(g_turn.assistant_text,
-                                             kMaxStreamingAnswerBytes));
-            }
-            // [stream-mirror] Symptom 1's fix: mirror the streamed text into history as
-            // arrives, so a batched download is reusable by the STD model and a
-            // tool-interleaved turn lands in ITS OWN entries rather than one
-            // lump at the end. Without this, only a seal or a terminal writes
-            // AiHistory, so a long reply's streamed prefix exists nowhere but
-            // `assistant_text` -- and `assistant_partial`, which the plan
-            // measured has no renderer at all.
-            //
-            // FinalizeAssistantLocked is the existing mirror: AppendAssistant on
-            // the first call, ReplaceText on every one after, both over
-            // `g_turn.assistant_text`. It is the same shape as
-            // MirrorAgentTextLocked on the Agent side, and reusing it means no
-            // new mechanism -- only the missing call site.
-            //
-            // Deliberately NOT SealAssistantSegmentLocked: that resets the
-            // segment state (and hands out a fresh assistant id), which would
-            // make every delta open a new entry and defeat the point. This
-            // keeps the segment open and grows it in place.
-            //
-            // On the 50 ms watermark, not per delta -- see D4 above. The guard
-            // is on the same bool MarkChanged uses below, so a delta that does
-            // not advance the watermark does not write either.
-            //
-            // A no-op when no user turn was committed (FinalizeAssistantLocked
-            // checks), which is what keeps a stray delta before the user's turn
-            // from creating an entry.
+            // The UI only needs a body-started marker; text belongs to history.
+            g_turn.assistant_bytes += ev.delta.size();
+            AppendAssistantDeltaLocked(history, ev.delta, now_ms);
+            g_state.assistant_partial = "1";
+            g_state.toast_label = "正在回复";
             if (delta_watermark_open) {
                 FinalizeAssistantLocked(history, std::string(), now_ms);
             }
@@ -777,6 +694,7 @@ void OnSseEvent(const wqn::WqnAiSseEvent& ev)
             std::string label =
                 (ev.tool_name.empty() ? std::string("tool") : ev.tool_name) + "…";
             g_pending_tool_label = label;
+            g_state.toast_label = "工具处理中";
             g_tool_clear_at_ms = 0;
             g_state.function_call_summaries.push_back(ev.tool_name.empty() ? "tool" : ev.tool_name);
             g_state.status_detail = label;
@@ -1025,6 +943,9 @@ void TranscribeInput()
                 request.cancelled = &wqn::AgentVoiceCancelRequested;
                 wqn::WqnAiChatResponse response;
                 result = wqn::UploadAiAudioChatStream(request, &response);
+                // Stream completion alone is not ASR success: an error frame
+                // can close an otherwise valid SSE/HTTP exchange.
+                if (result == ESP_OK && !response.error_code.empty()) result = ESP_FAIL;
                 transcript = response.transcript;
             }
         }
@@ -1058,6 +979,9 @@ void TranscribeInput()
     }
     g_state.user_partial.clear();
     g_state.toast_visible = false;
+    ESP_LOGI(kTag, "STD transcription settled: status=%d pending_bytes=%u result=%s cancelled=%d",
+             static_cast<int>(g_state.status), static_cast<unsigned>(g_state.pending_input.size()),
+             esp_err_to_name(result), g_state.status == wqn::AiSessionStatus::kIdle ? 1 : 0);
     MarkChanged();
     FinishSubmitTaskLocked();
     xSemaphoreGive(g_lock);
@@ -1440,15 +1364,6 @@ void SetAiAudioCaptureTapEnabled(bool enabled)
     wqn::SetAudioCaptureTap(enabled ? &AudioCaptureTapHandler : nullptr, nullptr);
 }
 
-// [agent-voice] See the declarations in ai_session.h. The Agent voice pipe
-// drives its own stdpro_ws turn, so it needs the preroll arm and the request-id
-// generator without any of the STD session state that PrepareRecordingSession
-// installs.
-void ArmAiVoicePreroll()
-{
-    g_preroll_pending.store(true, std::memory_order_release);
-}
-
 std::string GenerateRequestId()
 {
     return GenerateAiRequestId();
@@ -1502,9 +1417,6 @@ esp_err_t StartAiRecordingSession()
     g_state.status_since_ms = esp_timer_get_time() / 1000;
     g_prepare_active = true;
     g_recording_requested = true;
-    // No backlog yet: anything still armed belongs to an earlier turn that
-    // never got a capture block to replay into.
-    g_preroll_pending.store(false, std::memory_order_release);
     const uint32_t prepare_generation = ++g_prepare_generation;
     g_prepare_command_generation = prepare_generation;
     g_worker_command = AiWorkerCommand::kPrepareRecording;
@@ -1999,11 +1911,6 @@ esp_err_t InitAiSession()
 }
 
 void SetAiAudioCaptureTapEnabled(bool) {}
-
-// [agent-voice] Stubs: the Agent tier is unreachable without AI features
-// (CONFIG_WQN_AGENT_ENABLE depends on WQN_AI_ENABLE), but agent_voice_pipe.cpp
-// keeps its signatures so both halves build against the same header.
-void ArmAiVoicePreroll() {}
 
 std::string GenerateRequestId()
 {

@@ -58,8 +58,13 @@ esp_err_t StartTurn(const std::string& request_id,
                     const char* reasoning_effort,
                     uint32_t* out_turn_gen = nullptr);
 
+// Capture-task only, after samples have been appended to the capture buffer.
+// The first admitted block of each committed turn queues the captured prefix
+// before live PCM. Calls before commit do not consume that replay obligation.
 void PushPcm(const int16_t* samples, size_t count);
 
+// If capture stopped before the first admitted tap, FINAL is definitely not
+// sent and the caller must retain the complete clip for safe batch fallback.
 FinalHandoffResult SendFinalAndWait(const std::string& request_id,
                                    int duration_ms,
                                    uint32_t timeout_ms);
@@ -67,6 +72,12 @@ FinalHandoffResult SendFinalAndWait(const std::string& request_id,
 void AbortTurn(const std::string& request_id, uint32_t target_turn_gen = 0);
 
 void SetSseCallback(WqnAiSseCallback cb, void* user_ctx);
+
+// Nonblocking, identity-bound snapshot. Does not consume a completion signal,
+// wait, disconnect or change the turn. Leaves *result unchanged when absent.
+bool TryGetTurnTerminal(uint32_t expected_turn_gen,
+                        const std::string& expected_request_id,
+                        TurnWaitResult* result);
 
 TurnWaitResult WaitForTurnRelease(uint32_t expected_turn_gen,
                                  const std::string& expected_request_id,
