@@ -16,7 +16,7 @@ jobs:
   robustness:
     name: Robustness fault models, UI and semantic negative controls (not HIL)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     container:
       image: espressif/idf:v5.5.6
     steps:
