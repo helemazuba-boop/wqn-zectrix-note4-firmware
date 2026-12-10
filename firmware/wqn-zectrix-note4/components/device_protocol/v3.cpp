@@ -8,6 +8,7 @@
 #include "cJSON.h"
 #include "device_protocol/json_depth_guard.h"
 #include "device_protocol/json_build_helpers.h"
+#include "device_protocol/word_edition.h"
 
 namespace {
 
@@ -109,6 +110,10 @@ esp_err_t AddRequestMetadata(
         "ai.sse.v2", "flash.v2"};
     for (const char* value : values) {
         if (!wqn::protocol::AppendJsonString(capabilities, value)) return ESP_ERR_NO_MEM;
+    }
+    if (wqn::protocol::word_edition::kJapanese &&
+        !wqn::protocol::AppendJsonString(capabilities, "word.language.ja")) {
+        return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
 }

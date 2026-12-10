@@ -1,6 +1,7 @@
 #include "runtime/recovery_session_source.h"
 #include "runtime/recovery_descriptor_source.h"
 #include "runtime/recovery_eligibility_source.h"
+#include "device_protocol/word_edition.h"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -203,6 +204,7 @@ esp_err_t ReadRecoveryWordEligibilityOnOwner(const RecoveryEligibilitySourceRequ
     const std::string_view round(frozen.round_id.data(),36);
     const bool valid=frozen.round_id[36]==0&&Uuid(round);
     char primary[40]="/storage/we",backup[40]="/storage/we";
+    if (protocol::word_edition::kJapanese) primary[9] = backup[9] = 'j';
     if(valid){
         size_t at=11;
         for(char c:round){if(c!='-'&&at<35)primary[at]=backup[at]=c,++at;}

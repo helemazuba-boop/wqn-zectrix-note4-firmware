@@ -33,14 +33,23 @@
 #include "services/storage_service.h"
 #include "voice_diagnostics.h"
 #include "word_study_store.h"
+#include "device_protocol/word_edition.h"
 
 namespace {
 
 constexpr char kTag[] = "word_pack";
 constexpr char kStorageRoot[] = "/storage";
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+constexpr char kManifestPath[] = "/storage/wj_manifest.json";
+constexpr char kManifestTempPath[] = "/storage/wj_manifest.tmp";
+constexpr char kManifestBackupPath[] = "/storage/wj_manifest.bak";
+constexpr char kPackPrefix[] = "wj_";
+#else
 constexpr char kManifestPath[] = "/storage/wp_manifest.json";
 constexpr char kManifestTempPath[] = "/storage/wp_manifest.tmp";
 constexpr char kManifestBackupPath[] = "/storage/wp_manifest.bak";
+constexpr char kPackPrefix[] = "wp_";
+#endif
 constexpr char kPackMagic[] = "WQN_WORD_PACK_V2";
 constexpr size_t kMaxIndexEntries = wqn::protocol::word_study_v1::kMaxPackEntries;
 constexpr size_t kMaxPackBytes = wqn::protocol::word_study_v1::kMaxPackBytes;
@@ -250,7 +259,7 @@ namespace {
 
 std::string PackPathForStem(const std::string& stem)
 {
-    return std::string(kStorageRoot) + "/wp_" + stem + ".wqwp";
+    return std::string(kStorageRoot) + "/" + kPackPrefix + stem + ".wqwp";
 }
 
 std::string PackPathForItem(const wqn::WqnWordPackManifestItem& item)
@@ -260,7 +269,7 @@ std::string PackPathForItem(const wqn::WqnWordPackManifestItem& item)
 
 std::string TempPackPathForItem(const wqn::WqnWordPackManifestItem& item)
 {
-    return std::string(kStorageRoot) + "/wp_" + wqn::SafePackStem(item) + ".tmp";
+    return std::string(kStorageRoot) + "/" + kPackPrefix + wqn::SafePackStem(item) + ".tmp";
 }
 
 void AddManifestPackStems(
@@ -436,16 +445,15 @@ void PruneUnreferencedPackFiles(const wqn::WqnWordPackManifest& current)
     }
     while (dirent* entry = readdir(directory)) {
         const std::string name = entry->d_name;
-        constexpr char kPrefix[] = "wp_";
         constexpr char kSuffix[] = ".wqwp";
-        if (name.size() <= sizeof(kPrefix) - 1 + sizeof(kSuffix) - 1 ||
-            name.compare(0, sizeof(kPrefix) - 1, kPrefix) != 0 ||
+        if (name.size() <= sizeof(kPackPrefix) - 1 + sizeof(kSuffix) - 1 ||
+            name.compare(0, sizeof(kPackPrefix) - 1, kPackPrefix) != 0 ||
             name.compare(name.size() - (sizeof(kSuffix) - 1), sizeof(kSuffix) - 1, kSuffix) != 0) {
             continue;
         }
         const std::string stem = name.substr(
-            sizeof(kPrefix) - 1,
-            name.size() - (sizeof(kPrefix) - 1) - (sizeof(kSuffix) - 1));
+            sizeof(kPackPrefix) - 1,
+            name.size() - (sizeof(kPackPrefix) - 1) - (sizeof(kSuffix) - 1));
         if (std::find(retained_stems.begin(), retained_stems.end(), stem) != retained_stems.end()) {
             continue;
         }
@@ -495,7 +503,7 @@ esp_err_t ResetWordPackStorageCacheRaw(void*)
     while (dirent* entry = readdir(directory)) {
         const std::string name = entry->d_name;
         const bool managed_pack =
-            name.size() > 8 && name.compare(0, 3, "wp_") == 0 &&
+            name.size() > 8 && name.compare(0, 3, kPackPrefix) == 0 &&
             (name.compare(name.size() - 5, 5, ".wqwp") == 0 ||
              name.compare(name.size() - 4, 4, ".tmp") == 0);
         if (!managed_pack) {
@@ -633,7 +641,8 @@ esp_err_t ScanPackFile(
         metadata_schema != wqn::protocol::word_study_v1::kPackSchemaVersion ||
         GetOptionalString(metadata.root(), "format") != "jsonl" ||
         GetOptionalString(metadata.root(), "compression") != "none" ||
-        GetOptionalString(metadata.root(), "lexicon_type") != "english_word" ||
+        GetOptionalString(metadata.root(), "lexicon_type") != wqn::protocol::word_edition::kLexiconType ||
+        (wqn::protocol::word_edition::kJapanese && GetOptionalString(metadata.root(), "language") != "ja") ||
         !GetExactUint64(metadata.root(), "entry_count", &metadata_entries) ||
         metadata_entries != item.entry_count) {
         std::fclose(file);
@@ -702,7 +711,7 @@ esp_err_t FindPinnedPackItem(
     std::string matched_name;
     while (dirent* entry = readdir(directory)) {
         const std::string name = entry->d_name;
-        if (name.size() > suffix.size() + 3 && name.compare(0, 3, "wp_") == 0 &&
+        if (name.size() > suffix.size() + 3 && name.compare(0, 3, kPackPrefix) == 0 &&
             name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
             matched_name = name;
             break;

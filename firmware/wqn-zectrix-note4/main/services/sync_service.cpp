@@ -1,4 +1,5 @@
 #include "services/sync_service.h"
+#include "device_protocol/word_edition.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1568,6 +1569,13 @@ esp_err_t EnsureSyncJournalLoaded()
         return result;
     }
     bool journal_changed = false;
+    if (g_sync_journal.word_packs_japanese != wqn::protocol::word_edition::kJapanese) {
+        // A revision applied by the previous edition says nothing about
+        // this edition's pack cache. Keep control cursors and all outbox state.
+        g_sync_journal.word_packs = {};
+        g_sync_journal.word_packs_japanese = wqn::protocol::word_edition::kJapanese;
+        journal_changed = true;
+    }
     const auto recover = [&](wqn::SyncJournalContentState* state) {
         if (state->phase == wqn::SyncJournalPhase::kFetching ||
             state->phase == wqn::SyncJournalPhase::kInstalling) {

@@ -1,4 +1,5 @@
 #include "runtime/recovery_word_context.h"
+#include "device_protocol/word_edition.h"
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -60,8 +61,13 @@ esp_err_t Fingerprint(const RecoveryWordContextBinding& binding, const RecoveryW
 }
 esp_err_t ReadLegacy(size_t mode, RecoveryWordContext* output)
 {
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+    constexpr const char* paths[] = {"/storage/wjq.cur", "/storage/wjr.cur", "/storage/wjd.cur", "/storage/wjv.cur",
+        "/storage/wji.cur", "/storage/wjh.cur", "/storage/wjm.cur"};
+#else
     constexpr const char* paths[] = {"/storage/wsq.cur", "/storage/wsr.cur", "/storage/wsd.cur", "/storage/wsv.cur",
         "/storage/wsi.cur", "/storage/wsh.cur", "/storage/wsm.cur"};
+#endif
     output->legacy_checked = true;
     struct stat status{};
     if (stat(paths[mode], &status) != 0) return errno == ENOENT ? ESP_OK : ESP_FAIL;

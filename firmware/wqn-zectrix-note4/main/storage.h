@@ -150,6 +150,7 @@ struct SyncJournal {
     SyncJournalOutboxRetryState note_outbox = {};
     SyncJournalOutboxRetryState problem_outbox = {};
     char protocol_blocked_image_id[65] = {};
+    bool word_packs_japanese = false;
 };
 
 esp_err_t InitStorage();

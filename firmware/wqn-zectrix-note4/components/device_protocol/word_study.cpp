@@ -1,4 +1,5 @@
 #include "device_protocol/word_study.h"
+#include "device_protocol/word_edition.h"
 
 #include <algorithm>
 #include <cmath>
@@ -998,11 +999,12 @@ esp_err_t ParseObservationResponse(
     return ESP_OK;
 }
 
-esp_err_t ParseManifestResponse(
+static esp_err_t ParseManifestResponseImpl(
     const std::string& body,
     const std::string& expected_request_id,
     ManifestData* data,
-    v3::Error* error)
+    v3::Error* error,
+    bool require_matching_edition)
 {
     if (data == nullptr || error == nullptr) return ESP_ERR_INVALID_ARG;
     *data = {};
@@ -1015,6 +1017,11 @@ esp_err_t ParseManifestResponse(
     cJSON* has_more = cJSON_GetObjectItemCaseSensitive(payload, "has_more");
     if (!ParseSafeDecimal(StringField(payload, "cursor"), &data->cursor) ||
         !cJSON_IsBool(has_more)) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    const bool japanese_scope = cJSON_GetObjectItemCaseSensitive(payload, "word_language") != nullptr;
+    if ((japanese_scope && StringField(payload, "word_language") != "ja") ||
+        (require_matching_edition && japanese_scope != word_edition::kJapanese)) {
         return ESP_ERR_INVALID_RESPONSE;
     }
     data->has_more = cJSON_IsTrue(has_more);
@@ -1071,6 +1078,24 @@ esp_err_t ParseManifestResponse(
         data->decks.push_back(std::move(deck));
     }
     return ESP_OK;
+}
+
+esp_err_t ParseManifestResponse(
+    const std::string& body,
+    const std::string& expected_request_id,
+    ManifestData* data,
+    v3::Error* error)
+{
+    return ParseManifestResponseImpl(body, expected_request_id, data, error, false);
+}
+
+esp_err_t ParseDeviceManifestResponse(
+    const std::string& body,
+    const std::string& expected_request_id,
+    ManifestData* data,
+    v3::Error* error)
+{
+    return ParseManifestResponseImpl(body, expected_request_id, data, error, true);
 }
 
 esp_err_t BuildEligibilityRequest(const EligibilityRequest& request, std::string* body)

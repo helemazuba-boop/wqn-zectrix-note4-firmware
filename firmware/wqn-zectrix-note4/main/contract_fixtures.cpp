@@ -7,6 +7,7 @@
 #include "cJSON.h"
 #include "device_protocol/v3.h"
 #include "device_protocol/problem_study.h"
+#include "device_protocol/word_edition.h"
 #include "device_protocol/word_study.h"
 #include "esp_log.h"
 #include "note_app.h"
@@ -1069,6 +1070,26 @@ bool CheckWordStudyV1Contract()
         !Require(
             manifest.decks[0].pack.schema_version == 2,
             "word-study pack schema")) {
+        return false;
+    }
+
+    std::string japanese_manifest = kWordManifestV1;
+    const auto cursor_key = japanese_manifest.find("\"cursor\"");
+    if (!Require(cursor_key != std::string::npos, "word-study manifest fixture cursor")) {
+        return false;
+    }
+    japanese_manifest.insert(cursor_key, "\"word_language\": \"ja\",");
+    const bool japanese_edition = wqn::protocol::word_edition::kJapanese;
+    if (!Require(
+            words::ParseDeviceManifestResponse(
+                japanese_manifest, "req_word_manifest_001", &manifest, &error) ==
+                (japanese_edition ? ESP_OK : ESP_ERR_INVALID_RESPONSE),
+            "word-study Japanese manifest edition") ||
+        !Require(
+            words::ParseDeviceManifestResponse(
+                kWordManifestV1, "req_word_manifest_001", &manifest, &error) ==
+                (japanese_edition ? ESP_ERR_INVALID_RESPONSE : ESP_OK),
+            "word-study English legacy manifest edition")) {
         return false;
     }
     if (!Require(
