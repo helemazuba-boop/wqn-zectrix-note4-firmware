@@ -1,5 +1,16 @@
 menu "WQN firmware"
 
+    choice WQN_WORD_LANGUAGE
+        prompt "Vocabulary language"
+        default WQN_WORD_LANGUAGE_ENGLISH
+
+        config WQN_WORD_LANGUAGE_ENGLISH
+            bool "English"
+
+        config WQN_WORD_LANGUAGE_JAPANESE
+            bool "Japanese"
+    endchoice
+
     config WQN_MEMORY_DIAGNOSTICS
         bool "Enable bounded RAM diagnostics"
         default y

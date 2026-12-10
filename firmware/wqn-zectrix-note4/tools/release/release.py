@@ -38,6 +38,26 @@ def dist_dir() -> Path:
     return V.PROJECT_DIR / "dist"
 
 
+def build_sdkconfig(build_dir: str | None) -> Path:
+    description = load_json(resolve_build_dir(build_dir) / "project_description.json")
+    if isinstance(description, dict) and isinstance(description.get("config_file"), str):
+        return Path(description["config_file"])
+    return V.PROJECT_DIR / "sdkconfig"
+
+
+def build_source_manifest(build_dir: str | None) -> dict[str, str]:
+    manifest = V.source_manifest()
+    config = build_sdkconfig(build_dir)
+    if config.is_file():
+        manifest["sdkconfig"] = V.sha256_file(config)
+    return manifest
+
+
+def build_word_language(build_dir: str | None) -> str:
+    config = load_json(resolve_build_dir(build_dir) / "config" / "sdkconfig.json")
+    return "ja" if isinstance(config, dict) and config.get("WQN_WORD_LANGUAGE_JAPANESE") is True else "en"
+
+
 def release_dir(version: str) -> Path:
     return dist_dir() / version
 
@@ -51,7 +71,7 @@ def collect_identity(
     build_dir: str | None, kind: str, remote_max_serial: int = 0,
     *, remote_index: dict | None = None,
 ) -> dict:
-    manifest = V.source_manifest()
+    manifest = build_source_manifest(build_dir)
     profile = V.profile_from_build_dir(build_dir)
     idf = V.idf_version()
     fp = V.fingerprint(manifest, profile, idf)
@@ -225,7 +245,7 @@ def write_record(info: dict, build_dir: str | None) -> Path:
     target = release_dir(info["version"])
     target.mkdir(parents=True, exist_ok=True)
 
-    manifest = V.source_manifest()
+    manifest = build_source_manifest(build_dir)
     # Editing sources while a build is running would otherwise give the artifact
     # one version and the record another.
     actual = V.fingerprint(manifest, info["profile"], info["idf"])
@@ -239,7 +259,7 @@ def write_record(info: dict, build_dir: str | None) -> Path:
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     V.write_changes_patch(target / "changes.patch")
-    sdkconfig = V.PROJECT_DIR / "sdkconfig"
+    sdkconfig = build_sdkconfig(build_dir)
     if sdkconfig.is_file():
         shutil.copy2(sdkconfig, target / "sdkconfig")
 
@@ -248,6 +268,7 @@ def write_record(info: dict, build_dir: str | None) -> Path:
         **info,
         "created_at": V.utc_now_iso(),
         "machine": socket.gethostname(),
+        "word_language": build_word_language(build_dir),
         "app": app,
     }
     (target / "identity.json").write_text(
@@ -383,7 +404,7 @@ def cmd_verify_build(args: argparse.Namespace) -> int:
     # it warns instead of failing; the check above is the one that must hold.
     # List what changed: a pure tooling edit (deploy.bat) trips this too, and a
     # warning that cannot say "it is only the .bat" gets ignored.
-    manifest = V.source_manifest()
+    manifest = build_source_manifest(args.build_dir)
     fp = V.fingerprint(manifest, V.profile_from_build_dir(args.build_dir), V.idf_version())
     if identity.get("fingerprint") != fp:
         previous = load_json(record_dir / "source-manifest.json")
@@ -480,7 +501,7 @@ def cmd_package(args: argparse.Namespace) -> int:
     # A package must retain the identity baked into the verified image. Never
     # assign today's source identity to binaries left by an earlier build.
     baked, identity, _ = verified_build_identity(args)
-    manifest = V.source_manifest()
+    manifest = build_source_manifest(args.build_dir)
     actual = V.fingerprint(
         manifest, V.profile_from_build_dir(args.build_dir), identity["idf"]
     )
@@ -491,7 +512,7 @@ def cmd_package(args: argparse.Namespace) -> int:
         )
     info = {**identity, "kind": "release"}
     target = write_record(info, args.build_dir)
-    V.write_source_snapshot(target / "source-snapshot.tgz")
+    V.write_source_snapshot(target / "source-snapshot.tgz", sdkconfig=build_sdkconfig(args.build_dir))
     ensure_esptool()
 
     command = [

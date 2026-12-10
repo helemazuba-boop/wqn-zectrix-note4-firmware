@@ -5,6 +5,7 @@
 #include "ui_fonts.h"
 #include "word_fonts.h"
 #include "word_app.h"
+#include "device_protocol/word_edition.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -41,10 +42,15 @@ const lv_font_t* WordPrimaryFont(int size)
 {
     switch (size) {
         case 12: return &wqn_ui_sans_12;
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+        case 16: return &wqn_word_ja_reading_16;
+        case 24: return &wqn_word_ja_headword_24;
+#else
         case 16: return &wqn_word_regular_16;
-        case 20: return &wqn_ui_sans_20;
         case 24: return &wqn_word_bold_24;
         case 32: return &wqn_word_bold_32;
+#endif
+        case 20: return &wqn_ui_sans_20;
         case 48: return &wqn_ui_latin_48;
         default: return wqn::PrimaryUiFont();
     }
@@ -54,7 +60,9 @@ const lv_font_t* WordFallbackFont(int size)
 {
     switch (size) {
         case 12: return &wqn_ui_sans_12;
+#if !CONFIG_WQN_WORD_LANGUAGE_JAPANESE
         case 20: return &wqn_word_regular_20;
+#endif
         case 24: case 32: return &wqn_ui_sans_24;
         default: return wqn::PrimaryUiFont();
     }
@@ -319,6 +327,9 @@ void WordBack(int top, const wqn::WordAppSnapshot& word)
         top += 25;
     }
     std::vector<WordBodyParagraph> paragraphs;
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+    if (!word.phonetic.empty()) paragraphs.push_back({16, 22, WordWrap(word.phonetic, 16, kWordWidth, 2), 0});
+#endif
     paragraphs.push_back({20, 28, WordWrap(WordMeaning(word), 20, kWordWidth, 12), 0});
     if (!word.example.empty()) paragraphs.push_back({16, 22, WordWrap(word.example, 16, kWordWidth, 12), 0});
     if (!word.example_translation.empty()) paragraphs.push_back({16, 22, WordWrap(word.example_translation, 16, kWordWidth, 12), 0});
@@ -358,14 +369,20 @@ void WordCard(const wqn::WordAppSnapshot& word)
         FillRect(kWordRight - right_width, kWordMetaY - 1, right_width, 20, true);
         WordText(kWordRight - 6, kWordMetaY, badge, 12, right_width - 12, true, false);
     }
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+    constexpr int size = 24;
+#else
     bool primary = true;
     for (size_t i = 0; i < word.word.size();) {
         const auto c = WordNextCharacter(word.word, &i);
         primary = primary && wqn::MeasureTextWithFont(WordPrimaryFont(32), c.text.c_str()) > 0;
     }
     const int size = primary && WordMeasure(32, WordOneLine(word.word)) <= kWordWidth ? 32 : 24;
+#endif
     int top = WordParagraph(kWordHeadlineY, WordOneLine(word.word), size, size + 8, 2);
+#if !CONFIG_WQN_WORD_LANGUAGE_JAPANESE
     if (!word.phonetic.empty()) top = WordParagraph(top + 4, word.phonetic, 16, 22, 2);
+#endif
     const int divider = top + 10;
     DrawHorizontalLine(kWordLeft, divider, kWordWidth);
     if (word.card_phase == wqn::WordCardPhase::kFront) {

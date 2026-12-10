@@ -37,8 +37,10 @@ def bytes_c(values):
                      for i in range(0, len(values), 16))
 
 
-def font_data(path, size, codepoints, name):
+def font_data(path, size, codepoints, name, *, weight=None):
     face = ImageFont.truetype(str(path), size)
+    if weight is not None:
+        face.set_variation_by_axes([weight])
     cmap = TTFont(path).getBestCmap()
     missing = [cp for cp in codepoints if cp not in cmap]
     if missing:

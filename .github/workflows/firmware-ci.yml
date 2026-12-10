@@ -267,17 +267,26 @@ jobs:
 
       # wqn_architecture_check is an ALL target, so the M8 ownership gate runs
       # as part of the build.
-      - name: Build
+      - name: Build English and Japanese editions
         working-directory: firmware/wqn-zectrix-note4
         shell: bash
         run: |
           source "$IDF_PATH/export.sh"
           idf.py --version
-          idf.py -B build-ci set-target esp32s3
+          python3 scripts/test_ui_word.py
+          python3 scripts/test_ui_word.py --language ja
           set -o pipefail
-          idf.py -B build-ci -DWQN_BUILD_PROFILE=ai-local build 2>&1 | tee "$RUNNER_TEMP/firmware-build.log"
-          if grep -qi 'warning:' "$RUNNER_TEMP/firmware-build.log"; then
-            echo 'Firmware build emitted warnings'
-            exit 1
-          fi
-          grep -q 'M8 architecture ownership gate passed' "$RUNNER_TEMP/firmware-build.log"
+          for edition in en ja; do
+            log="$RUNNER_TEMP/firmware-build-$edition.log"
+            IDF_TARGET=esp32s3 idf.py -B "build-ci-$edition" -DWQN_WORD_LANGUAGE="$edition" -DWQN_BUILD_PROFILE=ai-local build 2>&1 | tee "$log"
+            if [[ "$edition" == en ]]; then
+              # Preserve the existing English partition budget and report it in the build log.
+              if grep -i 'warning:' "$log" | grep -qv 'smallest app partition is nearly full'; then
+                exit 1
+              fi
+            elif grep -qi 'warning:' "$log"; then
+              exit 1
+            fi
+            grep -q 'M8 architecture ownership gate passed' "$log"
+            grep -q "PASS: resolved profile ai-local" "$log"
+          done

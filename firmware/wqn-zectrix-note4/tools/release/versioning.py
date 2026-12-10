@@ -51,6 +51,7 @@ SNAPSHOT_FILES = (
     "sdkconfig.ai-local.defaults",
     "sdkconfig.defaults.esp32s3",
     "sdkconfig.audio-selftest.defaults",
+    "sdkconfig.word-ja.defaults",
 )
 
 MISSING = "<missing>"
@@ -336,7 +337,7 @@ def write_changes_patch(dest: Path) -> None:
     dest.write_text(patch, encoding="utf-8")
 
 
-def write_source_snapshot(dest: Path) -> None:
+def write_source_snapshot(dest: Path, *, sdkconfig: Path | None = None) -> None:
     def keep(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
         parts = Path(info.name).parts
         if any(
@@ -354,7 +355,7 @@ def write_source_snapshot(dest: Path) -> None:
             if path.is_dir():
                 tar.add(path, arcname=name, filter=keep)
         for name in SNAPSHOT_FILES:
-            path = PROJECT_DIR / name
+            path = sdkconfig if name == "sdkconfig" and sdkconfig is not None else PROJECT_DIR / name
             if path.is_file():
                 tar.add(path, arcname=name)
 
