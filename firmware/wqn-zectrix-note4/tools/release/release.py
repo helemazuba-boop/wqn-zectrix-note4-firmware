@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """WQN Note4 firmware release CLI.
 
-Every subcommand is driven by the content fingerprint, so the same working tree
-always resolves to the same version and never consumes a new serial.
+Daily builds resolve by content fingerprint. Formal acceptance builds use an
+explicit version and keep their records outside the daily version index.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -69,7 +70,7 @@ def run(cmd: list[str], env: dict[str, str] | None = None, cwd: Path | None = No
 
 def collect_identity(
     build_dir: str | None, kind: str, remote_max_serial: int = 0,
-    *, remote_index: dict | None = None,
+    *, remote_index: dict | None = None, formal_version: str | None = None,
 ) -> dict:
     manifest = build_source_manifest(build_dir)
     profile = V.profile_from_build_dir(build_dir)
@@ -77,17 +78,28 @@ def collect_identity(
     fp = V.fingerprint(manifest, profile, idf)
     base = V.base_commit()
     dirty = V.is_dirty()
-    version, reused = V.assign_version(
-        fp,
-        base_commit=base,
-        dirty=dirty,
-        kind=kind,
-        remote_max_serial=remote_max_serial,
-        remote_index=remote_index,
-    )
-    # A reused version keeps its original timestamp so both machines report the
-    # same build time for the same content.
-    created_at = (V.version_record(version) or {}).get("created_at") or V.utc_now_iso()
+    if formal_version is None:
+        version, reused = V.assign_version(
+            fp,
+            base_commit=base,
+            dirty=dirty,
+            kind=kind,
+            remote_max_serial=remote_max_serial,
+            remote_index=remote_index,
+        )
+        created_at = (V.version_record(version) or {}).get("created_at") or V.utc_now_iso()
+    else:
+        if len(formal_version) > 31 or not re.fullmatch(
+            r"(0|[1-9][0-9]*)([.](0|[1-9][0-9]*)){2}", formal_version
+        ):
+            raise SystemExit("Formal versions must be MAJOR.MINOR.PATCH and fit the ESP app descriptor")
+        if kind != "release" or dirty or base == "nogit" or profile != "ai-local":
+            raise SystemExit("Use a clean ai-local checkout with --kind release for a formal build")
+        if manifest.get("sdkconfig", V.MISSING) == V.MISSING:
+            raise SystemExit("Configure the ai-local sdkconfig before starting the formal build")
+        if release_dir(formal_version).exists():
+            raise SystemExit(f"Formal version {formal_version} already has a local record")
+        version, reused, created_at = formal_version, False, V.utc_now_iso()
     return {
         "version": version,
         "created_at": created_at,
@@ -100,6 +112,7 @@ def collect_identity(
         "kind": kind,
         "reused": reused,
         "file_count": len(manifest),
+        **({"formal": True} if formal_version is not None else {}),
     }
 
 
@@ -170,15 +183,21 @@ def run_architecture_gate() -> None:
 
 def cmd_build(args: argparse.Namespace) -> int:
     info = collect_identity(
-        args.build_dir, args.kind, remote_index=getattr(args, "remote_index", None)
+        args.build_dir,
+        args.kind,
+        remote_index=getattr(args, "remote_index", None),
+        formal_version=getattr(args, "version", None),
     )
     print(f"Building {info['version']} ({info['fingerprint'][:12]})", file=sys.stderr)
     env = build_env(info)
     # A plain `idf.py build` skips cmake when no CMakeLists changed, which would
     # silently bake in whatever version was configured last. Reconfigure first so
     # WQN_RELEASE_VERSION always reaches the compile definitions.
-    run(["idf.py", "--no-ccache", "-B", args.build_dir, "reconfigure"], env=env)
-    run(["idf.py", "--no-ccache", "-B", args.build_dir, "build"], env=env)
+    idf = ["idf.py", "--no-ccache", "-B", args.build_dir]
+    if info.get("formal"):
+        idf += ["-DIDF_TARGET=esp32s3", "-DWQN_BUILD_PROFILE=ai-local"]
+    run([*idf, "reconfigure"], env=env)
+    run([*idf, "build"], env=env)
     run_architecture_gate()
     write_record(info, args.build_dir)
     return 0
@@ -243,8 +262,6 @@ def render_updatelog(info: dict, manifest: dict[str, str], prev_dir: Path | None
 
 def write_record(info: dict, build_dir: str | None) -> Path:
     target = release_dir(info["version"])
-    target.mkdir(parents=True, exist_ok=True)
-
     manifest = build_source_manifest(build_dir)
     # Editing sources while a build is running would otherwise give the artifact
     # one version and the record another.
@@ -255,6 +272,13 @@ def write_record(info: dict, build_dir: str | None) -> Path:
             f"{actual[:12]}); re-run to get a consistent version"
         )
 
+    app = app_artifact(build_dir)
+    if info.get("formal") and (
+        V.is_dirty() or V.base_commit() != info["base_commit"] or not (app or {}).get("sha256")
+    ):
+        raise SystemExit("Formal build lost its clean source identity or app image")
+    target.mkdir(parents=True, exist_ok=not info.get("formal", False))
+
     (target / "source-manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
@@ -263,7 +287,6 @@ def write_record(info: dict, build_dir: str | None) -> Path:
     if sdkconfig.is_file():
         shutil.copy2(sdkconfig, target / "sdkconfig")
 
-    app = app_artifact(build_dir)
     identity = {
         **info,
         "created_at": V.utc_now_iso(),
@@ -510,35 +533,51 @@ def cmd_package(args: argparse.Namespace) -> int:
             f"Sources or build profile changed since {baked} was built; "
             f"re-run: python3 tools/release/release.py build --build-dir {args.build_dir} --kind release"
         )
-    info = {**identity, "kind": "release"}
-    target = write_record(info, args.build_dir)
-    V.write_source_snapshot(target / "source-snapshot.tgz", sdkconfig=build_sdkconfig(args.build_dir))
-    ensure_esptool()
+    if identity.get("formal"):
+        target = release_dir(baked)
+        package = target / "package"
+        if package.exists():
+            raise SystemExit(f"Formal package for {baked} already exists")
+        ensure_esptool()
+        with tempfile.TemporaryDirectory(prefix=".package-", dir=target) as scratch:
+            staged = Path(scratch) / "package"
+            package_flasher(args.build_dir, baked, staged, target / "UPDATELOG.md")
+            find_zip(staged)
+            staged.rename(package)
+        target = package
+    else:
+        info = {**identity, "kind": "release"}
+        target = write_record(info, args.build_dir)
+        V.write_source_snapshot(target / "source-snapshot.tgz", sdkconfig=build_sdkconfig(args.build_dir))
+        ensure_esptool()
+        package_flasher(args.build_dir, baked, target, target / "UPDATELOG.md")
 
-    command = [
+    print(f"Packaged {baked} -> {find_zip(target)}", file=sys.stderr)
+    return 0
+
+
+def package_flasher(build_dir: str, version: str, target: Path, updatelog: Path) -> None:
+    run([
         sys.executable,
         str(PORTABLE_FLASHER / "package_flasher.py"),
         "--build-dir",
-        args.build_dir,
+        build_dir,
         "--output-dir",
         str(target),
         "--esptool-exe",
         str(ESPTOOL_EXE),
         "--release-version",
-        info["version"],
+        version,
         "--extra",
-        f"{target / 'UPDATELOG.md'}::UPDATELOG.md",
-    ]
-    run(command)
-
-    zip_path = find_zip(target)
-    print(f"Packaged {info['version']} -> {zip_path}", file=sys.stderr)
-    return 0
+        f"{updatelog}::UPDATELOG.md",
+    ])
 
 
 def cmd_publish(args: argparse.Namespace) -> int:
     _, identity, _ = verified_build_identity(args)
     info = identity
+    if info.get("formal"):
+        raise SystemExit("Formal packages use a separate release channel from the daily index")
     target = release_dir(info["version"])
 
     zip_path = find_zip(target)
@@ -666,6 +705,7 @@ def build_parser() -> argparse.ArgumentParser:
     build = sub.add_parser("build", help="build the firmware and record its diff")
     build.add_argument("--build-dir", default=V.DEFAULT_BUILD_DIR)
     build.add_argument("--kind", choices=("dev", "release"), default="dev")
+    build.add_argument("--version", help="explicit MAJOR.MINOR.PATCH for a formal ai-local build")
     build.set_defaults(func=cmd_build)
 
     record_build = sub.add_parser("record-build", help="persist the diff for this version")
