@@ -33,12 +33,15 @@ def main():
     page = (root/'main/ui/page_todo.cpp').read_text()
     refresh = (root/'main/ui/ui_refresh.cpp').read_text()
     pieces = {
-        '@@CLOCK_POLICY@@': section((root/'main/ui/clock.cpp').read_text(), 'bool ScreenUsesClockMinute(', '\n}  // namespace device_ui_internal'),
+        '@@STATUS_READ@@': function((root/'main/ui/ui_state.cpp').read_text(), 'void ReadStatusBar('),
+        '@@STATUS_POLL@@': function((root/'main/ui/ui_runtime.cpp').read_text(), 'UiUpdate UiRuntime::DispatchStatusBar('),
+        '@@STANDBY_WAIT@@': function((root/'main/device_ui.cpp').read_text(), 'TickType_t RetainedStandbyWaitTicks('),
+        '@@CLOCK_POLICY@@': section((root/'main/ui/clock.cpp').read_text(), 'bool ScreenShowsStatusBar(', '\n}  // namespace device_ui_internal'),
         '@@MINUTE@@': section((root/'main/ui/ui_runtime.cpp').read_text(), 'UiUpdate UiRuntime::DispatchClockMinute(', 'UiUpdate UiRuntime::DispatchStatusEditTimeout('),
         '@@FONT_LOOKUP@@': section(display, 'const lv_font_fmt_txt_glyph_dsc_t* FindGlyphInFont(', 'int MeasureCodepointWidth('),
         '@@FONT_DRAW@@': section(display, 'void DrawGlyphFromFont(', 'void DrawCjkGlyph('),
         '@@FONT_MEASURE@@': section(display, 'int MeasureTextWithFont(', 'std::string TruncateUtf8TextToWidth('),
-        '@@BATTERY@@': section(digits, 'const char* BatteryIconGlyph(', '\n}  // namespace\n'),
+        '@@BATTERY@@': section(digits, 'const char* BatteryIconGlyph(', 'void DrawStandbyClockDigits('),
         '@@ICONS@@': section(digits, 'int DrawWifiStatusIcon(', '\n}  // namespace device_ui_internal'),
         '@@PAGE@@': re.sub(r'^#include[^\n]*\n', '', page, flags=re.M),
         '@@SIGNATURE@@': section(refresh, '    if (frame.screen == wqn::UiScreen::kTodo) {', '    if (frame.screen == wqn::UiScreen::kWord) {'),

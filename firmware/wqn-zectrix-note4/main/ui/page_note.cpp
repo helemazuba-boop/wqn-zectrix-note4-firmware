@@ -261,7 +261,7 @@ esp_err_t RenderNoteToEpd(const wqn::UiFrame& frame, RefreshSchedule schedule)
         // bucket would flash the panel and waste minutes of battery; keep the
         // previous physical image until the variant is complete.
         if (!note.note_image_ready && !frame.navigation.visible &&
-            !g_last_rendered_navigation_visible) {
+            !g_last_rendered_navigation_visible && frame.night_sleep_notice == 0) {
             return ESP_OK;
         }
         return RefreshNavigationGrayImage(

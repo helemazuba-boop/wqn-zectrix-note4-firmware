@@ -50,7 +50,16 @@ int InitNoteApp(NoteAppState* state) { state->initialized=true;return ESP_OK; }
 void CancelNoteSessionStartResult(NoteAppState* state) { state->session.start_requested=false;state->session.start_result_expected=false; }
 struct HomeSummary { bool charging=false,full=false,wifi_connected=true;int battery_percent=76,wifi_rssi=-50; };
 enum class UiScreen { kNote,kHome };
-struct UiFrame { UiScreen screen=UiScreen::kNote;NoteAppSnapshot note_app;HomeSummary home; };
+enum class ProblemAppMode { kProblemList,kProblemView };
+enum class ProblemFace { kBody,kProblemImage,kSolutionImage };
+struct UiFrame {
+    UiScreen screen=UiScreen::kNote;
+    NoteAppSnapshot note_app;
+    HomeSummary home;
+    struct { bool active=false,image_ready=false; ProblemAppMode mode=ProblemAppMode::kProblemList; ProblemFace face=ProblemFace::kBody; } problem_app{};
+    struct { bool visible=false; } navigation{};
+    unsigned night_sleep_notice=0;
+};
 std::array<uint8_t,400*300> pixels;
 extern "C" const lv_font_t SourceHanSansSC_Regular_slim;
 extern "C" bool lv_font_get_glyph_dsc_fmt_txt(const lv_font_t*,lv_font_glyph_dsc_t*,uint32_t,uint32_t) { return false; }
@@ -93,7 +102,8 @@ void DrawHorizontalLine(int x,int y,int w) { FillRect(x,y,w,1,true); }
 void DrawVerticalLine(int x,int y,int h) { FillRect(x,y,1,h,true); }
 void DrawRect(int x,int y,int w,int h) { DrawHorizontalLine(x,y,w);DrawHorizontalLine(x,y+h-1,w);DrawVerticalLine(x,y,h);DrawVerticalLine(x+w-1,y,h); }
 esp_err_t DrawClippedText(int x,int y,int w,const std::string& text,bool ink) { AiNativeText(x,y,w,text,16,ink);return ESP_OK; }
-std::string CurrentClockLabel() { return "14:32"; }
+std::string clock_label = "14:32";
+std::string CurrentClockLabel() { return clock_label; }
 @@BATTERY@@
 @@ICONS@@
 @@LISTS@@
@@ -297,6 +307,17 @@ int main(int argc,char**argv) {
     state.session.persisted.remote.has_more=true;
     UiFrame frame;frame.note_app=BuildNoteAppSnapshot(state);
     ClearEpdFramebuffer();DrawNoteStatusBar(frame);RenderNoteList(frame.note_app);Bounds();CHECK(HasText("已加载 12 条笔记"));CHECK(HasText("1 / 12+"));CHECK(HasText("未读"));Save(folder,"titles-loading");
+    const auto original = NoteFrameSignature(frame);
+    clock_label = "14:33";
+    CHECK(NoteFrameSignature(frame) != original);
+    auto image = frame;
+    image.problem_app = {true, true, wqn::ProblemAppMode::kProblemView, wqn::ProblemFace::kSolutionImage};
+    const auto image_signature = NoteFrameSignature(image);
+    clock_label = "14:32";
+    CHECK(NoteFrameSignature(image) == image_signature);
+    auto offline = frame;
+    offline.home.wifi_connected = false;
+    CHECK(NoteFrameSignature(offline) != original);
     auto previous=NoteFrameSignature(frame);frame.note_app.titles_have_more=false;CHECK(NoteFrameSignature(frame)!=previous);previous=NoteFrameSignature(frame);frame.note_app.notice="同步失败，确认重试";CHECK(NoteFrameSignature(frame)!=previous);
     ClearEpdFramebuffer();DrawNoteStatusBar(frame);RenderNoteList(frame.note_app);Bounds();CHECK(HasText("同步失败，确认重试"));Save(folder,"sync-error");
     previous=NoteFrameSignature(frame);frame.note_app.notebooks[0].kind=NoteLibraryRowKind::kWordDeck;CHECK(NoteFrameSignature(frame)!=previous);

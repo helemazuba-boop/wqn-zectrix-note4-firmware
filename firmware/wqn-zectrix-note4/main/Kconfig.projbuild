@@ -129,6 +129,15 @@ menu "WQN firmware"
             path. This keeps the EPD rail powered after refreshes so the panel
             controller can preserve hot-refresh state between UI operations.
 
+    config WQN_INK_MOTION_ENABLE
+        bool "Enable experimental WQN Ink Motion"
+        default n
+        depends on WQN_EPD_LOCAL_PARTIAL_ENABLE
+        help
+            Allow one small monochrome navigation motion per settled focus.
+            Continue the hot navigation frame with the same full-frame
+            differential waveform. Enable for on-device validation.
+
     config WQN_EPD_PARTIAL_COOLDOWN_MS
         int "EPD local partial cooldown in milliseconds"
         default 450
@@ -303,5 +312,14 @@ menu "WQN firmware"
             always compiled in; this flag only controls the visible menu entry,
             so release builds keep it n (RELEASE_CHECKLIST.md asserts the
             recorded sdkconfig has it unset).
+
+    config WQN_GRAY16_TEST_ENABLE
+        bool "Enable the Gray16 Animation Test"
+        depends on WQN_DEV_MENU_ENABLE && WQN_EPD_LOCAL_PARTIAL_ENABLE
+        default n
+        help
+            Add a developer-only SSD2683 waveform comparison. Each confirmation
+            runs one bounded experiment with the vendor waveform parameters.
+            Local external-waveform behavior requires bench validation.
 
 endmenu

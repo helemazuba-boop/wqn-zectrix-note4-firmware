@@ -37,7 +37,7 @@ def main():
         '@@FONT_LOOKUP@@': section(display, 'const lv_font_fmt_txt_glyph_dsc_t* FindGlyphInFont(', 'int MeasureCodepointWidth('),
         '@@FONT_DRAW@@': section(display, 'void DrawGlyphFromFont(', 'void DrawCjkGlyph('),
         '@@FONT_MEASURE@@': section(display, 'int MeasureTextWithFont(', 'std::string TruncateUtf8TextToWidth('),
-        '@@BATTERY@@': section(digits, 'const char* BatteryIconGlyph(', '\n}  // namespace\n'),
+        '@@BATTERY@@': section(digits, 'const char* BatteryIconGlyph(', 'void DrawStandbyClockDigits('),
         '@@ICONS@@': section(digits, 'int DrawWifiStatusIcon(', '\n}  // namespace device_ui_internal'),
         '@@MD@@': re.sub(r'^#include[^\n]*\n', '', (root/'main/ui/markdown_render.cpp').read_text(), flags=re.M),
         '@@PAGE@@': section((root/'main/ui/page_problem.cpp').read_text(), 'namespace device_ui_internal {', '\n}  // namespace device_ui_internal') + '\n}',

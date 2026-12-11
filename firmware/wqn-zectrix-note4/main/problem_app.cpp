@@ -903,6 +903,15 @@ void EnsureProblemImageRequest(ProblemAppState* state)
     state->image_request = true;
 }
 
+bool ProblemShowsFullScreenImage(const ProblemAppState& state)
+{
+    if (state.mode != ProblemAppMode::kProblemView || state.image_error ||
+        !state.image_wqni || state.image_expected_id.empty() ||
+        state.image_expected_id != state.image_loaded_id) return false;
+    const ProblemFace face = SegmentFace(state, state.ring_segment);
+    return face == ProblemFace::kProblemImage || face == ProblemFace::kSolutionImage;
+}
+
 bool ProblemImageLoadingGraceActive(const ProblemAppState& state, int64_t now_us)
 {
     if (!state.active || state.mode != ProblemAppMode::kProblemView ||

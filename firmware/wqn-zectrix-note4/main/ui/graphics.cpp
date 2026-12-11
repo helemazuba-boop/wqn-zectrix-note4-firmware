@@ -224,9 +224,18 @@ esp_err_t RefreshStableRegion(const UiRect& rect, RefreshSchedule schedule)
     return wqn::RefreshEpdFull(false, false);
 }
 
+esp_err_t DrawNightSleepNotice(const wqn::UiFrame& frame)
+{
+    if (frame.night_sleep_notice == 0) return ESP_OK;
+    constexpr UiRect status{0, 0, kScreenWidth, kStatusBarHeight, "night-sleep-status"};
+    ClearRect(status);
+    return wqn::DrawUtf8Text(8, 4, "夜间休眠 · 按确认键继续", true);
+}
+
 esp_err_t RefreshFrame(const wqn::UiFrame& frame, RefreshSchedule schedule)
 {
     ESP_RETURN_ON_ERROR(DrawNavigationOverlay(frame), kTag, "draw page navigation");
+    ESP_RETURN_ON_ERROR(DrawNightSleepNotice(frame), kTag, "draw night sleep notice");
     ESP_LOGI(kTag, "RefreshFrame: enter schedule=%s screen=%d last_rendered_screen=%d",
              RefreshScheduleName(schedule), static_cast<int>(frame.screen),
              static_cast<int>(g_last_rendered_screen));

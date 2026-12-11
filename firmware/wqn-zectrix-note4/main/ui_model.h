@@ -8,6 +8,9 @@
 #include <vector>
 
 #include "sdkconfig.h"
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+#include "display/gray16_test.h"
+#endif
 #include "ui/navigation_model.h"
 #include "ui/home_model.h"
 #include "todo_list_model.h"
@@ -185,11 +188,9 @@ struct TodoUiState {
 };
 
 struct HomeSummary {
-    std::string wifi_label = "WiFi";
-    std::string battery_label = "--%";
     std::string primary_time_line = "--:--";
     bool timer_status_only = false;
-    // Raw state for status-bar icons (font_zectrix). Populated by BuildHomeSummary.
+    // Raw state for status-bar icons (font_zectrix). Updated independently of the persistent content snapshot.
     int battery_percent = 0;
     bool charging = false;
     bool full = false;
@@ -208,9 +209,9 @@ struct HomeSummary {
 // (ui_model.cpp) clamps the selection without including ui/ headers.
 // Structure (rows, order, dialogs) is specified by docs/development/DEV_DIAGNOSTICS.md.
 #if CONFIG_WQN_DEV_MENU_ENABLE
-constexpr size_t kSettingsItemCount = 12;
+constexpr size_t kSettingsItemCount = 13;
 #else
-constexpr size_t kSettingsItemCount = 11;
+constexpr size_t kSettingsItemCount = 12;
 #endif
 
 // Row indices as named constants — dispatch and chip-tag code must reference
@@ -226,21 +227,27 @@ constexpr size_t kSettingsRowWordDeck = 6;
 // [ai-follow] The auto-follow toggle's new home: it left the AI status-bar
 // cluster (where a set-once preference did not belong) for the settings page.
 constexpr size_t kSettingsRowAiFollow = 7;
-constexpr size_t kSettingsRowAbout = 8;
+constexpr size_t kSettingsRowNightSleep = 8;
+constexpr size_t kSettingsRowAbout = 9;
 #if CONFIG_WQN_DEV_MENU_ENABLE
-constexpr size_t kSettingsRowDevMenu = 9;
+constexpr size_t kSettingsRowDevMenu = 10;
+constexpr size_t kSettingsRowFactoryReset = 11;
+constexpr size_t kSettingsRowPowerOff = 12;
+#else
 constexpr size_t kSettingsRowFactoryReset = 10;
 constexpr size_t kSettingsRowPowerOff = 11;
-#else
-constexpr size_t kSettingsRowFactoryReset = 9;
-constexpr size_t kSettingsRowPowerOff = 10;
 #endif
 
 // Second-level dev list (docs/development/DEV_DIAGNOSTICS.md §3): six rows in the five-row
 // selection-following window. kDevRowBatteryRaw and
 // kDevRowStorage carry the two detail dialogs that used to sit on the root
 // list; the flag gates only the root entry row, not these constants.
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+constexpr size_t kDevRowGray16Test = 6;
+constexpr size_t kDevItemCount = 7;
+#else
 constexpr size_t kDevItemCount = 6;
+#endif
 constexpr size_t kDevRowDevInfo = 0;
 constexpr size_t kDevRowDevSync = 1;
 constexpr size_t kDevRowDevErrors = 2;
@@ -271,6 +278,7 @@ enum class SettingsDialog {
     kVolume,
     kDefaultWordDeck,
     kAiFollow,
+    kNightSleep,
     kDevInfo,
     kDevSync,
     kDevErrors,
@@ -281,6 +289,9 @@ enum class SettingsDialog {
     kBatterySummary,
     kPairing,
     kProvisioningResult,
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+    kGray16Test,
+#endif
 };
 
 // [dev-diag] One formatted error-log line for the Dev error dialog, built at
@@ -358,12 +369,20 @@ struct SettingsAppState {
     // a deep-sleep wake or a fresh state reload never lands in the dev list.
     SettingsView view = SettingsView::kRoot;
     size_t dev_selected = 0;
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+    Gray16TestMode gray16_test_mode = Gray16TestMode::kFullFive;
+#endif
     size_t wifi_action_selected = 0;
     // A single diagnostic Confirm waits out the driver's double-click window.
     // Transient interaction state, never persisted or restored across sleep.
     bool sync_confirm_pending = false;
     int64_t sync_confirm_at_ms = 0;
     SettingsDialog dialog = SettingsDialog::kNone;
+    NightSleepSettings night_sleep;
+    NightSleepSettings night_sleep_draft;
+    size_t night_sleep_selected = 0;
+    uint8_t night_sleep_time_field = 0;  // 0 = list, 1 = hour, 2 = minute.
+    uint32_t night_sleep_save_op_id = 0;
     size_t auto_sync_selected = 0;
     uint32_t auto_sync_interval_min = 0;
     int volume_percent = 100;
@@ -498,6 +517,7 @@ struct UiGestureState {
 // flag-day rename.
 struct AppState {
     uint64_t revision = 0;
+    uint32_t night_sleep_notice = 0;
     UiScreen screen = UiScreen::kHome;
     NavigationState navigation;
     StatusBarEditState status_edit;
@@ -527,6 +547,7 @@ struct UiLine {
 };
 
 struct UiFrame {
+    uint32_t night_sleep_notice = 0;
     UiScreen screen = UiScreen::kHome;
     NavigationState navigation;
     bool prefer_full_refresh = false;

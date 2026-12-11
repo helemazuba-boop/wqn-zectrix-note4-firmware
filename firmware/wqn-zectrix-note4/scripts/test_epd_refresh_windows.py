@@ -41,6 +41,10 @@ def main():
         '@@HOT_PRELUDE@@': function(source, 'esp_err_t PreparePanelForHotFramebufferWrite()'),
         '@@WRITE_FRAME@@': function(source, 'esp_err_t SendFramebufferToPanel('),
         '@@WRITE_RECT@@': function(source, 'esp_err_t SendDirtyRectToPanel('),
+        '@@FIND_RECT@@': function(source, 'DirtyRect FindDirtyRect('),
+        '@@ALIGN_RECT@@': function(source, 'DirtyRect AlignDirtyRect('),
+        '@@CLAMP_RECT@@': function(source, 'DirtyRect ClampDirtyRect('),
+        '@@INK_MOTION@@': function(source, 'esp_err_t TryRefreshEpdInkMotion('),
     }
     for key, value in pieces.items():
         assert unit.count(key) == 1, key

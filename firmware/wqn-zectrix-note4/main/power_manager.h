@@ -3,6 +3,7 @@
 #include <cstdint>
 
 #include "esp_err.h"
+#include "power/night_sleep.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 
@@ -46,6 +47,12 @@ enum class DeepSleepUiPolicy : uint8_t {
     kDeepSleepNoDisplayTimer,
 };
 
+void SetNightSleepSettings(NightSleepSettings settings);
+NightSleepSettings GetNightSleepSettings();
+bool NightSleepPending();
+void SetNightSleepUiReady(bool ready);
+uint32_t NightSleepNoticeToken();
+void ReportNightSleepNoticePresented(uint32_t token);
 esp_err_t StartPowerCoordinator();
 // Synchronizes USB/charger status with the global sleep policy. Call once
 // after InitSleepCoordinator(), then periodically from PowerCoordinator.

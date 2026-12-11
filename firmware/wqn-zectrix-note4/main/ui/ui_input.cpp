@@ -108,7 +108,8 @@ static RefreshSchedule ReduceSettingsButtonEvent(const wqn::ButtonEvent& event, 
 
     auto& settings = state->settings;
     const bool saving = settings.auto_sync_save_op_id || settings.volume_save_op_id ||
-        settings.image_render_save_op_id || settings.word_deck_save_op_id || settings.auto_follow_save_op_id;
+        settings.image_render_save_op_id || settings.word_deck_save_op_id ||
+        settings.auto_follow_save_op_id || settings.night_sleep_save_op_id;
     if (saving && event.button == wqn::ButtonId::kConfirm && (short_press || long_press)) {
         settings.notice = "正在保存，请稍候";
         return RefreshSchedule::kConfig;
@@ -133,6 +134,50 @@ static RefreshSchedule ReduceSettingsButtonEvent(const wqn::ButtonEvent& event, 
             settings.dialog = wqn::SettingsDialog::kNone; settings.notice.clear();
             return RefreshSchedule::kConfig;
         }
+    }
+
+    if (settings.dialog == wqn::SettingsDialog::kNightSleep) {
+        if (settings.night_sleep_save_op_id != 0) return RefreshSchedule::kNone;
+        if (long_press && event.button == wqn::ButtonId::kConfirm) {
+            settings.dialog = wqn::SettingsDialog::kNone;
+            settings.notice.clear();
+            return RefreshSchedule::kConfig;
+        }
+        auto& draft = settings.night_sleep_draft;
+        auto& field = settings.night_sleep_time_field;
+        const size_t row = settings.night_sleep_selected;
+        if (move_press && event.button != wqn::ButtonId::kConfirm) {
+            const int step = event.button == wqn::ButtonId::kUp ? -1 : 1;
+            if (field == 0) {
+                settings.night_sleep_selected = (static_cast<int>(row) + step + 5) % 5;
+            } else {
+                auto& minute = row == 1 ? draft.start_minute : draft.wake_minute;
+                if (field == 1) {
+                    minute = (minute + 1440 + 60 * step) % 1440;
+                } else {
+                    minute = (minute / 60) * 60 + (minute % 60 + step + 60) % 60;
+                }
+            }
+            return RefreshSchedule::kConfig;
+        }
+        if (!short_press || event.button != wqn::ButtonId::kConfirm)
+            return RefreshSchedule::kNone;
+        switch (row) {
+            case 0: draft.enabled = !draft.enabled; break;
+            case 1:
+            case 2: field = (field + 1) % 3; break;
+            case 3: draft.reminder = !draft.reminder; break;
+            case 4:
+                if (!wqn::IsValidNightSleepSettings(draft)) {
+                    settings.notice = "开始和唤醒时间必须不同";
+                } else {
+                    settings.night_sleep_save_op_id = SubmitNightSleepSave(draft);
+                    settings.notice = settings.night_sleep_save_op_id
+                        ? "正在保存" : "保存暂不可用，请重试";
+                }
+                break;
+        }
+        return RefreshSchedule::kConfig;
     }
 
     if (state->settings.dialog == wqn::SettingsDialog::kAutoSync) {
@@ -452,6 +497,28 @@ static RefreshSchedule ReduceSettingsButtonEvent(const wqn::ButtonEvent& event, 
         return RefreshSchedule::kNone;
     }
 
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+    if (settings.dialog == wqn::SettingsDialog::kGray16Test) {
+        if (event.button == wqn::ButtonId::kConfirm) {
+            if (long_press) {
+                CancelGray16Test();
+                settings.dialog = wqn::SettingsDialog::kNone;
+                return RefreshSchedule::kCommit;
+            }
+            if (short_press) RequestGray16Test(settings.gray16_test_mode);
+        } else if (move_press &&
+                   (event.button == wqn::ButtonId::kUp || event.button == wqn::ButtonId::kDownPower)) {
+            CancelGray16Test();
+            const size_t count = wqn::kGray16TestModeNames.size();
+            const size_t current = static_cast<size_t>(settings.gray16_test_mode);
+            const size_t step = event.button == wqn::ButtonId::kUp ? count - 1 : 1;
+            settings.gray16_test_mode = static_cast<wqn::Gray16TestMode>((current + step) % count);
+            return RefreshSchedule::kCommit;
+        }
+        return RefreshSchedule::kNone;
+    }
+#endif
+
     // [dev-diag] kBattery/kStorage/kDevInfo/kDevErrors/kSleepDiag share the
     // read-only dialog contract: confirm (short or long) closes; up/down do
     // nothing. kDevSync is deliberately NOT in this list -- see its own block
@@ -618,6 +685,12 @@ static RefreshSchedule ReduceSettingsButtonEvent(const wqn::ButtonEvent& event, 
                 wqn::runtime::RequestSleepDiagnosticsDump();
                 OpenSettingsDialog(state, wqn::SettingsDialog::kSleepDiag);
                 return RefreshSchedule::kConfig;
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+            case wqn::kDevRowGray16Test:
+                settings.gray16_test_mode = wqn::Gray16TestMode::kFullFive;
+                state->settings.dialog = wqn::SettingsDialog::kGray16Test;
+                return RefreshSchedule::kCommit;
+#endif
             default:
                 return RefreshSchedule::kNone;
         }
@@ -692,6 +765,13 @@ static RefreshSchedule ReduceSettingsButtonEvent(const wqn::ButtonEvent& event, 
             return RefreshSchedule::kConfig;
         case wqn::kSettingsRowAiFollow:
             OpenSettingsDialog(state, wqn::SettingsDialog::kAiFollow);
+            return RefreshSchedule::kConfig;
+        case wqn::kSettingsRowNightSleep:
+            settings.night_sleep_draft = settings.night_sleep;
+            settings.night_sleep_selected = 0;
+            settings.night_sleep_time_field = 0;
+            settings.dialog = wqn::SettingsDialog::kNightSleep;
+            settings.notice.clear();
             return RefreshSchedule::kConfig;
         case wqn::kSettingsRowAbout:
             OpenSettingsDialog(state, wqn::SettingsDialog::kAbout);
@@ -1389,6 +1469,22 @@ static RefreshSchedule FinishScreenNavigation(wqn::UiState* state, wqn::UiScreen
     return RefreshSchedule::kNone;
 }
 
+RefreshSchedule FinishWordNavigationAfterSave(wqn::UiState* state, esp_err_t result)
+{
+    auto& navigation = state->navigation;
+    if (!navigation.word_exit_pending) return RefreshSchedule::kNone;
+    const bool leave = result == ESP_OK && state->screen == wqn::UiScreen::kWord &&
+        !wqn::IsProvisioningActive();
+    if (leave && !wqn::NavigateUiToScreen(state, wqn::kNavigationPages[navigation.selected].screen)) {
+        // A durable prefix may still have a buffered or just-prepared tail.
+        // NavigateUiToScreen requests its flush and preserves the Word session.
+        return RefreshSchedule::kNone;
+    }
+    navigation.word_exit_pending = false;
+    navigation.blocked_mask |= navigation.held_mask;
+    return leave ? FinishScreenNavigation(state, wqn::UiScreen::kWord) : RefreshSchedule::kNone;
+}
+
 static bool CanOpenNavigation(const wqn::UiState& state)
 {
     if (wqn::IsProvisioningActive()) return false;
@@ -1437,7 +1533,12 @@ RefreshSchedule ApplyButtonEvent(
         &state->navigation, state->screen, event, event_time_ms, CanOpenNavigation(*state));
     if (navigation == wqn::NavigationAction::kConfirm) {
         const wqn::UiScreen previous = state->screen;
-        wqn::NavigateUiToScreen(state, wqn::kNavigationPages[state->navigation.selected].screen);
+        if (!wqn::NavigateUiToScreen(state, wqn::kNavigationPages[state->navigation.selected].screen)) {
+            if (previous == wqn::UiScreen::kWord) {
+                state->navigation.word_exit_pending = true;
+            }
+            return RefreshSchedule::kNavigation;
+        }
         const RefreshSchedule entered = FinishScreenNavigation(state, previous);
         return entered == RefreshSchedule::kNone ? RefreshSchedule::kNavigation : entered;
     }

@@ -144,6 +144,8 @@ const char* ConnectivityWaitResultName(ConnectivityWaitResult result);
 // a ConnectivityDemand; this function never creates a hidden radio lifetime.
 esp_err_t WaitForConnectivity(TickType_t timeout);
 
+using ConnectivityLinkSink = void (*)();
+void SetConnectivityLinkSink(ConnectivityLinkSink sink);
 bool IsConnectivityOnline();
 int GetConnectivityRssi();
 

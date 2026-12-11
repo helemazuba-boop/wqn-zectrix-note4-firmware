@@ -28,6 +28,20 @@ const char* SleepBlockerName(SleepBlocker blocker);
 // The shared ESP_PM_NO_LIGHT_SLEEP lock is held while at least one lease exists.
 esp_err_t InitSleepCoordinator();
 
+// Hold after quiesce, before configuring deep-sleep wake timers. ESP-PM
+// uses the same RTC wake timer when it enters automatic light sleep.
+class DeepSleepWakeGuard {
+public:
+    DeepSleepWakeGuard();
+    ~DeepSleepWakeGuard();
+    DeepSleepWakeGuard(const DeepSleepWakeGuard&) = delete;
+    DeepSleepWakeGuard& operator=(const DeepSleepWakeGuard&) = delete;
+    bool locked() const { return locked_; }
+
+private:
+    bool locked_;
+};
+
 // Short-lived ownership token for CPU-bound foreground work. This requests
 // the configured maximum CPU frequency without disabling DFS globally. Keep
 // its scope narrow; work that must also block sleep still needs a SleepLease.

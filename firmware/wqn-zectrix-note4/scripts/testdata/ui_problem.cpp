@@ -245,10 +245,13 @@ void TestImagesAndNotices(const std::string& folder) {
     std::string id,problem_id;bool solution=false,gray=false;uint8_t index=0;
     CHECK(TakeProblemImageRequest(&state,&problem_id,&solution,&index,&id,&gray));CHECK(gray);CHECK(!solution);CHECK(index==1);
     auto gray_payload=std::make_shared<std::vector<uint8_t>>(kNoteImageHeaderBytes+kNoteImageGray4PayloadBytes);(*gray_payload)[5]=2;
+    CHECK(!ProblemShowsFullScreenImage(state));
     ApplyProblemImageResult(&state,ESP_OK,id,gray_payload);
+    CHECK(ProblemShowsFullScreenImage(state));
     UiFrame frame;frame.problem_app=BuildProblemAppSnapshot(state);
     CHECK(RenderProblemBrowseToEpd(frame,RefreshSchedule::kCommit)==ESP_OK);CHECK(gray_blits==1);
     Input(state,ProblemInput::kUp);CHECK(state.image_index==0);
+    CHECK(!ProblemShowsFullScreenImage(state));
     CHECK(TakeProblemImageRequest(&state,&problem_id,&solution,&index,&id,&gray));CHECK(gray);
     ApplyProblemImageResult(&state,ESP_ERR_NOT_FOUND,id,nullptr);CHECK(state.image_request);CHECK(!state.image_expected_gray4);
     CHECK(TakeProblemImageRequest(&state,&problem_id,&solution,&index,&id,&gray));CHECK(!gray);CHECK(id=="bw-0");

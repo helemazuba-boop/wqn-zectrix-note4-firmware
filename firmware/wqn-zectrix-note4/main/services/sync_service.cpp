@@ -3986,6 +3986,18 @@ void NotifyAutoSyncIntervalChanged(uint32_t minutes)
 #endif
 }
 
+bool CanDeferSyncUntilNightWake()
+{
+#if CONFIG_WQN_WIFI_STA_ENABLE
+    constexpr uint32_t interactive_reasons = kFullSyncManual | kFullSyncCredentials;
+    return (g_full_sync_reasons.load(std::memory_order_acquire) & interactive_reasons) == 0 &&
+        g_sync_journal_retry_not_before_ms.load(std::memory_order_acquire) == 0 &&
+        g_control_journal_retry_not_before_ms.load(std::memory_order_acquire) == 0;
+#else
+    return true;
+#endif
+}
+
 uint32_t SecondsUntilNextSyncWake()
 {
 #if CONFIG_WQN_WIFI_STA_ENABLE

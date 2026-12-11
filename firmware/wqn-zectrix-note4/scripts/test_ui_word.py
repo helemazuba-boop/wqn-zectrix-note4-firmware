@@ -42,7 +42,7 @@ def main():
         '@@FONT_DRAW@@': section(display, 'void DrawGlyphFromFont(', 'void DrawCjkGlyph('),
         '@@FONT_TEXT@@': section(display, 'void DrawTextWithFont(', 'std::string TruncateUtf8TextToWidth(').replace('void DrawTextWithFont(', 'void ProductionDrawTextWithFont('),
         '@@LAYOUT@@': section((root/'main/ui/ui_layout.h').read_text(), '// ---- Screen (re-exported', '// ---- Global page navigation ----'),
-        '@@BATTERY@@': section(digits, 'const char* BatteryIconGlyph(', '\n}  // namespace\n'),
+        '@@BATTERY@@': section(digits, 'const char* BatteryIconGlyph(', 'void DrawStandbyClockDigits('),
         '@@ICONS@@': section(digits, 'int DrawWifiStatusIcon(', '\n}  // namespace device_ui_internal'),
         '@@PAGE@@': re.sub(r'^#include[^\n]*\n', '', page, flags=re.M),
         '@@SIGNATURE@@': section(refresh, '    if (frame.screen == wqn::UiScreen::kWord) {', '    if (frame.screen == wqn::UiScreen::kNote) {'),

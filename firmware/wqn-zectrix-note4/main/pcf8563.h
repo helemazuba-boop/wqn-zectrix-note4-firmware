@@ -32,6 +32,7 @@ bool Pcf8563ConfigureTimerWake(uint8_t seconds);
 // Positive absolute esp_timer deadlines cover all register steps and shared
 // lock waits. Reject late completion; IDF transfer timeout is not a hard WCET.
 bool Pcf8563ConfigureTimerWake(uint8_t seconds, int64_t deadline_us);
+bool Pcf8563ConfigureCalendarAlarm(int day, int hour, int minute, int64_t deadline_us);
 
 struct Pcf8563InterruptFlags {
     bool alarm = false;

@@ -72,7 +72,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--button-source', type=Path, default=root/'main/button_input.cpp')
     parser.add_argument('--ui-source', type=Path, default=root/'main/device_ui.cpp')
-    parser.add_argument('--case', choices=('all', 'gestures', 'capacity', 'stale', 'ring', 'sleep', 'irq'), default='all')
+    parser.add_argument('--case', choices=('all', 'gestures', 'capacity', 'stale', 'ring', 'sleep', 'irq', 'ink-motion'), default='all')
     parser.add_argument('--tick-rate', type=int, choices=(100,1000))
     parser.add_argument('--mutation', choices=('drop-release', 'small-ring', 'publish-after-ring',
                         'repeat-activity', 'drop-new-critical', 'keep-repeats', 'wrong-repeat',
@@ -144,6 +144,7 @@ def main():
             subprocess.run([compiler, '-std=c++20', '-Wall', '-Wextra', '-Werror',
                 '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-fno-pie', '-no-pie',
                 f'-DFIXTURE_TICK_RATE_HZ={hz}', '-DCONFIG_WQN_AI_ENABLE=1',
+                '-DCONFIG_WQN_INK_MOTION_ENABLE=1',
                 '-DCONFIG_ESP_CONSOLE_UART_NUM=0', '-I'+str(directory), '-I'+str(root/'main'),
                 str(directory/'fixture.cpp'), str(root/'main/ui/navigation_model.cpp'),
                 '-o', str(binary)], check=True, timeout=45)

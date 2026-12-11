@@ -39,6 +39,7 @@ struct WakeContext {
     bool requested_timer_wakeup = false;
     bool requested_display_timer_wakeup = false;
     bool panel_cache_trusted = false;
+    int64_t night_wake_unix = 0;
 };
 
 // Capture once during app_main before tasks start. Pin masks are supplied by

@@ -28,6 +28,7 @@ esp_err_t RefreshSettingsAbout(const wqn::UiFrame& frame)
             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)), &heap_caps_free);
     ESP_RETURN_ON_FALSE(gray != nullptr, ESP_ERR_NO_MEM, kAboutTag, "allocate gray about page");
     ESP_RETURN_ON_ERROR(DrawNavigationOverlay(frame), kAboutTag, "draw gray about navigation");
+    ESP_RETURN_ON_ERROR(DrawNightSleepNotice(frame), kAboutTag, "draw gray about sleep notice");
     for (int y = 0; y < wqn::kEpdHeight; ++y) {
         for (int x = 0; x < wqn::kEpdWidth; x += 2) {
             gray.get()[y * wqn::kEpdGray4RowBytes + x / 2] =
@@ -193,19 +194,33 @@ std::string SettingsIntervalLabel(uint32_t minutes)
     return "每 " + std::to_string(minutes) + " 分钟";
 }
 
+std::string NightSleepTime(uint16_t minute)
+{
+    char time[8] = {};
+    std::snprintf(time, sizeof(time), "%02u:%02u",
+                  static_cast<unsigned>(minute / 60), static_cast<unsigned>(minute % 60));
+    return time;
+}
+
 void DrawSettingsMenu(const wqn::UiFrame& frame)
 {
     const auto& s = frame.settings;
     const auto& d = s.diagnostics;
     const bool dev = s.view == wqn::SettingsView::kDev;
     const char* root_titles[] = {"WiFi 管理", "立即同步", "自动同步间隔", "电量", "图片渲染方式",
-        "音量", "默认词库", "AI 回复时翻页", "关于设备",
+        "音量", "默认词库", "AI 回复时翻页", "夜间深睡", "关于设备",
 #if CONFIG_WQN_DEV_MENU_ENABLE
         "开发者选项",
 #endif
         "恢复出厂", "关机"};
     static_assert(sizeof(root_titles) / sizeof(root_titles[0]) == wqn::kSettingsItemCount);
-    const char* dev_titles[] = {"构建与运行信息", "同步诊断", "错误记录", "电量原始", "存储详情", "睡眠诊断"};
+    const char* dev_titles[] = {
+        "构建与运行信息", "同步诊断", "错误记录", "电量原始", "存储详情", "睡眠诊断",
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+        "Gray16 Animation Test",
+#endif
+    };
+    static_assert(sizeof(dev_titles) / sizeof(dev_titles[0]) == wqn::kDevItemCount);
     const size_t count = dev ? wqn::kDevItemCount : wqn::kSettingsItemCount;
     const size_t selected = std::min(dev ? s.dev_selected : s.selected, count - 1);
     SettingsText(kSettingsDetailX, kSettingsHeaderTextBaseline, dev ? "设置 / 开发者" : frame.paired ? "设备设置 · 已配对" : "设备设置 · 待配对", 16, 280);
@@ -225,7 +240,7 @@ void DrawSettingsMenu(const wqn::UiFrame& frame)
         std::snprintf(number, sizeof(number), "%02u", static_cast<unsigned>(index + 1));
         if (index == selected) FillRect(kSettingsListX, y + 7, 22, 22, true);
         SettingsText(kSettingsListX + 4, y + 23, number, 12, 18, false, index != selected);
-        SettingsText(kSettingsTextX, y + 25, dev ? dev_titles[index] : root_titles[index], 20, 190);
+        SettingsText(kSettingsTextX, y + 25, dev ? dev_titles[index] : root_titles[index], 20, dev ? 300 : 190);
         if (!dev) {
             std::string value;
             switch (index) {
@@ -237,6 +252,12 @@ void DrawSettingsMenu(const wqn::UiFrame& frame)
                 case wqn::kSettingsRowVolume: value = wqn::VolumeLabel(s.volume_percent); break;
                 case wqn::kSettingsRowWordDeck: value = s.default_word_deck_title.empty() ? "全部词库" : s.default_word_deck_title; break;
                 case wqn::kSettingsRowAiFollow: value = s.auto_follow ? "自动跟随" : "保持位置"; break;
+                case wqn::kSettingsRowNightSleep:
+                    value = s.night_sleep.enabled
+                        ? NightSleepTime(s.night_sleep.start_minute) + "–" +
+                            NightSleepTime(s.night_sleep.wake_minute)
+                        : "关闭";
+                    break;
                 case wqn::kSettingsRowAbout: value = "Note4"; break;
 #if CONFIG_WQN_DEV_MENU_ENABLE
                 case wqn::kSettingsRowDevMenu: value = "诊断与记录"; break;
@@ -263,6 +284,26 @@ void DrawSettingsDetail(const wqn::UiFrame& frame)
     const auto& d = s.diagnostics;
     using Dialog = wqn::SettingsDialog;
     switch (s.dialog) {
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+        case Dialog::kGray16Test:
+            SettingsText(16, 30, "Gray16 Animation Test", 24, 368);
+            SettingsText(16, 54, wqn::kGray16TestModeNames[static_cast<size_t>(s.gray16_test_mode)], 16, 368);
+            SettingsText(16, 76, "Up / Down: Mode   OK: Run   Hold OK: Back", 12, 368);
+            if (wqn::IsGray16WhiteResetMode(s.gray16_test_mode)) {
+                SettingsText(16, 94, "OK: Paint, then another OK: Reset white", 12, 368);
+            }
+            SettingsText(150, 116, "ABCD 0123", 16, 100);
+            SettingsText(24, 143, "Outside 01", 16, 110);
+            SettingsText(270, 143, "Outside 02", 16, 110);
+            SettingsText(156, 191, "Outside 03", 16, 110);
+            DrawRect(wqn::kGray16TestX - 1, wqn::kGray16TestY - 1,
+                     wqn::kGray16TestWidth + 2, wqn::kGray16TestHeight + 2);
+            FillRect(22, 224, 36, 20, true);
+            DrawRect(64, 224, 36, 20);
+            FillRect(300, 224, 36, 20, true);
+            DrawRect(342, 224, 36, 20);
+            break;
+#endif
         case Dialog::kAutoSync:
             SettingsHeading(frame, "设置 / 学习", "自动同步间隔", "选择自动获取学习内容的频率");
             for (size_t i = 0; i < kAutoSyncOptionsCount; ++i)
@@ -278,6 +319,24 @@ void DrawSettingsDetail(const wqn::UiFrame& frame)
             SettingsOption(0, "黑白", "快速、省电", s.image_render_mode == wqn::ImageRenderMode::kBlackWhite, s.image_render_selected == 0, kSettingsOptionTop, 62);
             SettingsOption(1, "16 阶灰度", "保留更多明暗细节", s.image_render_mode == wqn::ImageRenderMode::kGray16, s.image_render_selected == 1, kSettingsOptionTop, 62);
             break;
+        case Dialog::kNightSleep: {
+            const auto& draft = s.night_sleep_draft;
+            const char* edit_hint = s.night_sleep_time_field == 1 ? "调整小时，确认切换到分钟" :
+                s.night_sleep_time_field == 2 ? "调整分钟，确认完成" : "每天按设备时间执行";
+            SettingsHeading(frame, "设置 / 电源", "夜间深睡",
+                            s.notice.empty() ? edit_hint : s.notice);
+            const std::array<std::string, 5> labels = {{
+                draft.enabled ? "夜间深睡  开" : "夜间深睡  关",
+                "开始  " + NightSleepTime(draft.start_minute),
+                "唤醒  " + NightSleepTime(draft.wake_minute),
+                draft.reminder ? "睡前提醒  开" : "睡前提醒  关",
+                "保存",
+            }};
+            for (size_t i = 0; i < labels.size(); ++i)
+                SettingsOption(i, labels[i], "", false, s.night_sleep_selected == i,
+                               kSettingsOptionTop, 33);
+            break;
+        }
         case Dialog::kAiFollow:
             SettingsHeading(frame, "设置 / AI", "AI 回复时翻页", "选择新回复到达时的阅读位置");
             SettingsOption(0, "自动跟到最新", "跟随正在生成的回复", s.auto_follow, s.ai_follow_selected == 0, kSettingsOptionTop, 62);

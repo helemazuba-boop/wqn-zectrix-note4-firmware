@@ -9,6 +9,8 @@
 #include <utility>
 
 #include "display_service.h"
+#include "device_ui.h"
+#include "runtime/wall_clock.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "driver/uart.h"
@@ -158,6 +160,16 @@ std::atomic<DeepSleepUiPolicy> g_deep_sleep_ui_policy{
 // retained standby deliberately keeps SleepLease admission open, so any new
 // work can wake automatic light sleep and acquire its normal owner lease.
 std::atomic<bool> g_retained_standby_ui_ready{false};
+std::atomic<uint32_t> g_night_settings{wqn::EncodeNightSleepSettings({})};
+std::atomic<uint32_t> g_night_settings_revision{0};
+std::atomic<bool> g_night_pending{false};
+std::atomic<bool> g_night_ui_ready{false};
+std::atomic<uint32_t> g_night_notice_token{0};
+std::atomic<uint32_t> g_night_notice_presented{0};
+#if CONFIG_WQN_DEEP_SLEEP_ENABLE && CONFIG_WQN_RTC_TIMEKEEP_ENABLE
+RTC_DATA_ATTR int64_t g_night_reminded_start_unix = 0;
+RTC_DATA_ATTR uint32_t g_night_reminded_settings = 0;
+#endif
 std::atomic<bool> g_battery_shutdown_requested{false};
 // [power-fix] Set by the settings-page confirm; consumed (and re-set on a
 // busy quiesce) by the PowerCoordinator. See RunUserPowerOffShutdown.
@@ -280,6 +292,23 @@ enum class DeepSleepCommitAbortReason : uint8_t {
     kUserActivity = 0,
     kExternalPower,
     kUiPolicy,
+    kNightPlanChanged,
+};
+
+struct NightSleepAttempt {
+    wqn::NightSleepWindow window;
+    uint32_t settings_revision = 0;
+    uint32_t clock_epoch = 0;
+
+    bool StillValid() const
+    {
+        const auto clock = wqn::runtime::GetWallClockSnapshot();
+        return g_night_ui_ready.load(std::memory_order_acquire) &&
+            wqn::services::CanDeferSyncUntilNightWake() &&
+            g_night_settings_revision.load(std::memory_order_acquire) == settings_revision &&
+            clock.network_calibrated() && clock.epoch == clock_epoch &&
+            window.AllowsEntry(std::time(nullptr));
+    }
 };
 
 constexpr bool DeepSleepAllowedByUiPolicy(DeepSleepUiPolicy policy)
@@ -667,7 +696,8 @@ bool IsUiIdleForRetainedStandby()
 bool ShouldYieldClockRefreshToDeepSleep()
 {
 #if CONFIG_WQN_DEEP_SLEEP_ENABLE
-    return g_deep_sleep_clock_yield.load(std::memory_order_acquire);
+    return g_deep_sleep_clock_yield.load(std::memory_order_acquire) ||
+        NightSleepNoticeToken() != 0;
 #else
     return false;
 #endif
@@ -890,6 +920,17 @@ void RefreshUsbPowerSleepPolicy()
     const bool external_power_present = ShouldBlockSleepForExternalPower(
         host_connected, charging, full);
 
+    // Reuse the coordinator's pin sample, including the qualified /STDBY
+    // signal. An icon change needs no new timer or deep-sleep wake source.
+    static bool last_charging = false;
+    static bool last_full = false;
+    const bool qualified_full = full && external_power_present;
+    if (charging != last_charging || qualified_full != last_full) {
+        last_charging = charging;
+        last_full = qualified_full;
+        NotifyDeviceUiForPowerStatus();
+    }
+
     const bool full_only = full && !external_power_present;
     if (full_only && !g_full_only_charge_status_logged) {
         ESP_LOGW(
@@ -1039,17 +1080,17 @@ static power::PrepareSleepResults BroadcastPrepareSleep(const power::PrepareSlee
 }
 
 #if CONFIG_WQN_DEEP_SLEEP_ENABLE
-static bool AllServicesReady(
+static const char* SleepPrepareFailure(
     const power::PrepareSleepCommand& command,
     const power::PrepareSleepResults& results)
 {
-    for (const power::PrepareSleepResult& result : results) {
+    for (const auto& result : results) {
         if (result.generation != command.generation ||
             result.status != power::SleepPrepareStatus::kReady) {
-            return false;
+            return ShortServiceReason(result.service);
         }
     }
-    return true;
+    return nullptr;
 }
 
 #endif
@@ -1139,7 +1180,8 @@ static uint32_t NextSleepGeneration()
 // passes nullptr: it must power down regardless of input, UI policy or power.
 static DeepSleepCommitAbortReason CommitDeepSleep(
     const power::PrepareSleepCommand& command,
-    const uint32_t* gate_on_activity_baseline)
+    const uint32_t* gate_on_activity_baseline,
+    const NightSleepAttempt* night = nullptr)
 {
     runtime::SleepDiagnosticEvent diagnostic = MakeSleepDiagnosticEvent(
         runtime::SleepDiagnosticEventKind::kCommit);
@@ -1173,8 +1215,13 @@ static DeepSleepCommitAbortReason CommitDeepSleep(
             taskEXIT_CRITICAL(&g_activity_gate);
             return DeepSleepCommitAbortReason::kExternalPower;
         }
-        if (!DeepSleepAllowedByUiPolicy(
-                g_deep_sleep_ui_policy.load(std::memory_order_acquire))) {
+        if (night != nullptr) {
+            if (!night->StillValid()) {
+                taskEXIT_CRITICAL(&g_activity_gate);
+                return DeepSleepCommitAbortReason::kNightPlanChanged;
+            }
+        } else if (!DeepSleepAllowedByUiPolicy(
+                       g_deep_sleep_ui_policy.load(std::memory_order_acquire))) {
             taskEXIT_CRITICAL(&g_activity_gate);
             return DeepSleepCommitAbortReason::kUiPolicy;
         }
@@ -1299,6 +1346,161 @@ static bool PreemptIdleSleepForBatteryEmergency(uint32_t generation)
 
 #endif
 
+#if CONFIG_WQN_DEEP_SLEEP_ENABLE && CONFIG_WQN_RTC_TIMEKEEP_ENABLE
+static void SetNightPending(bool pending)
+{
+    if (g_night_pending.exchange(pending, std::memory_order_acq_rel) != pending)
+        NotifyDeviceUiForNightSleep();
+}
+
+static void PublishNightNotice(uint32_t token)
+{
+    if (g_night_notice_token.exchange(token, std::memory_order_acq_rel) != token)
+        NotifyDeviceUiForNightSleep();
+}
+
+static void TryNightSleep(const NightSleepAttempt& night, uint32_t activity_generation)
+{
+    const uint32_t generation = NextSleepGeneration();
+    if (!runtime::TryBeginSleepQuiesce(generation)) return;
+
+    if (!night.StillValid() ||
+        g_user_activity_generation.load(std::memory_order_acquire) != activity_generation) {
+        RollbackSleepPreparation(generation, "night-plan-before-prepare");
+        return;
+    }
+
+    power::PrepareSleepCommand command;
+    command.generation = generation;
+    command.mode = power::SleepMode::kIdle;
+    command.deadline_us = esp_timer_get_time() + kPrepareSleepTimeoutUs;
+    const auto results = BroadcastPrepareSleep(command);
+    if (const char* failure = SleepPrepareFailure(command, results)) {
+        RollbackSleepPreparation(generation, failure);
+        return;
+    }
+    if (PreemptIdleSleepForBatteryEmergency(generation)) return;
+    if (IsUsbPowered() || !night.StillValid() ||
+        g_user_activity_generation.load(std::memory_order_acquire) != activity_generation) {
+        RollbackSleepPreparation(generation, "night-plan-during-prepare");
+        return;
+    }
+
+    if (!power::timekeep::PersistSystemTimeToRtc(generation, command.deadline_us)) {
+        RollbackSleepPreparation(generation, "night-rtc-time");
+        return;
+    }
+    const runtime::DeepSleepWakeGuard wake_guard;
+    if (!wake_guard.locked()) {
+        RollbackSleepPreparation(generation, "night-no-light-sleep-lock");
+        return;
+    }
+    const auto wake = power::ArmNightWakeSources(
+        night.window.end_unix, std::min(command.deadline_us, esp_timer_get_time() + kWakeArmTimeoutUs));
+    if (wake.error != ESP_OK) {
+        RollbackSleepPreparation(generation, "night-wake-arm");
+        return;
+    }
+    if (PreemptIdleSleepForBatteryEmergency(generation)) return;
+
+    PrepareBoardPowerState(power::SleepMode::kIdle);
+    runtime::SleepSnapshot snapshot;
+    snapshot.generation = generation;
+    snapshot.mode = power::SleepMode::kIdle;
+    snapshot.timer_wakeup_enabled = true;
+    snapshot.timer_wakeup_for_display = true;
+    snapshot.wake_gpio_mask = wake.wake_gpio_mask;
+    snapshot.night_wake_unix = night.window.end_unix;
+    runtime::CommitSleepSnapshot(snapshot);
+    ESP_LOGI(kTag, "night sleep: generation=%u wake_unix=%lld",
+             static_cast<unsigned>(generation), static_cast<long long>(snapshot.night_wake_unix));
+    const auto reason = CommitDeepSleep(command, &activity_generation, &night);
+    RollbackSleepPreparation(generation,
+        reason == DeepSleepCommitAbortReason::kUserActivity ? "user-activity-at-commit" :
+        reason == DeepSleepCommitAbortReason::kExternalPower ? "usb-power-at-commit" :
+        "night-plan-at-commit");
+}
+
+static TickType_t EvaluateNightSleep()
+{
+    static uint32_t next_notice = 0;
+    static int64_t reminder_until_ms = 0;
+    static int64_t offered_start_unix = 0;
+    static uint32_t offered_settings = 0;
+    static const char* last_reason = nullptr;
+    const auto log_changed = [](const char* reason) {
+        if (last_reason != reason) {
+            ESP_LOGI(kTag, "night sleep state: %s", reason);
+            last_reason = reason;
+        }
+    };
+
+    const uint32_t activity = g_user_activity_generation.load(std::memory_order_acquire);
+    const uint32_t settings_revision = g_night_settings_revision.load(std::memory_order_acquire);
+    const uint32_t encoded = g_night_settings.load(std::memory_order_acquire);
+    const auto settings = DecodeNightSleepSettings(encoded);
+    const auto clock = runtime::GetWallClockSnapshot();
+    const std::time_t now_unix = std::time(nullptr);
+    const int64_t now_ms = NowMs();
+    std::tm local = {};
+    NightSleepWindow window;
+    if (settings.enabled && clock.network_calibrated() && localtime_r(&now_unix, &local)) {
+        const int64_t elapsed = (local.tm_hour * 60 + local.tm_min) * 60 + local.tm_sec;
+        window = GetNightSleepWindow(settings, now_unix, now_unix - elapsed);
+    }
+
+    const uint32_t notice = g_night_notice_token.load(std::memory_order_acquire);
+    if (notice != 0 && reminder_until_ms == 0 &&
+        g_night_notice_presented.load(std::memory_order_acquire) == notice) {
+        reminder_until_ms = now_ms + kNightSleepReminderMs;
+        g_night_reminded_start_unix = offered_start_unix;
+        g_night_reminded_settings = offered_settings;
+    }
+    const int64_t idle_left_ms = kNightSleepIdleMs -
+        (now_ms - UserActivityMsRef().load(std::memory_order_relaxed));
+    const char* pending_reason = !settings.enabled ? "disabled" :
+        !clock.network_calibrated() ? "clock-untrusted" :
+        !window.AllowsEntry(now_unix) ? "outside-window" :
+        IsUsbPowered() ? "external-power" :
+        idle_left_ms > 0 ? "user-idle-threshold" : nullptr;
+    if (pending_reason != nullptr ||
+        (notice != 0 && (offered_start_unix != window.start_unix || offered_settings != encoded))) {
+        SetNightPending(false);
+        PublishNightNotice(0);
+        reminder_until_ms = 0;
+        log_changed(pending_reason != nullptr ? pending_reason : "plan-changed");
+        int64_t wait_ms = kRetainedCoordinatorPollTicks * portTICK_PERIOD_MS;
+        if (window.start_unix > now_unix)
+            wait_ms = std::min(wait_ms, (window.start_unix - now_unix) * 1000);
+        if (idle_left_ms > 0) wait_ms = std::min(wait_ms, idle_left_ms);
+        return std::max<TickType_t>(1, pdMS_TO_TICKS(wait_ms));
+    }
+
+    SetNightPending(true);
+    if (!g_night_ui_ready.load(std::memory_order_acquire) ||
+        runtime::HasActiveSleepBlockers() || !services::CanDeferSyncUntilNightWake()) {
+        log_changed("waiting-for-ui-or-service");
+        return kActiveCoordinatorPollTicks;
+    }
+    if (settings.reminder && notice == 0 &&
+        (g_night_reminded_start_unix != window.start_unix || g_night_reminded_settings != encoded)) {
+        if (++next_notice == 0) ++next_notice;
+        offered_start_unix = window.start_unix;
+        offered_settings = encoded;
+        PublishNightNotice(next_notice);
+        log_changed("reminder");
+        return kActiveCoordinatorPollTicks;
+    }
+    if (notice != 0 && (reminder_until_ms == 0 || now_ms < reminder_until_ms))
+        return kActiveCoordinatorPollTicks;
+    if (esp_timer_get_time() < g_sleep_retry_not_before_us.load(std::memory_order_relaxed))
+        return kActiveCoordinatorPollTicks;
+
+    TryNightSleep({window, settings_revision, clock.epoch}, activity);
+    return kActiveCoordinatorPollTicks;
+}
+#endif
+
 static void EnterDeepSleepIfEnabled(DeepSleepUiPolicy ui_policy)
 {
 #if CONFIG_WQN_DEEP_SLEEP_ENABLE
@@ -1396,19 +1598,8 @@ static void EnterDeepSleepIfEnabled(DeepSleepUiPolicy ui_policy)
     command.mode = power::SleepMode::kIdle;
     command.deadline_us = esp_timer_get_time() + kPrepareSleepTimeoutUs;
     const power::PrepareSleepResults results = BroadcastPrepareSleep(command);
-    if (!AllServicesReady(command, results)) {
-        // [sleep-budget] Name the service that actually failed: the old single
-        // "service-denied-or-timeout" reason could not tell a genuinely stuck
-        // service from one that had merely been starved by an earlier one.
-        const char* failed_service = "svc:unknown";
-        for (const power::PrepareSleepResult& result : results) {
-            if (result.generation != command.generation ||
-                result.status != power::SleepPrepareStatus::kReady) {
-                failed_service = ShortServiceReason(result.service);
-                break;
-            }
-        }
-        RollbackSleepPreparation(generation, failed_service);
+    if (const char* failure = SleepPrepareFailure(command, results)) {
+        RollbackSleepPreparation(generation, failure);
         return;
     }
     if (PreemptIdleSleepForBatteryEmergency(generation)) {
@@ -1596,6 +1787,50 @@ static void EnterDeepSleepIfEnabled(DeepSleepUiPolicy ui_policy)
 #endif
 }
 
+void SetNightSleepSettings(NightSleepSettings settings)
+{
+    const uint32_t encoded = EncodeNightSleepSettings(settings);
+    taskENTER_CRITICAL(&g_activity_gate);
+    const bool changed = g_night_settings.exchange(encoded, std::memory_order_relaxed) != encoded;
+    if (changed) g_night_settings_revision.fetch_add(1, std::memory_order_release);
+    taskEXIT_CRITICAL(&g_activity_gate);
+    if (changed && g_power_coordinator_task != nullptr)
+        xTaskNotifyGive(g_power_coordinator_task);
+}
+
+NightSleepSettings GetNightSleepSettings()
+{
+    return DecodeNightSleepSettings(g_night_settings.load(std::memory_order_relaxed));
+}
+
+bool NightSleepPending()
+{
+    return g_night_pending.load(std::memory_order_acquire) &&
+        NowMs() - UserActivityMsRef().load(std::memory_order_relaxed) >= kNightSleepIdleMs;
+}
+
+void SetNightSleepUiReady(bool ready)
+{
+    if (g_night_ui_ready.exchange(ready, std::memory_order_acq_rel) != ready &&
+        g_power_coordinator_task != nullptr)
+        xTaskNotifyGive(g_power_coordinator_task);
+}
+
+uint32_t NightSleepNoticeToken()
+{
+    const uint32_t token = g_night_notice_token.load(std::memory_order_acquire);
+    return token != 0 && NowMs() - UserActivityMsRef().load(std::memory_order_relaxed) >=
+        kNightSleepIdleMs ? token : 0;
+}
+
+void ReportNightSleepNoticePresented(uint32_t token)
+{
+    if (token != 0 && token == g_night_notice_token.load(std::memory_order_acquire)) {
+        g_night_notice_presented.store(token, std::memory_order_release);
+        if (g_power_coordinator_task != nullptr) xTaskNotifyGive(g_power_coordinator_task);
+    }
+}
+
 void SetDeepSleepUiPolicy(DeepSleepUiPolicy policy)
 {
     bool changed = false;
@@ -1668,9 +1903,12 @@ static void PowerCoordinatorTask(void*)
             g_admission_retry_soon.exchange(false, std::memory_order_acq_rel);
         const bool retained_ready =
             g_retained_standby_ui_ready.load(std::memory_order_acquire);
-        const TickType_t wait_ticks = (retry_soon || !retained_ready)
+        TickType_t wait_ticks = (retry_soon || !retained_ready)
             ? kActiveCoordinatorPollTicks
             : kRetainedCoordinatorPollTicks;
+#if CONFIG_WQN_DEEP_SLEEP_ENABLE && CONFIG_WQN_RTC_TIMEKEEP_ENABLE
+        wait_ticks = std::min(wait_ticks, EvaluateNightSleep());
+#endif
         ulTaskNotifyTake(pdTRUE, wait_ticks);
     }
 }
