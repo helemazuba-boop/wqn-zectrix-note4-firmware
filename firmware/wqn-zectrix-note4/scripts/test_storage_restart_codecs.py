@@ -18,6 +18,7 @@ def main():
     root = Path(__file__).resolve().parents[1]
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mutation',choices=('bad-bootstrap-device',))
+    parser.add_argument('--language', choices=('en', 'ja'), default='en')
     args=parser.parse_args()
     source = (root/'main/contract_fixtures.cpp').read_text()
     pack = (root/'main/problem_pack.cpp').read_text()
@@ -49,6 +50,7 @@ def main():
 #include "contract_fixtures.h"
 #include "device_protocol/v3.h"
 #include "device_protocol/word_study.h"
+#include "device_protocol/word_edition.h"
 #include "device_protocol/problem_study.h"
 #include "device_protocol/json_depth_guard.h"
 #include "services/server_error_codes.h"
@@ -91,7 +93,7 @@ int main() {
         program = program.replace(marker, text)
     sdk = Path(os.environ.get('IDF_PATH', '/home/unknow/esp/esp-idf-v5.5'))
     cjson = sdk/'components/json/cJSON'
-    flags = []
+    flags = ['-DCONFIG_WQN_WORD_LANGUAGE_JAPANESE=1'] if args.language == 'ja' else []
     for name, macro in [('device-control-v3','DEVICE_CONTROL'),('word-study-v1','WORD_STUDY'),
                         ('note-study-v1','NOTE_STUDY'),('problem-study-v1','PROBLEM_STUDY')]:
         digest = hashlib.sha256((root/f'contracts/{name}/{name}.schema.json').read_bytes()).hexdigest()

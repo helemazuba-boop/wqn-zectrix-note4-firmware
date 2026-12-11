@@ -263,6 +263,8 @@ def cases():
                        r'STD production session: \d+ checks, [1-9]\d* failures \(production duration/owner; host ports; NOT HIL\)'))
     result.append(Case('storage_restart_codecs', 'R-15: real in-memory protocol fixtures/codecs must pass the schema restart checkpoint',
                        'runtime', ('test_storage_restart_codecs.py',)))
+    result.append(Case('storage_restart_codecs_ja', 'R-15: real startup codecs must pass with Japanese manifest scope',
+                       'runtime', ('test_storage_restart_codecs.py', '--language', 'ja')))
     result.append(Case('restart-codecs-corrupt-fixture', 'R-15: invalid real fixture must make the actual health probe fail', 'controls',
                        ('test_storage_restart_codecs.py','--mutation','bad-bootstrap-device'), r'^fixture check failed:',
                        r'Storage restart codecs: 4 checks, [1-9]\d* failures \(production fixtures/codecs/row parser; SDK cJSON; NOT HIL\)'))
