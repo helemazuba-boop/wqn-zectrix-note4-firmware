@@ -193,7 +193,7 @@ def cmd_build(args: argparse.Namespace) -> int:
     # A plain `idf.py build` skips cmake when no CMakeLists changed, which would
     # silently bake in whatever version was configured last. Reconfigure first so
     # WQN_RELEASE_VERSION always reaches the compile definitions.
-    idf = ["idf.py", "--no-ccache", "-B", args.build_dir]
+    idf = ["idf.py", "--ccache" if getattr(args, "ccache", False) else "--no-ccache", "-B", args.build_dir]
     if info.get("formal"):
         idf += ["-DIDF_TARGET=esp32s3", "-DWQN_BUILD_PROFILE=ai-local"]
     run([*idf, "reconfigure"], env=env)
@@ -706,6 +706,7 @@ def build_parser() -> argparse.ArgumentParser:
     build.add_argument("--build-dir", default=V.DEFAULT_BUILD_DIR)
     build.add_argument("--kind", choices=("dev", "release"), default="dev")
     build.add_argument("--version", help="explicit MAJOR.MINOR.PATCH for a formal ai-local build")
+    build.add_argument("--ccache", action="store_true", help="reuse matching compiler objects")
     build.set_defaults(func=cmd_build)
 
     record_build = sub.add_parser("record-build", help="persist the diff for this version")

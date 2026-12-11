@@ -59,6 +59,16 @@ python3 -m venv /tmp/note4-validation-python
 
 ## CI、实机和发布
 
+固件 CI 的 `Firmware CI Gate` 汇总同一提交的验证结果。纯文档 PR 检查改动的 Markdown、
+README 图片和来源记录。白名单之外的改动进入完整构建与回归。SVG 只接受静态绘图和引用同图
+ID 的资源。图片来源文件 `assets/readme/provenance.json` 使用 `assets` 数组，每项提供仓库
+相对路径 `path`，可附 `sha256` 和来源说明。更改图像时，已登记的摘要也要同步更新。
+
+完整回归从当次提交的 `scripts/run_robustness_gate.py --list` 取得清单。四台 runner 按历史
+耗时划分用例，汇总检查逐项核对。耗时估算初始来自固件 CI 第 24 次运行，可按后续结果更新。
+主机编译缓存和 ESP-IDF 编译缓存分别统计命中率。发布候选 CI 使用流水线专用版本号构建正式包，
+检查 ZIP 内摘要，并从实际应用镜像读回版本。
+
 `validation/note4` 的 push 触发相关 CI 检查；这项配置不代表本地已经执行远端 CI。
 云端音频上限必须与固件一致，原生 web search 仍由服务端显式 opt-in，默认关闭。
 

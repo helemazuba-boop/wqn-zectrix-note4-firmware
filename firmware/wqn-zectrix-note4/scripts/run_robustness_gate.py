@@ -544,6 +544,7 @@ def selftest():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--group', choices=('runtime', 'ui', 'controls', 'all'), default='all')
+    parser.add_argument('--case-list', type=Path, help='JSON array of exact case IDs to run')
     parser.add_argument('--output-dir', type=Path)
     parser.add_argument('--list', action='store_true')
     parser.add_argument('--selftest', action='store_true')
@@ -552,6 +553,14 @@ def main():
         selftest()
         return 0
     selected = [c for c in cases() if args.group == 'all' or c.group == args.group]
+    if args.case_list:
+        names = json.loads(args.case_list.read_text(encoding='utf-8'))
+        available = {case.name: case for case in selected}
+        if (not isinstance(names, list) or not names or
+                any(not isinstance(name, str) or name not in available for name in names) or
+                len(set(names)) != len(names)):
+            parser.error('--case-list must contain unique IDs from the selected case inventory')
+        selected = [available[name] for name in names]
     if args.list:
         print(json.dumps([dict(name=c.name, fault_model=c.model, group=c.group, command=list(c.args))
                           for c in selected], indent=2))

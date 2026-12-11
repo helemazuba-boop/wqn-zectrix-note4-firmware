@@ -9,45 +9,121 @@ on:
       - refactor/ai-agent-tier
   pull_request:
 
+concurrency:
+  group: firmware-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
-  robustness:
-    name: Robustness fault models, UI and semantic negative controls (not HIL)
+  prepare:
+    name: Plan firmware CI
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 5
+    outputs:
+      route: ${{ steps.plan.outputs.route }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - name: Classify the tested merge and plan the robustness shards
+        id: plan
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 .github/scripts/firmware_ci.py prepare --base "$BASE_SHA" --plan "$RUNNER_TEMP/plan.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-plan
+          path: ${{ runner.temp }}/plan.json
+          if-no-files-found: error
+          overwrite: true
+
+  docs:
+    name: Documentation and README assets
+    needs: prepare
+    if: needs.prepare.outputs.route == 'docs'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware-plan
+          path: ${{ runner.temp }}/firmware-plan
+      - name: Check Markdown links and README asset contents
+        run: |
+          python3 -m venv "$RUNNER_TEMP/docs-venv"
+          "$RUNNER_TEMP/docs-venv/bin/python" -m pip install -r .github/scripts/docs-requirements.txt
+          "$RUNNER_TEMP/docs-venv/bin/python" .github/scripts/check_docs.py "$RUNNER_TEMP/firmware-plan/plan.json"
+
+  robustness:
+    name: Robustness fault models and semantic controls (shard ${{ matrix.shard }})
+    needs: prepare
+    if: needs.prepare.outputs.route == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        shard: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     container:
       image: espressif/idf:v5.5.6
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ci-cache/host
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 500M
+      WQN_HOST_CCACHE: '1'
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Prepare pinned host schema validators
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware-plan
+          path: ${{ runner.temp }}/firmware-plan
+      - name: Restore host compiler cache
+        uses: actions/cache@v4
+        with:
+          path: .ci-cache/host
+          key: host-v1-${{ runner.arch }}-idf5.5.6-${{ matrix.shard }}-${{ github.sha }}
+          restore-keys: host-v1-${{ runner.arch }}-idf5.5.6-${{ matrix.shard }}-
+      - name: Prepare pinned host schema validators and native headers
         working-directory: firmware/wqn-zectrix-note4
         shell: bash
         run: |
           source "$IDF_PATH/export.sh"
           python3 -m venv "$RUNNER_TEMP/robustness-venv"
           "$RUNNER_TEMP/robustness-venv/bin/python" -m pip install -r scripts/robustness-requirements.txt
-
-      - name: Install independent native SHA oracle headers
-        shell: bash
-        run: |
           apt-get update
-          apt-get install -y --no-install-recommends libssl-dev
-
-      - name: Run mapped regressions and require semantic rejection of guard removals
-        working-directory: firmware/wqn-zectrix-note4
+          apt-get install -y --no-install-recommends ccache libssl-dev
+          ccache --zero-stats
+      - name: Run the assigned regressions and semantic controls
         shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
           source "$IDF_PATH/export.sh"
-          "$RUNNER_TEMP/robustness-venv/bin/python" scripts/run_robustness_gate.py --selftest
-          "$RUNNER_TEMP/robustness-venv/bin/python" scripts/run_robustness_gate.py --output-dir "$RUNNER_TEMP/robustness-results"
+          "$RUNNER_TEMP/robustness-venv/bin/python" .github/scripts/firmware_ci.py shard \
+            --shard "$SHARD" --plan "$RUNNER_TEMP/firmware-plan/plan.json" --results "$RUNNER_TEMP/robustness-results"
+      - name: Report host compiler cache statistics
+        if: always()
+        run: ccache --show-stats
+      - name: Preserve robustness receipts and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/robustness-results
+          if-no-files-found: warn
+          overwrite: true
 
   diagnostic-evidence:
     name: Storage evidence attribution and diagnostic control configuration
+    needs: prepare
+    if: needs.prepare.outputs.route == 'full'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -57,7 +133,10 @@ jobs:
 
   audio-timeout:
     name: Audio channel timeout contract (100/1000 Hz)
+    needs: prepare
+    if: needs.prepare.outputs.route == 'full'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -67,7 +146,10 @@ jobs:
 
   rtc-timekeep:
     name: RTC, clock source, timer continuity and I2C (100/1000 Hz)
+    needs: prepare
+    if: needs.prepare.outputs.route == 'full'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -77,7 +159,10 @@ jobs:
 
   wake-and-timer:
     name: Wake deadline, short waits and timer retention
+    needs: prepare
+    if: needs.prepare.outputs.route == 'full'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -93,7 +178,10 @@ jobs:
 
   audio-codec:
     name: Complete codec configuration budget (100/1000 Hz)
+    needs: prepare
+    if: needs.prepare.outputs.route == 'full'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -103,7 +191,10 @@ jobs:
 
   button-input:
     name: GPIO capture, event ring, PTT release and final sleep gate (100/1000 Hz)
+    needs: prepare
+    if: needs.prepare.outputs.route == 'full'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -113,7 +204,10 @@ jobs:
 
   fault-diagnostics:
     name: RTC fault journal and storage failure context
+    needs: prepare
+    if: needs.prepare.outputs.route == 'full'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -126,7 +220,10 @@ jobs:
 
   storage-schema:
     name: Boot storage schema fault characterization
+    needs: prepare
+    if: needs.prepare.outputs.route == 'full'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -148,7 +245,10 @@ jobs:
 
   contract:
     name: Architecture gate fixtures
+    needs: prepare
+    if: needs.prepare.outputs.route == 'full'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -164,7 +264,10 @@ jobs:
 
   hil-log:
     name: HIL log parser smoke
+    needs: prepare
+    if: needs.prepare.outputs.route == 'full'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -190,25 +293,44 @@ jobs:
           grep -q '\[PASS\] STAB:stack-hwm-healthy' "$RUNNER_TEMP/hil.txt"
 
   build:
-    name: ESP-IDF build (esp32s3)
+    name: ESP-IDF build and release regressions (esp32s3)
+    needs: prepare
+    if: needs.prepare.outputs.route == 'full'
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     container:
       image: espressif/idf:v5.5.6
     env:
       IDF_CCACHE_ENABLE: '1'
+      CCACHE_DIR: ${{ github.workspace }}/.ci-cache/idf
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 500M
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Cache ccache and managed components
+      - name: Cache ESP-IDF compiler objects
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.ccache
-            firmware/wqn-zectrix-note4/managed_components
-          key: idf-${{ hashFiles('firmware/wqn-zectrix-note4/dependencies.lock') }}
-          restore-keys: |
-            idf-
+          path: .ci-cache/idf
+          key: idf-v2-${{ runner.arch }}-idf5.5.6-${{ hashFiles('firmware/wqn-zectrix-note4/dependencies.lock') }}-${{ github.sha }}
+          restore-keys: idf-v2-${{ runner.arch }}-idf5.5.6-${{ hashFiles('firmware/wqn-zectrix-note4/dependencies.lock') }}-
+
+      - name: Cache managed components
+        uses: actions/cache@v4
+        with:
+          path: firmware/wqn-zectrix-note4/managed_components
+          key: managed-v2-${{ runner.arch }}-idf5.5.6-${{ hashFiles('firmware/wqn-zectrix-note4/dependencies.lock') }}
+
+      - name: Release package identity regressions
+        run: python3 firmware/wqn-zectrix-note4/scripts/test_release_package_identity.py
+
+      - name: CI orchestration and documentation regressions
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/docs-venv"
+          "$RUNNER_TEMP/docs-venv/bin/python" -m pip install -r .github/scripts/docs-requirements.txt
+          "$RUNNER_TEMP/docs-venv/bin/python" -B -m unittest discover -s .github/scripts -p 'test_*.py'
 
       - name: Outbox recovery host regressions (not HIL)
         working-directory: firmware/wqn-zectrix-note4
@@ -293,3 +415,55 @@ jobs:
             grep -q 'M8 architecture ownership gate passed' "$log"
             grep -q "PASS: resolved profile ai-local" "$log"
           done
+
+      - name: Report ESP-IDF compiler cache statistics
+        if: always()
+        run: ccache --show-stats
+
+      - name: Verify a formal acceptance package on release candidates
+        if: github.base_ref == 'release/note-baseline-prod' || github.ref == 'refs/heads/release/note-baseline-prod'
+        working-directory: firmware/wqn-zectrix-note4
+        shell: bash
+        env:
+          RELEASE_CI_VERSION: 0.0.${{ github.run_number }}
+        run: |
+          source "$IDF_PATH/export.sh"
+          python3 ../../.github/scripts/check_release_package.py "$RELEASE_CI_VERSION"
+
+  gate:
+    name: Firmware CI Gate
+    if: always()
+    needs:
+      - prepare
+      - docs
+      - robustness
+      - diagnostic-evidence
+      - audio-timeout
+      - rtc-timekeep
+      - wake-and-timer
+      - audio-codec
+      - button-input
+      - fault-diagnostics
+      - storage-schema
+      - contract
+      - hil-log
+      - build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware-plan
+          path: ${{ runner.temp }}/firmware-plan
+      - uses: actions/download-artifact@v4
+        if: needs.prepare.outputs.route == 'full'
+        with:
+          pattern: firmware-shard-*
+          path: ${{ runner.temp }}/firmware-receipts
+      - name: Require the selected checks and exact case coverage
+        env:
+          CI_JOB_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 .github/scripts/firmware_ci.py gate \
+            --plan "$RUNNER_TEMP/firmware-plan/plan.json" --results "$RUNNER_TEMP/firmware-receipts"

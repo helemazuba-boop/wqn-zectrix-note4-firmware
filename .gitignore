@@ -26,6 +26,7 @@ firmware/wqn-zectrix-note4/%SystemDrive%/
 **/*.elf.txt
 
 # Local cache files
+/.ci-cache/
 .cache/
 __pycache__/
 *.py[cod]
