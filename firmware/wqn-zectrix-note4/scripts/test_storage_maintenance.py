@@ -13,6 +13,7 @@ from test_outbox_forensics import function
 def main():
     root=Path(__file__).resolve().parents[1]
     parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--language', choices=('en', 'ja'), default='en')
     parser.add_argument('--mutation',choices=('ignore-nvs-size','truncate-size','write-open'))
     args=parser.parse_args()
     source=(root/'main/storage.cpp').read_text()
@@ -28,11 +29,16 @@ def main():
         body=function(source,'esp_err_t InspectWordRecoveryNvsOnStorageOwner(')
         if body.count('NVS_READONLY')!=1:raise ValueError('read-only mutation boundary drift')
         source=source.replace(body,body.replace('NVS_READONLY','NVS_READWRITE'))
+    edition_keys = re.search(
+        r'^#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE\nconstexpr const char\* kDeckScopeMarkerKey.*?^#endif',
+        source, re.M | re.S)
+    constants = edition_keys[0] if edition_keys else '\n'.join(
+        re.search(r'constexpr const char\* '+name+r' = [^;]+;', source).group(0)
+        for name in ('kDeckScopeMarkerKey', 'kDeckScopeGenKey'))
     fixture=(root/'scripts/testdata/storage_maintenance.cpp').read_text()
     for key,value in {
         '@@LOOKUP@@':function((root/'main/word_study_store.cpp').read_text(),'const char* GetSessionCursorNvsKey('),
-        '@@CONSTANTS@@':'\n'.join(re.search(r'constexpr const char\* '+name+r' = [^;]+;',source).group(0)
-            for name in ['kDeckScopeMarkerKey','kDeckScopeGenKey']),
+        '@@CONSTANTS@@':constants,
         '@@HANDLE@@':function(source,'struct NvsHandle {')+';',
         '@@LOAD@@':function(source,'esp_err_t LoadWordSessionCursorNvs('),
         '@@INSPECT@@':function(source,'esp_err_t InspectWordRecoveryNvsOnStorageOwner('),
@@ -45,7 +51,8 @@ def main():
         (path/'fixture.cpp').write_text(fixture)
         subprocess.run(['g++','-std=c++17','-Wall','-Wextra','-Werror',
             '-fsanitize=address,undefined','-fno-sanitize-recover=all','-fno-omit-frame-pointer',
-            '-fno-pie','-no-pie','-I'+str(path),'-I'+str(root/'main'),
+            '-fno-pie','-no-pie',f'-DCONFIG_WQN_WORD_LANGUAGE_JAPANESE={int(args.language == "ja")}',
+            '-I'+str(path),'-I'+str(root/'main'),
             '-I'+str(root/'components/device_protocol/include'),
             '-DWQN_WORD_STUDY_SCHEMA_SHA256="host"','-DWQN_DEVICE_CONTROL_SCHEMA_SHA256="host"',str(path/'fixture.cpp'),
             '-o',str(path/'test')],check=True,timeout=45)

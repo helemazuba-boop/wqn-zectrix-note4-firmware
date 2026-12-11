@@ -466,6 +466,8 @@ def cases():
         result.append(Case(f'raw-flash-{mutation}', 'R-08: sensitive scope, physical size and source reread cannot be bypassed', 'controls',
                            ('test_raw_flash_evidence.py', '--mutation', mutation), r'^FAIL raw-flash:',
                            r'Raw Flash evidence: \d+ scenarios, [1-9]\d* failures, 0 errors \(host SDK ports; NOT HIL\)'))
+    result.append(Case('storage_maintenance_ja', 'R-08: read-only Japanese scope and cursor evidence',
+                       'runtime', ('test_storage_maintenance.py', '--language', 'ja')))
     for mutation in ('ignore-nvs-size', 'truncate-size', 'write-open'):
         result.append(Case(f'maintenance-nvs-{mutation}', 'R-08: raw size, explicit presence and read-only evidence', 'controls',
                            ('test_storage_maintenance.py', '--mutation', mutation), r'^FAIL maintenance-nvs:',
