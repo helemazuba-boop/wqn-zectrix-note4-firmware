@@ -19,6 +19,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source-dir', type=Path, default=root / 'main')
     parser.add_argument('--measure-only', action='store_true')
+    parser.add_argument('--language', choices=('en', 'ja'), default='en')
     parser.add_argument('--mutation', choices=('rebuild-word', 'rebuild-note', 'rebuild-problem',
                         'heap-digest', 'ignore-digest', 'omit-paths', 'wrong-final-path',
                         'unlease-word', 'unlease-note', 'unlease-problem', 'release-path-early',
@@ -31,6 +32,17 @@ def main():
         ('problem', 'set', 'SafeProblemPackStem', 'TempPackPathForSet', 'PackPathForSet')):
         name = domain.title()
         text = (args.source_dir / f'{domain}_pack.cpp').read_text()
+        if domain == 'word':
+            edition = re.search(r'^#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE\n(.*?)^#else\n(.*?)^#endif',
+                                text, re.M | re.S)
+            if not edition and args.language == 'ja':
+                parser.error('the selected source does not define Japanese word pack paths')
+            selected_source = edition[1 if args.language == 'ja' else 2] if edition else text
+            prefix = re.search(r'^constexpr char kPackPrefix\[\] = "[a-z]+_";$', selected_source, re.M)
+            if edition:
+                assert prefix, 'word pack prefix'
+            if prefix:
+                sources.append(prefix[0])
         safe_stem = function(text, f'std::string {stem}(')
         for key in ('kPackIdStemChars', 'kPackHashStemChars'):
             value = re.search(r'constexpr size_t ' + key + r' = (\d+);', text)

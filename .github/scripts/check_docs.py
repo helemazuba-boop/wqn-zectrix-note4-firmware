@@ -230,9 +230,12 @@ def check_paths(root, paths):
         except (ValueError, OSError, DefusedXmlException, ExpatError, Image.DecompressionBombError) as error:
             failures.append(f'{name}: {error}')
     provenance = root / 'assets/readme/provenance.json'
-    if provenance.is_file() and any(name.startswith('assets/readme/') for name in paths):
+    if any(name.startswith('assets/readme/') for name in paths):
         try:
-            check_provenance(root, provenance)
+            if provenance.is_symlink():
+                raise ValueError('asset provenance must be a regular in-tree file')
+            if provenance.is_file():
+                check_provenance(root, provenance)
         except (ValueError, OSError) as error:
             failures.append(f'assets/readme/provenance.json: {error}')
     return failures

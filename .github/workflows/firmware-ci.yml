@@ -238,7 +238,9 @@ jobs:
         run: python3 firmware/wqn-zectrix-note4/scripts/test_storage_temp_lease.py
 
       - name: Exercise pack callbacks with C++ allocation denied after Begin (not HIL)
-        run: python3 firmware/wqn-zectrix-note4/scripts/test_pack_stream_allocations.py
+        run: |
+          python3 firmware/wqn-zectrix-note4/scripts/test_pack_stream_allocations.py
+          python3 firmware/wqn-zectrix-note4/scripts/test_pack_stream_allocations.py --language ja
 
       - name: Exercise bounded pack-path ownership and task contention (not HIL)
         run: python3 firmware/wqn-zectrix-note4/scripts/test_pack_stream_path_lease.py
@@ -316,8 +318,9 @@ jobs:
           key: idf-v2-${{ runner.arch }}-idf5.5.6-${{ hashFiles('firmware/wqn-zectrix-note4/dependencies.lock') }}-${{ github.sha }}
           restore-keys: idf-v2-${{ runner.arch }}-idf5.5.6-${{ hashFiles('firmware/wqn-zectrix-note4/dependencies.lock') }}-
 
-      - name: Cache managed components
-        uses: actions/cache@v4
+      - name: Restore managed components
+        id: managed-components
+        uses: actions/cache/restore@v4
         with:
           path: firmware/wqn-zectrix-note4/managed_components
           key: managed-v2-${{ runner.arch }}-idf5.5.6-${{ hashFiles('firmware/wqn-zectrix-note4/dependencies.lock') }}
@@ -382,8 +385,6 @@ jobs:
         shell: bash
         run: |
           source "$IDF_PATH/export.sh"
-          python3 scripts/test_pack_stream_allocations.py
-          python3 scripts/test_pack_stream_path_lease.py
           python3 scripts/test_pack_stream_profile.py
           python3 scripts/test_std_ai.py
           python3 scripts/test_std_stream.py
@@ -415,6 +416,13 @@ jobs:
             grep -q 'M8 architecture ownership gate passed' "$log"
             grep -q "PASS: resolved profile ai-local" "$log"
           done
+
+      - name: Save downloaded managed components
+        if: steps.managed-components.outputs.cache-hit != 'true' && hashFiles('firmware/wqn-zectrix-note4/managed_components/**') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: firmware/wqn-zectrix-note4/managed_components
+          key: ${{ steps.managed-components.outputs.cache-primary-key }}
 
       - name: Report ESP-IDF compiler cache statistics
         if: always()
