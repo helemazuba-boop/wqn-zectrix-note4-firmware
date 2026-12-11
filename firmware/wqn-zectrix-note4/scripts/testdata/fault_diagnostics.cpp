@@ -91,11 +91,11 @@ static void Basic() {
     CHECK(original.uptime_ms==1000 && original.unix_sec==wall_seconds && original.boot_id==1);
     CHECK(original.clock_source==static_cast<uint8_t>(fd::WallClockSource::kBuildTime) && original.clock_epoch==1);
     CHECK(original.boot_phase==static_cast<uint8_t>(fd::BootPhase::kStorage));
-    CHECK(!std::strcmp(original.build,"host1234"));
+    CHECK(!std::strcmp(original.build,"v1.0.0-24-g2d18"));
     Boot(ESP_RST_SW); view=Snapshot();
     CHECK(view.recovered && view.boot_id==2 && view.previous_boot_id==1 && view.previous_boot_phase==fd::BootPhase::kStorage);
     CHECK(view.count==1 && view.records[0].boot_id==1 && view.records[0].code==original.code);
-    CHECK(!std::strcmp(view.previous_build,"host1234"));
+    CHECK(!std::strcmp(view.previous_build,"v1.0.0-24-g2d18"));
     fd::NoteRtcTimeRestored(true,11,wall_seconds); Record(-20,124,10); view=Snapshot();
     CHECK(view.records[1].clock_source==static_cast<uint8_t>(fd::WallClockSource::kRtcSntp));
     CHECK(view.records[1].clock_epoch==11 && view.records[1].rtc_continuity==1 && view.records[1].boot_id==2);

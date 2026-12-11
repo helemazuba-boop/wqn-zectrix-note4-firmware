@@ -1,5 +1,6 @@
 #include "runtime/fault_diagnostics.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstring>
@@ -140,7 +141,8 @@ void InitLocked()
     view.recovered = found ? 1 : 0;
     for (uint32_t i = 0; i < rejected; ++i) view.integrity_rejections = Increment(view.integrity_rejections);
     std::memset(view.build, 0, sizeof(view.build));
-    std::strncpy(view.build, WQN_GIT_COMMIT, sizeof(view.build) - 1);
+    const size_t build_length = std::min(sizeof(WQN_GIT_COMMIT) - 1, sizeof(view.build) - 1);
+    std::memcpy(view.build, WQN_GIT_COMMIT, build_length);
     CommitLocked();
     g_initialized = true;
 }

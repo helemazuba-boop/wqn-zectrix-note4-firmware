@@ -73,7 +73,7 @@ def main():
         (tmp/'fixture.cpp').write_text((root/'scripts/testdata/fault_diagnostics.cpp').read_text())
         subprocess.run([compiler,'-std=c++20','-O1','-Wall','-Wextra','-Werror',
             '-fsanitize=address,undefined','-fno-omit-frame-pointer','-fno-pie','-no-pie','-pthread',
-            '-DWQN_GIT_COMMIT="host1234"','-I'+str(tmp),'-I'+str(root/'main'),
+            '-DWQN_GIT_COMMIT="v1.0.0-24-g2d187e3c"','-I'+str(tmp),'-I'+str(root/'main'),
             str(tmp/'fixture.cpp'),'-Wl,--wrap=time','-o',str(tmp/'test')],check=True,timeout=45)
         return subprocess.run([str(tmp/'test')],timeout=30).returncode
 
