@@ -78,6 +78,28 @@ jobs:
       WQN_HOST_CCACHE: '1'
     steps:
       - uses: actions/checkout@v7
+      - &verify-container-checkout
+        name: Verify Git checkout inside the ESP-IDF container
+        shell: bash
+        run: |
+          # Checkout registers safe.directory in its temporary HOME.
+          # Give shell steps and their child processes trust for this path only.
+          workspace="$(realpath -- "$GITHUB_WORKSPACE")"
+          slot="${GIT_CONFIG_COUNT:-0}"
+          export "GIT_CONFIG_KEY_$slot=safe.directory"
+          export "GIT_CONFIG_VALUE_$slot=$workspace"
+          export GIT_CONFIG_COUNT="$((slot + 1))"
+          actual_sha="$(git -C "$workspace" rev-parse HEAD)"
+          if [[ "$actual_sha" != "$GITHUB_SHA" ]]; then
+            echo "Expected checkout $GITHUB_SHA, got $actual_sha" >&2
+            exit 1
+          fi
+          {
+            printf 'GIT_CONFIG_COUNT=%s\n' "$GIT_CONFIG_COUNT"
+            printf 'GIT_CONFIG_KEY_%s=safe.directory\n' "$slot"
+            printf 'GIT_CONFIG_VALUE_%s=%s\n' "$slot" "$workspace"
+          } >> "$GITHUB_ENV"
+          echo "Verified Git checkout $actual_sha"
       - uses: actions/download-artifact@v4
         with:
           name: firmware-plan
@@ -310,6 +332,7 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+      - *verify-container-checkout
 
       - name: Cache ESP-IDF compiler objects
         uses: actions/cache@v4
