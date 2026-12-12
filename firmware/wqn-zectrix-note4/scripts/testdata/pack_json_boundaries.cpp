@@ -12,6 +12,7 @@
 #include "problem_pack.h"
 #include "cJSON.h"
 #include "device_protocol/json_depth_guard.h"
+#include "device_protocol/word_edition.h"
 #if __has_include("pack_jsonl_reader.h")
 #include "pack_jsonl_reader.h"
 #endif

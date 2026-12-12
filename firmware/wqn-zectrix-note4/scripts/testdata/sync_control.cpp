@@ -17,6 +17,7 @@
 #include "services/sync_service.h"
 #include "services/server_error_codes.h"
 #include "device_protocol/word_study.h"
+#include "device_protocol/word_edition.h"
 #include "outbox_suspend_reason.h"
 @@WORD_TYPES@@
 using wqn::SyncJournal;
