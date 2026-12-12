@@ -46,6 +46,8 @@ esp_err_t RenderFrameToEpd(const wqn::UiFrame& frame, RefreshSchedule schedule)
         schedule != RefreshSchedule::kImmediate) {
         schedule = RefreshSchedule::kNavigation;
     }
+    if (frame.night_sleep_notice != 0 && schedule != RefreshSchedule::kCommit)
+        schedule = RefreshSchedule::kImmediate;
     const bool region_frame_available = wqn::IsEpdFramebufferSynchronized();
     const bool region_schedule =
         schedule == RefreshSchedule::kClock ||

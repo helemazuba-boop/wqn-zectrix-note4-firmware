@@ -19,6 +19,7 @@
 #include "cJSON.h"
 #include "device_protocol/json_depth_guard.h"
 #include "device_protocol/json_syntax_probe.h"
+#include "device_protocol/word_edition.h"
 #include "config.h"
 #include "esp_check.h"
 #include "esp_log.h"
@@ -48,6 +49,7 @@ constexpr size_t kAccessTokenLength = 64;
 constexpr char kProblemsKey[] = "problems";
 constexpr char kPendingReviewsKey[] = "pending_reviews";
 constexpr char kAutoSyncIntervalMinKey[] = "sync_min";
+constexpr char kNightSleepKey[] = "night_sleep";
 constexpr char kBootFullSyncAttemptKey[] = "boot_sync_at";
 constexpr char kImageRenderModeKey[] = "img_render";
 // [ai-follow] 「AI 回复时翻页」 (1 = on). A missing key reads as on: the
@@ -57,8 +59,13 @@ constexpr char kAiAutoFollowKey[] = "ai_follow";
 // [detail] Agent-tier cloud detail tier (0 简要 / 1 标准 / 2 详细). A missing
 // or out-of-range key reads as the full tier (see LoadAgentDetailLevel).
 constexpr char kAgentDetailLevelKey[] = "agent_detail";
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+constexpr char kDefaultWordDeckKey[] = "word_ja_deck";
+constexpr char kWordSequentialCursorKey[] = "word_ja_seq";
+#else
 constexpr char kDefaultWordDeckKey[] = "word_deck";
 constexpr char kWordSequentialCursorKey[] = "word_seq_idx";
+#endif
 constexpr char kWifiSsidKey[] = "wifi_ssid";
 constexpr char kWifiPasswordKey[] = "wifi_pass";
 // [wifi-redundancy] Versioned dual-slot credential blob (replaces the per-key
@@ -899,8 +906,11 @@ esp_err_t ParseSyncJournalPayload(
     const std::string blocked_image_id =
         ReadJournalString(root, "protocol_blocked_image_id");
     const bool blocked_image_id_valid = blocked_image_id.size() <= 64;
+    const auto* word_edition = cJSON_GetObjectItemCaseSensitive(root, "word_packs_japanese");
+    const bool word_edition_valid = word_edition == nullptr || cJSON_IsBool(word_edition);
+    journal->word_packs_japanese = cJSON_IsTrue(word_edition);
     cJSON_Delete(root);
-    if (!valid || !blocked_image_id_valid) {
+    if (!valid || !blocked_image_id_valid || !word_edition_valid) {
         *journal = {};
         return ESP_ERR_INVALID_STATE;
     }
@@ -1411,6 +1421,8 @@ esp_err_t SaveSyncJournalRaw(const SyncJournal& journal, const char* reason)
                             static_cast<double>(journal.sync_cursor));
     AddJournalRetryState(root, "full_sync_retry", journal.full_sync_retry);
     AddJournalContentState(root, "word_packs", journal.word_packs);
+    const bool edition_added = !journal.word_packs_japanese ||
+        cJSON_AddTrueToObject(root, "word_packs_japanese") != nullptr;
     AddJournalContentState(root, "note_packs", journal.note_packs);
     AddJournalContentState(root, "problem_packs", journal.problem_packs);
     AddJournalOutboxRetryState(root, "word_outbox", journal.word_outbox);
@@ -1423,7 +1435,7 @@ esp_err_t SaveSyncJournalRaw(const SyncJournal& journal, const char* reason)
     std::string payload;
     const esp_err_t render_result = JsonToString(root, &payload);
     cJSON_Delete(root);
-    if (render_result != ESP_OK || !blocked_added) {
+    if (render_result != ESP_OK || !blocked_added || !edition_added) {
         return render_result != ESP_OK ? render_result : ESP_ERR_NO_MEM;
     }
     SyncJournal validated;
@@ -1440,6 +1452,7 @@ esp_err_t SaveSyncJournalRaw(const SyncJournal& journal, const char* reason)
     };
     if (validated.config_revision != journal.config_revision ||
         validated.sync_cursor != journal.sync_cursor ||
+        validated.word_packs_japanese != journal.word_packs_japanese ||
         validated.full_sync_retry.not_before_unix_seconds != journal.full_sync_retry.not_before_unix_seconds ||
         !same_content_numbers(validated.word_packs, journal.word_packs) ||
         !same_content_numbers(validated.note_packs, journal.note_packs) ||
@@ -1517,6 +1530,27 @@ esp_err_t LoadAutoSyncIntervalMinutes(uint32_t* minutes)
     const uint32_t value = found ? static_cast<uint32_t>(raw) : 0;
     *minutes = IsValidAutoSyncInterval(value) ? value : 0;
     return ESP_OK;
+}
+
+esp_err_t LoadNightSleepSettings(NightSleepSettings* settings)
+{
+    if (settings == nullptr) return ESP_ERR_INVALID_ARG;
+    *settings = {};
+    uint64_t raw = 0;
+    bool found = false;
+    const esp_err_t result = LoadU64FromNvs(kNightSleepKey, &raw, &found);
+    if (result == ESP_OK && found) *settings = DecodeNightSleepSettings(raw);
+    return result;
+}
+
+esp_err_t SaveNightSleepSettingsForeground(NightSleepSettings settings)
+{
+    if (!IsValidNightSleepSettings(settings)) return ESP_ERR_INVALID_ARG;
+    StorageWriteGuard write("save-night-sleep", __FILE__, __LINE__);
+    if (!write) return ESP_ERR_INVALID_STATE;
+    U64WriteContext context = {kNightSleepKey, EncodeNightSleepSettings(settings)};
+    return services::ExecuteForegroundStorageTransaction(
+        SaveU64Transaction, &context, "save-night-sleep");
 }
 
 esp_err_t SaveAutoSyncIntervalMinutesForeground(uint32_t minutes)
@@ -1711,8 +1745,13 @@ namespace {
 //  - kDeckScopeGenKey: committed scope generation (u64 slot, u32 values).
 // The RAM cache lets session save/load stamp & validate without a storage
 // transaction (word_study_store reads it via GetDeckScopeGeneration).
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+constexpr const char* kDeckScopeMarkerKey = "word_j_deck_chg";
+constexpr const char* kDeckScopeGenKey = "word_j_deck_gen";
+#else
 constexpr const char* kDeckScopeMarkerKey = "word_deck_chg";
 constexpr const char* kDeckScopeGenKey = "word_deck_gen";
+#endif
 std::atomic<uint32_t> g_deck_scope_generation{0};
 std::atomic<bool> g_deck_scope_ready{false};
 bool g_deck_scope_tail_active = false;  // Storage owner only; never read off-owner.
@@ -2109,7 +2148,11 @@ esp_err_t InspectWordRecoveryNvsOnStorageOwner(WordRecoveryNvsSnapshot* snapshot
                 snapshot->pending_marker_bytes = pending_size;
         }
         if (result == ESP_OK && snapshot->pending_marker_error != ESP_OK) result = snapshot->pending_marker_error;
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+        constexpr const char* keys[] = {"jcur_seq", "jcur_rnd", "jcur_dic", "jcur_rev", "jcur_int", "jcur_shf", "jcur_mis"};
+#else
         constexpr const char* keys[] = {"cur_seq", "cur_rnd", "cur_dic", "cur_rev", "cur_int", "cur_shf", "cur_mis"};
+#endif
         static_assert(sizeof(keys) / sizeof(keys[0]) == 7);
         for (size_t i = 0; i < snapshot->cursors.size(); ++i) {
             auto& cursor = snapshot->cursors[i];

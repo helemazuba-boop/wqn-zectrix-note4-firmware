@@ -56,7 +56,7 @@ def main():
         '@@OPTIONS@@': section(internal, 'constexpr size_t kSettingsVisibleRows', '// kStatusBarRect removed'),
         '@@LINES@@': section(graphics, 'void DrawHorizontalLine(', '// [agent] Dashed outline.'),
         '@@FILL@@': section(graphics, 'void FillRect(', '// [rounded]'),
-        '@@BATTERY@@': section(digits, 'const char* BatteryIconGlyph(', '\n}  // namespace\n'),
+        '@@BATTERY@@': section(digits, 'const char* BatteryIconGlyph(', 'void DrawStandbyClockDigits('),
         '@@ICONS@@': section(digits, 'int DrawWifiStatusIcon(', '\n}  // namespace device_ui_internal'),
         '@@OPTIONS_INDEX@@': section(diag, 'size_t AutoSyncOptionIndex(', 'std::string OnlineSyncStatusLabel('),
         '@@PAGE@@': re.sub(r'^#include[^\n]*\n', '', args.page_source.read_text(), flags=re.M),
@@ -85,6 +85,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='wqn-settings-host-') as temp:
         folder = Path(temp)
         (folder/'lvgl.h').write_text('#include "font_fmt.h"\n')
+        (folder/'esp_err.h').write_text('#pragma once\nusing esp_err_t = int;\n')
         inc = root/'components/display_service/include'
         objects = []
         for name, source in [('primary', root/'components/display_service/fonts/SourceHanSansSC_Regular_slim.c'),
@@ -101,17 +102,17 @@ def main():
         objects.append(str(qr_object))
         unit = folder/'settings.cpp'
         unit.write_text(fixture)
-        for dev in (0, 1):
-            binary = folder/f'settings-{dev}'
+        for dev, gray16_test in ((0, 0), (1, 0), (1, 1)):
+            binary = folder/f'settings-{dev}-gray-{gray16_test}'
             sanitizer_flags = ['-fsanitize=address,undefined', '-fno-sanitize-recover=all'] if args.sanitize else []
             subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-Werror', f'-DCONFIG_WQN_DEV_MENU_ENABLE={dev}',
-                            *sanitizer_flags,
+                            f'-DCONFIG_WQN_GRAY16_TEST_ENABLE={gray16_test}', *sanitizer_flags,
                             '-I', str(folder), '-I', str(inc), '-I', str(root/'main'), '-I', str(root/'main/ui'),
                             '-I', str(qr_include), str(unit), str(root/'main/ui/navigation_model.cpp'),
                             str(root/'main/ui/provision_qr.cpp'), *objects, '-o', str(binary)], check=True, timeout=60)
             command = [str(binary)]
             if args.render_dir:
-                directory = args.render_dir/f'dev-{dev}'
+                directory = args.render_dir/(f'dev-{dev}-gray16' if gray16_test else f'dev-{dev}')
                 directory.mkdir(parents=True, exist_ok=True)
                 command.append(str(directory.resolve()))
             subprocess.run(command, check=True, timeout=30, cwd=folder)

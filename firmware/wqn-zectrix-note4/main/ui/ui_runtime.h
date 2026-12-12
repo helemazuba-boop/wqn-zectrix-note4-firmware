@@ -12,6 +12,7 @@
 namespace device_ui_internal {
 
 enum class RefreshSchedule;
+struct PersistResultReceipt;
 struct TodoCloudResult;
 struct WordCloudResult;
 struct NoteCloudResult;
@@ -35,6 +36,7 @@ enum class AppEventKind : uint8_t {
     kFlashSnapshot,
     kAgentSnapshot,
     kClockMinute,
+    kStatusBar,
     kStatusEditTimeout,
     kStatusReload,
     kSyncResult,
@@ -93,6 +95,7 @@ public:
     UiUpdate DispatchAiViewportFollow();
     UiUpdate DispatchFlashSnapshot(const wqn::FlashUiState& snapshot);
     UiUpdate DispatchAgentSnapshot(const wqn::AgentSessionState& snapshot);
+    UiUpdate DispatchStatusBar(int64_t now_ms, bool visible, bool power_changed);
     UiUpdate DispatchClockMinute(bool panel_needs_refresh);
     UiUpdate DispatchStatusEditTimeout(int64_t now_ms);
     UiUpdate DispatchSettingsTick(int64_t now_ms);
@@ -157,7 +160,7 @@ public:
         uint32_t operation_id,
         wqn::DurableWordObservation* observation,
         wqn::PersistedWordSession* advanced_session);
-    UiUpdate DispatchWordObservationPersistResult(esp_err_t result, uint32_t operation_id);
+    UiUpdate DispatchWordObservationPersistResult(const PersistResultReceipt& receipt);
     UiUpdate DispatchWordObservationBuffered(const std::string& request_id,
         const std::string& occurred_at, int64_t now_ms);
     bool TakeWordSessionCursorEffect(uint32_t operation_id,
@@ -197,6 +200,8 @@ public:
     UiUpdate DispatchAutoSyncSaveResult(esp_err_t result, uint32_t operation_id);
     UiUpdate DispatchImageRenderSaveResult(esp_err_t result, uint32_t operation_id);
     UiUpdate DispatchVolumeSaveResult(esp_err_t result, uint32_t operation_id);
+    UiUpdate DispatchNightSleepSaveResult(esp_err_t result, uint32_t operation_id);
+    UiUpdate DispatchNightSleepNotice(uint32_t token);
     // [deck-scope] Default-deck switch result (c5). Success installs the deck,
     // resets the in-memory word session (the durable clears already happened
     // inside the worker's marker transaction) and rebuilds the [词] rows;
@@ -249,6 +254,8 @@ private:
     bool word_boundary_pending_ = false;
     wqn::ButtonEvent word_boundary_event_{};
     uint64_t event_sequence_ = 0;
+    int64_t next_signal_sample_ms_ = 0;
+    int64_t next_battery_sample_ms_ = 0;
     int64_t home_poll_next_ms_ = 0;
     int64_t home_activity_at_ms_ = 0;
     // [picker-stale] Last attempt at the picker's self-refresh, whether or not

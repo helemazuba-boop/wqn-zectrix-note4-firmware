@@ -196,6 +196,7 @@ void ApplyProblemImageResult(
     esp_err_t result,
     const std::string& image_id,
     std::shared_ptr<const std::vector<uint8_t>> wqni);
+bool ProblemShowsFullScreenImage(const ProblemAppState& state);
 bool ProblemImageLoadingGraceActive(const ProblemAppState& state, int64_t now_us);
 
 // Verdict outbox effect handshake (mirrors TakeNoteObservationEffect).

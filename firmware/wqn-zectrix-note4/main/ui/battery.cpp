@@ -82,20 +82,6 @@ bool ReadBatteryStatus(BatteryReading* reading)
     return true;
 }
 
-std::string BatteryLabel(const BatteryReading& reading)
-{
-    if (reading.full && reading.external_power_present) {
-        return "满电";
-    }
-    if (reading.charging) {
-        return "充电 " + std::to_string(reading.percent) + "%";
-    }
-    if (reading.percent <= kBatteryShutdownPercent) {
-        return "低电";
-    }
-    return std::to_string(reading.percent) + "%";
-}
-
 void CheckLowBatteryProtection(const BatteryReading* reading)
 {
     static int shutdown_count = 0;

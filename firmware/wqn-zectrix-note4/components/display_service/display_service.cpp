@@ -21,6 +21,12 @@
 #include "runtime/task_delay.h"
 #include "sdkconfig.h"
 
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+#include <cstdio>
+
+#include "display/gray16_test.h"
+#endif
+
 #ifndef CONFIG_WQN_EPD_IDLE_POWER_OFF_MS
 #define CONFIG_WQN_EPD_IDLE_POWER_OFF_MS 1500
 #endif
@@ -29,9 +35,13 @@
 #define CONFIG_WQN_EPD_IDLE_CLEANUP_MS 45000
 #endif
 
+namespace {
+TaskHandle_t g_epd_owner_task = nullptr;
+}
+
 namespace wqn {
 
-static void PowerOffEpd();
+static void PowerOffEpd(bool send_deep_sleep = true);
 
 namespace {
 
@@ -392,7 +402,60 @@ void FeedTwdtIfSubscribed()
     }
 }
 
-esp_err_t WaitBusyTimeout(int timeout_ms)
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+struct Gray16TestTrace {
+    uint32_t run_id;
+    const char* stage = "mono-baseline";
+    size_t spi_bytes = 0;
+    int64_t spi_us = 0;
+    size_t pixel_bytes = 0;
+    int64_t pixel_us = 0;
+    size_t reported_pixel_bytes = 0;
+    int64_t reported_pixel_us = 0;
+    uint8_t last_command = 0;
+    int drf_busy_before = -1;
+    int64_t drf_started_us = 0;
+    bool (*may_continue)() = nullptr;
+};
+
+// Owned by the single panel task under the display operation lock.
+Gray16TestTrace* g_gray16_test_trace = nullptr;
+
+esp_err_t TransmitDisplayWrite(spi_transaction_t* transaction, bool bulk_data = false)
+{
+    const int64_t start_us = g_gray16_test_trace ? esp_timer_get_time() : 0;
+    const esp_err_t result = spi_device_polling_transmit(g_spi, transaction);
+    if (auto* trace = g_gray16_test_trace) {
+        const int64_t elapsed_us = esp_timer_get_time() - start_us;
+        trace->spi_us += elapsed_us;
+        if (result == ESP_OK) {
+            const size_t bytes = transaction->length / 8;
+            trace->spi_bytes += bytes;
+            if (bulk_data && trace->last_command == 0x10) {
+                trace->pixel_bytes += bytes;
+                trace->pixel_us += elapsed_us;
+            }
+        }
+    }
+    return result;
+}
+
+void LogGray16TestBusy(const char* operation, int entry, int exit, bool low_seen,
+                       TickType_t start, esp_err_t result)
+{
+    if (const auto* trace = g_gray16_test_trace) {
+        const bool drf = std::strcmp(operation, "DRF") == 0;
+        const int64_t command_to_poll_end_us = drf ? esp_timer_get_time() - trace->drf_started_us : -1;
+        ESP_LOGI(kTag, "gray16_test run=%lu stage=%s op=%s busy_wait_ms=%lu entry=%d exit=%d busy_low_seen=%d before_drf=%d drf_to_poll_end_us=%lld result=%s",
+                 static_cast<unsigned long>(trace->run_id), trace->stage, operation,
+                 static_cast<unsigned long>(pdTICKS_TO_MS(xTaskGetTickCount() - start)),
+                 entry, exit, low_seen, drf ? trace->drf_busy_before : -1,
+                 static_cast<long long>(command_to_poll_end_us), esp_err_to_name(result));
+    }
+}
+#endif
+
+esp_err_t WaitBusyTimeout(int timeout_ms, [[maybe_unused]] const char* operation = "command")
 {
     const TickType_t start = xTaskGetTickCount();
     const TickType_t timeout = pdMS_TO_TICKS(timeout_ms);
@@ -400,7 +463,13 @@ esp_err_t WaitBusyTimeout(int timeout_ms)
     int first_transition_level = entry_level;
     TickType_t transition_tick = 0;
     bool transition_seen = false;
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+    bool low_seen = entry_level == 0;
+#endif
     while (gpio_get_level(kEpdBusy) == 0) {
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+        low_seen = true;
+#endif
         const int lvl = gpio_get_level(kEpdBusy);
         if (!transition_seen && lvl != entry_level) {
             transition_seen = true;
@@ -412,6 +481,9 @@ esp_err_t WaitBusyTimeout(int timeout_ms)
                      timeout_ms, entry_level, static_cast<int>(gpio_get_level(kEpdBusy)),
                      transition_seen ? "yes" : "no", first_transition_level,
                      static_cast<int>(pdTICKS_TO_MS(xTaskGetTickCount() - start)));
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+            LogGray16TestBusy(operation, entry_level, gpio_get_level(kEpdBusy), low_seen, start, ESP_ERR_TIMEOUT);
+#endif
             return ESP_ERR_TIMEOUT;
         }
         FeedTwdtIfSubscribed();
@@ -423,6 +495,9 @@ esp_err_t WaitBusyTimeout(int timeout_ms)
              transition_seen ? "yes" : "no", first_transition_level,
              transition_seen ? static_cast<int>(pdTICKS_TO_MS(transition_tick - start)) : 0,
              static_cast<int>(pdTICKS_TO_MS(xTaskGetTickCount() - start)));
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+    LogGray16TestBusy(operation, entry_level, gpio_get_level(kEpdBusy), low_seen, start, ESP_OK);
+#endif
     return ESP_OK;
 }
 
@@ -436,15 +511,30 @@ esp_err_t SendByte(uint8_t data)
     spi_transaction_t transaction = {};
     transaction.length = 8;
     transaction.tx_buffer = &data;
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+    return TransmitDisplayWrite(&transaction);
+#else
     return spi_device_polling_transmit(g_spi, &transaction);
+#endif
 }
 
 esp_err_t SendCommand(uint8_t command)
 {
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+    if (g_gray16_test_trace && command == 0x12) {
+        g_gray16_test_trace->drf_busy_before = gpio_get_level(kEpdBusy);
+        g_gray16_test_trace->drf_started_us = esp_timer_get_time();
+    }
+#endif
     SetDc(false);
     SetCs(false);
     const esp_err_t ret = SendByte(command);
     SetCs(true);
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+    if (g_gray16_test_trace && ret == ESP_OK) {
+        g_gray16_test_trace->last_command = command;
+    }
+#endif
     return ret;
 }
 
@@ -499,7 +589,11 @@ esp_err_t WriteBytes(const uint8_t* data, size_t len)
             std::memcpy(g_spi_dma_bounce, data + offset, chunk);
             transaction.tx_buffer = g_spi_dma_bounce;
         }
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+        ret = TransmitDisplayWrite(&transaction, true);
+#else
         ret = spi_device_polling_transmit(g_spi, &transaction);
+#endif
         if (ret != ESP_OK) {
             break;
         }
@@ -877,20 +971,23 @@ float DirtyRectAreaRatio(const DirtyRect& rect)
     return static_cast<float>(pixels) / static_cast<float>(kEpdWidth * kEpdHeight);
 }
 
-esp_err_t WaitPartialCooldown()
+int64_t PartialCooldownRemainingUs()
 {
 #ifdef CONFIG_WQN_EPD_LOCAL_PARTIAL_ENABLE
     constexpr int64_t kPartialCooldownUs = static_cast<int64_t>(CONFIG_WQN_EPD_PARTIAL_COOLDOWN_MS) * 1000;
 #else
     constexpr int64_t kPartialCooldownUs = 0;
 #endif
-    if (kPartialCooldownUs <= 0 || g_last_epd_refresh_us == 0) {
-        return ESP_OK;
-    }
+    if (kPartialCooldownUs <= 0 || g_last_epd_refresh_us == 0) return 0;
+    return std::max<int64_t>(0, kPartialCooldownUs -
+                               (esp_timer_get_time() - g_last_epd_refresh_us));
+}
 
-    const int64_t elapsed_us = esp_timer_get_time() - g_last_epd_refresh_us;
-    if (elapsed_us < kPartialCooldownUs) {
-        vTaskDelay(pdMS_TO_TICKS(static_cast<uint32_t>((kPartialCooldownUs - elapsed_us + 999) / 1000)));
+esp_err_t WaitPartialCooldown()
+{
+    const auto remaining_us = PartialCooldownRemainingUs();
+    if (remaining_us > 0) {
+        vTaskDelay(pdMS_TO_TICKS(static_cast<uint32_t>((remaining_us + 999) / 1000)));
     }
     return ESP_OK;
 }
@@ -950,7 +1047,7 @@ esp_err_t TriggerDisplayUpdate(bool is_partial, bool keep_powered)
             DropEpdHotState(true, true);
             return ret;
         }
-        ret = WaitBusyTimeout(is_partial ? kPartialRefreshBusyTimeoutMs : kCommandBusyTimeoutMs);
+        ret = WaitBusyTimeout(is_partial ? kPartialRefreshBusyTimeoutMs : kCommandBusyTimeoutMs, "PON");
         if (ret != ESP_OK) {
             ESP_LOGW(kTag, "EPD power-on wait timed out; dropping hot refresh state");
             DropEpdHotState(true, true);
@@ -962,6 +1059,11 @@ esp_err_t TriggerDisplayUpdate(bool is_partial, bool keep_powered)
     // [epd-waveform-gate] Every waveform path funnels through here (the local
     // partial path ends in TriggerDisplayUpdate too), so this is the only place
     // the flag has to be set.
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+    if (g_gray16_test_trace && !g_gray16_test_trace->may_continue()) {
+        return ESP_ERR_NOT_FINISHED;
+    }
+#endif
     esp_err_t refresh_ret = ESP_OK;
     {
         EpdWaveformScope waveform;
@@ -975,7 +1077,7 @@ esp_err_t TriggerDisplayUpdate(bool is_partial, bool keep_powered)
             DropEpdHotState(true, true);
             return ret;
         }
-        refresh_ret = WaitBusyTimeout(is_partial ? kPartialRefreshBusyTimeoutMs : kBusyTimeoutMs);
+        refresh_ret = WaitBusyTimeout(is_partial ? kPartialRefreshBusyTimeoutMs : kBusyTimeoutMs, "DRF");
     }
     if (refresh_ret != ESP_OK) {
         ESP_LOGW(kTag, "EPD %s refresh timed out; dropping hot refresh state", is_partial ? "partial" : "full");
@@ -992,7 +1094,7 @@ esp_err_t TriggerDisplayUpdate(bool is_partial, bool keep_powered)
         // unavailable, which would leave the flag set after 0x02 was already
         // sent.
         g_epd_booster_on = false;
-        ESP_RETURN_ON_ERROR(WaitBusy(), kTag, "wait EPD power off command");
+        ESP_RETURN_ON_ERROR(WaitBusyTimeout(kCommandBusyTimeoutMs, "POF"), kTag, "wait EPD power off command");
         PowerOffEpd();
     }
     // [epd-latency-fix] No else-branch: partial refreshes deliberately keep the
@@ -1634,7 +1736,7 @@ esp_err_t EnsurePanelReadyForWrite(bool allow_hot_reuse)
     return ESP_OK;
 }
 
-esp_err_t SendFramebufferToPanel(bool partial, bool hot_update)
+esp_err_t SendFramebufferToPanel(bool partial, bool hot_update, bool (*may_continue)() = nullptr)
 {
     ESP_RETURN_ON_ERROR(EnsurePanelReadyForWrite(partial && hot_update), kTag, "prepare EPD panel for framebuffer write");
     ESP_RETURN_ON_FALSE(g_framebuffer != nullptr, ESP_ERR_INVALID_STATE, kTag, "EPD framebuffer not allocated");
@@ -1656,6 +1758,9 @@ esp_err_t SendFramebufferToPanel(bool partial, bool hot_update)
     uint8_t line[kEpdBytesPerRow * 2] = {};
     for (int y = 0; y < kEpdHeight; ++y) {
         const uint8_t* src = g_framebuffer + y * kEpdBytesPerRow;
+        // Until DRF the glass still shows the previous frame. A foreground
+        // write will replace the RAM payload of a cancelled decoration.
+        if (may_continue && (y % 32 == 0) && !may_continue()) return ESP_ERR_NOT_FINISHED;
         const uint8_t* previous = partial ? g_previous_framebuffer + y * kEpdBytesPerRow : nullptr;
         for (int xb = 0; xb < kEpdBytesPerRow; ++xb) {
             if (partial) {
@@ -1671,6 +1776,7 @@ esp_err_t SendFramebufferToPanel(bool partial, bool hot_update)
         }
     }
 
+    if (may_continue && !may_continue()) return ESP_ERR_NOT_FINISHED;
     return TriggerDisplayUpdate(partial, partial && ShouldKeepEpdPowered());
 }
 
@@ -1726,6 +1832,71 @@ esp_err_t SendDirtyRectToPanel(const DirtyRect& rect)
 }
 
 }  // namespace
+
+#if CONFIG_WQN_INK_MOTION_ENABLE
+esp_err_t TryRefreshEpdInkMotion(int x, int y, int width, int height, bool moving,
+                               bool (*may_continue)())
+{
+    // Navigation uses a full-frame differential. Keep that addressing mode
+    // through both icon frames: following it with a small window wedged COM7.
+    const bool synced = g_previous_framebuffer_synced && g_previous_framebuffer && g_framebuffer;
+    const auto decline = [&](bool retryable = true) {
+        if (synced) std::memcpy(g_framebuffer, g_previous_framebuffer, kEpdFramebufferSize);
+        return moving || retryable ? ESP_ERR_NOT_FINISHED : ESP_ERR_INVALID_STATE;
+    };
+    if (!synced || !g_epd_rail_powered || !g_epd_powered || !g_hot_refresh_ok ||
+        !g_epd_booster_on || !g_last_partial_was_full_frame ||
+        width != 24 || height != 24 || x < 0 || y < 0 ||
+        x > kEpdWidth - width || y > kEpdHeight - height) {
+        return decline(false);
+    }
+    // Reserve both pulses against the driver's hard limits. Idle cleanup can
+    // become due during navigation and runs later at its own deadline.
+    const unsigned updates = moving ? 2 : 1;
+    if (g_partial_refreshes_since_full + updates > kMaxPartialRefreshesBeforeFull ||
+        g_heavy_partials_since_full + updates > kMaxHeavyPartialsBeforeFull) {
+        ESP_LOGI(kTag, "ink motion budget exhausted: partial=%u heavy=%u needed=%u",
+                 static_cast<unsigned>(g_partial_refreshes_since_full),
+                 static_cast<unsigned>(g_heavy_partials_since_full), updates);
+        return decline(false);
+    }
+    if (gpio_get_level(kEpdBusy) == 0 || !may_continue || !may_continue()) return decline();
+
+    bool changed = false;
+    for (int row = 0; row < kEpdHeight; ++row) {
+        for (int bx = 0; bx < kEpdBytesPerRow; ++bx) {
+            const int offset = row * kEpdBytesPerRow + bx;
+            const uint8_t diff = g_framebuffer[offset] ^ g_previous_framebuffer[offset];
+            if (diff == 0) continue;
+            changed = true;
+            if (row < y || row >= y + height) return decline(false);
+            for (int bit = 0; bit < 8; ++bit) {
+                const int px = bx * 8 + bit;
+                if ((diff & (0x80 >> bit)) && (px < x || px >= x + width)) return decline(false);
+            }
+        }
+    }
+
+    if (!changed) return moving ? ESP_ERR_NOT_FINISHED : ESP_OK;
+    ESP_LOGI(kTag, "ink motion full-frame partial: phase=%s icon_x=%d icon_y=%d",
+             moving ? "motion" : "rest", x, y);
+    const esp_err_t result = SendFramebufferToPanel(true, true, may_continue);
+    if (result == ESP_ERR_NOT_FINISHED) return decline();
+    if (result != ESP_OK) {
+        g_rtc_last_frame_crc_valid = false;
+        DropEpdHotState(true, true);
+        return result;
+    }
+    std::memcpy(g_previous_framebuffer, g_framebuffer, kEpdFramebufferSize);
+    ++g_partial_refreshes_since_full;
+    ++g_heavy_partials_since_full;  // Panel drives a full-frame differential.
+    g_rtc_last_frame_crc_valid = !moving;
+    if (!moving) {
+        g_rtc_last_frame_crc = esp_crc32_le(~0U, g_framebuffer, kEpdFramebufferSize) ^ ~0U;
+    }
+    return ESP_OK;
+}
+#endif
 
 esp_err_t RefreshEpdFull(bool allow_local_partial, bool force_full_refresh)
 {
@@ -1868,7 +2039,7 @@ esp_err_t RefreshEpdFull(bool allow_local_partial, bool force_full_refresh)
     return ESP_OK;
 }
 
-static void PowerOffEpd()
+static void PowerOffEpd(bool send_deep_sleep)
 {
     EpdOperationGuard operation(portMAX_DELAY);
     if (!operation.locked()) {
@@ -1880,7 +2051,7 @@ static void PowerOffEpd()
     // active state and current backflows through protection diodes when the
     // rail drops. Best-effort: if SPI is busy or failed, fall through to the
     // rail cut so we never wedge the device on a power-down path.
-    if (g_spi != nullptr && g_epd_rail_powered) {
+    if (send_deep_sleep && g_spi != nullptr && g_epd_rail_powered) {
         const esp_err_t deep_sleep_ret = SendCommand(0x07);
         if (deep_sleep_ret == ESP_OK) {
             if (SendData(0xA5) == ESP_OK) {
@@ -2006,26 +2177,27 @@ static esp_err_t ResetGrayController()
     return WaitBusy();
 }
 
-static esp_err_t TriggerGrayBatch(bool power_on)
+static esp_err_t TriggerGrayBatch(bool power_on, bool (*may_continue)() = nullptr)
 {
     if (power_on) {
         ESP_RETURN_ON_ERROR(SendCommand(0x04), kTag, "gray16 internal power on");
-        ESP_RETURN_ON_ERROR(WaitBusyTimeout(kCommandBusyTimeoutMs), kTag, "wait gray16 power on");
+        ESP_RETURN_ON_ERROR(WaitBusyTimeout(kCommandBusyTimeoutMs, "PON"), kTag, "wait gray16 power on");
         g_epd_powered = true;
         g_epd_booster_on = true;
         vTaskDelay(pdMS_TO_TICKS(10));
     }
+    if (may_continue && !may_continue()) return ESP_ERR_NOT_FINISHED;
     ESP_RETURN_ON_ERROR(SendCommand(0x12), kTag, "gray16 refresh trigger");
     ESP_RETURN_ON_ERROR(SendData(0x00), kTag, "gray16 refresh trigger data");
     vTaskDelay(pdMS_TO_TICKS(10));
-    return WaitBusyTimeout(kBusyTimeoutMs);
+    return WaitBusyTimeout(kBusyTimeoutMs, "DRF");
 }
 
 static esp_err_t TurnGrayInternalPowerOff()
 {
     ESP_RETURN_ON_ERROR(SendCommand(0x02), kTag, "gray16 internal power off");
     ESP_RETURN_ON_ERROR(SendData(0x00), kTag, "gray16 internal power off data");
-    ESP_RETURN_ON_ERROR(WaitBusy(), kTag, "wait gray16 internal power off");
+    ESP_RETURN_ON_ERROR(WaitBusyTimeout(kCommandBusyTimeoutMs, "POF"), kTag, "wait gray16 internal power off");
     g_epd_powered = false;
     g_epd_booster_on = false;
     return ESP_OK;
@@ -2113,7 +2285,7 @@ static esp_err_t WriteGrayPass(int pass, const uint8_t* gray4)
     return ESP_OK;
 }
 
-static esp_err_t WriteOtpWhiteBase()
+static esp_err_t WriteOtpWhiteBase(bool (*may_continue)() = nullptr)
 {
     ESP_RETURN_ON_ERROR(PreparePanelForFramebufferWrite(), kTag, "prepare gray16 OTP base");
     ESP_RETURN_ON_ERROR(SendCommand(0x10), kTag, "gray16 OTP base RAM write");
@@ -2126,7 +2298,7 @@ static esp_err_t WriteOtpWhiteBase()
             vTaskDelay(1);
         }
     }
-    ESP_RETURN_ON_ERROR(TriggerGrayBatch(true), kTag, "gray16 OTP base refresh");
+    ESP_RETURN_ON_ERROR(TriggerGrayBatch(true, may_continue), kTag, "gray16 OTP base refresh");
     return TurnGrayInternalPowerOff();
 }
 
@@ -2183,6 +2355,271 @@ esp_err_t RefreshEpdGray16(const uint8_t* gray4, size_t size)
     g_rtc_last_frame_crc_valid = false;
     return result;
 }
+
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+namespace {
+
+constexpr auto kGray16TestSingleLut = ssd2683_waveform::MakeVendorCodeWaveform({
+    ssd2683_waveform::kVendorHoldSpec,
+    ssd2683_waveform::kVendorGray16Targets[kGray16TestLevels[0]],
+    ssd2683_waveform::kVendorGray16Targets[kGray16TestLevels[1]],
+    ssd2683_waveform::kVendorGray16Targets[kGray16TestLevels[2]],
+});
+
+constexpr DirtyRect kGray16TestWindow{
+    kGray16TestX / 8, (kGray16TestX + kGray16TestWidth) / 8 - 1,
+    kGray16TestY, kGray16TestY + kGray16TestHeight - 1, true};
+static_assert(kGray16TestX % 8 == 0 && kGray16TestWidth % 8 == 0);
+static_assert(kGray16TestX + kGray16TestWidth <= kEpdWidth &&
+              kGray16TestY + kGray16TestHeight <= kEpdHeight);
+
+uint8_t Gray16TestCode(Gray16TestMode mode, size_t pass, int x, int y)
+{
+    const int local_x = x - kGray16TestX;
+    const int local_y = y - kGray16TestY;
+    const bool in_window = local_x >= 0 && local_x < kGray16TestWidth &&
+                           local_y >= 0 && local_y < kGray16TestHeight;
+    if (!in_window && (mode == Gray16TestMode::kFullHold ||
+                       mode == Gray16TestMode::kLocalSingle)) {
+        return 0;
+    }
+    const size_t tile = in_window ? Gray16TestTile(local_x, local_y)
+        : (ReadEpdPixel(x, y) ? 0 : 3);
+    if (mode != Gray16TestMode::kFullFive) {
+        return tile == 3 ? 0 : static_cast<uint8_t>(tile + 1);
+    }
+    const size_t level = kGray16TestLevels[tile];
+    return ssd2683_waveform::VendorGray16RenderPassOfLevel(level) == pass
+        ? ssd2683_waveform::VendorGray16RenderCodeOfLevel(level) : 0;
+}
+
+esp_err_t WriteGray16TestPass(Gray16TestMode mode, size_t pass)
+{
+    const bool local = mode == Gray16TestMode::kLocalSingle;
+    if (local) {
+        ESP_RETURN_ON_ERROR(SetPartialWindow(kGray16TestWindow), kTag, "gray16 test window");
+    }
+    ESP_RETURN_ON_ERROR(SendCommand(0x10), kTag, "gray16 test RAM write");
+    ESP_RETURN_ON_ERROR(WaitBusyTimeout(kPartialCommandBusyTimeoutMs), kTag, "gray16 test RAM ready");
+    const int x_start = local ? kGray16TestX : 0;
+    const int y_start = local ? kGray16TestY : 0;
+    const int y_end = local ? kGray16TestY + kGray16TestHeight : kEpdHeight;
+    const int row_bytes = (local ? kGray16TestWidth : kEpdWidth) / 4;
+    uint8_t line[kEpdWidth / 4];
+    for (int y = y_start; y < y_end; ++y) {
+        for (int byte = 0; byte < row_bytes; ++byte) {
+            uint8_t packed = 0;
+            for (int pixel = 0; pixel < 4; ++pixel) {
+                const int x = x_start + byte * 4 + pixel;
+                packed |= static_cast<uint8_t>(Gray16TestCode(mode, pass, x, y) <<
+                                               (6 - 2 * pixel));
+            }
+            line[byte] = packed;
+        }
+        ESP_RETURN_ON_ERROR(WriteBytes(line, row_bytes), kTag, "gray16 test pixels");
+        if ((y & 63) == 0) {
+            FeedTwdtIfSubscribed();
+            vTaskDelay(1);
+        }
+    }
+    return ESP_OK;
+}
+
+void LogGray16TestStage(Gray16TestTrace& trace, int64_t start_us, esp_err_t result)
+{
+    ESP_LOGI(kTag, "gray16_test run=%lu stage=%s elapsed_us=%lld pixel_tx_bytes=%u pixel_tx_us=%lld pixel_tx_bytes_total=%u spi_tx_bytes_total=%u spi_tx_us_total=%lld result=%s",
+             static_cast<unsigned long>(trace.run_id), trace.stage,
+             static_cast<long long>(esp_timer_get_time() - start_us),
+             static_cast<unsigned>(trace.pixel_bytes - trace.reported_pixel_bytes),
+             static_cast<long long>(trace.pixel_us - trace.reported_pixel_us),
+             static_cast<unsigned>(trace.pixel_bytes),
+             static_cast<unsigned>(trace.spi_bytes), static_cast<long long>(trace.spi_us),
+             esp_err_to_name(result));
+    trace.reported_pixel_bytes = trace.pixel_bytes;
+    trace.reported_pixel_us = trace.pixel_us;
+}
+
+esp_err_t RunGray16TestLut(Gray16TestMode mode, bool (*may_continue)(), Gray16TestTrace& trace)
+{
+    const bool five = mode == Gray16TestMode::kFullFive;
+    if (five || mode == Gray16TestMode::kFullSingle) {
+        if (!may_continue()) return ESP_ERR_NOT_FINISHED;
+        trace.stage = "otp-white";
+        const int64_t start_us = esp_timer_get_time();
+        esp_err_t result = InitPanelSequence();
+        if (result == ESP_OK) {
+            EpdWaveformScope waveform;
+            result = WriteOtpWhiteBase(may_continue);
+        }
+        LogGray16TestStage(trace, start_us, result);
+        ESP_RETURN_ON_ERROR(result, kTag, "gray16 test OTP base");
+    } else {
+        // Preserve the optical background from the preceding phase while
+        // restoring GPIO/SPI and resetting the controller.
+        PowerOnEpd();
+    }
+
+    const size_t count = five ? ssd2683_waveform::kVendorGray16RenderPassCount : 1;
+    for (size_t pass = 0; pass < count; ++pass) {
+        if (!may_continue()) return ESP_ERR_NOT_FINISHED;
+        char stage[20];
+        std::snprintf(stage, sizeof(stage), "lut-%u/%u",
+                      static_cast<unsigned>(pass + 1), static_cast<unsigned>(count));
+        trace.stage = stage;
+        const int64_t start_us = esp_timer_get_time();
+        const auto& lut = five ? ssd2683_waveform::kVendorGray16RenderWaveforms[pass]
+                               : kGray16TestSingleLut;
+        const int pixel_bytes = mode == Gray16TestMode::kLocalSingle
+            ? kGray16TestWidth * kGray16TestHeight / 4 : kEpdWidth * kEpdHeight / 4;
+        ESP_LOGI(kTag, "gray16_test run=%lu stage=%s lut_hash=%08lx planned_pixel_bytes=%d",
+                 static_cast<unsigned long>(trace.run_id), trace.stage,
+                 static_cast<unsigned long>(ssd2683_waveform::Fnv1a32(lut)), pixel_bytes);
+        esp_err_t result = pass == 0 ? InitGrayExternalWaveform(lut.data())
+                                     : LoadGrayExternalWaveform(lut.data());
+        if (result == ESP_OK && !may_continue()) result = ESP_ERR_NOT_FINISHED;
+        if (result == ESP_OK) result = WriteGray16TestPass(mode, pass);
+        if (result == ESP_OK) {
+            EpdWaveformScope waveform;
+            result = TriggerGrayBatch(pass == 0, may_continue);
+        }
+        LogGray16TestStage(trace, start_us, result);
+        trace.stage = "finish";
+        ESP_RETURN_ON_ERROR(result, kTag, "gray16 test LUT pass");
+    }
+    trace.stage = "restore-otp";
+    ESP_RETURN_ON_ERROR(TurnGrayInternalPowerOff(), kTag, "gray16 test internal power off");
+    return InitPanelSequence();
+}
+
+esp_err_t RunGray16TestOtpWindow(bool to_white, bool (*may_continue)())
+{
+    ESP_RETURN_ON_ERROR(EnsurePanelReadyForWrite(false), kTag, "gray16 test OTP init");
+    ESP_RETURN_ON_ERROR(PreparePanelForLocalPartialWrite(), kTag, "gray16 test OTP prelude");
+    ESP_RETURN_ON_ERROR(WaitPanelStatusReady(1, kPanelStatusProbeTimeoutMs), kTag,
+                        "gray16 test OTP status");
+    if (!may_continue()) return ESP_ERR_NOT_FINISHED;
+    ESP_RETURN_ON_ERROR(SetPartialWindow(kGray16TestWindow), kTag, "gray16 test OTP window");
+    ESP_RETURN_ON_ERROR(SendCommand(0x10), kTag, "gray16 test OTP RAM write");
+    ESP_RETURN_ON_ERROR(WaitBusyTimeout(kPartialCommandBusyTimeoutMs), kTag,
+                        "gray16 test OTP RAM ready");
+
+    // In OTP mode 01 drives black to white and 10 drives white to black.
+    // For gray-to-white, 01 is the input under test. The mono old-frame
+    // mirror stays invalid. The fourth tile is always white-to-white (11).
+    constexpr size_t row_bytes = kGray16TestWidth / 4;
+    uint8_t row[row_bytes];
+    std::memset(row, to_white ? 0x55 : 0xaa, sizeof(row));
+    for (int y = 0; y < kGray16TestHeight; ++y) {
+        if (y == kGray16TestHeight / 2) {
+            std::memset(row + row_bytes / 2, 0xff, row_bytes / 2);
+        }
+        ESP_RETURN_ON_ERROR(WriteBytes(row, sizeof(row)), kTag, "gray16 test OTP pixels");
+    }
+    if (!may_continue()) return ESP_ERR_NOT_FINISHED;
+    ESP_RETURN_ON_ERROR(TriggerDisplayUpdate(true, true), kTag, "gray16 test OTP refresh");
+    ++g_partial_refreshes_since_full;
+    return TurnGrayInternalPowerOff();
+}
+
+esp_err_t RunGray16TestDither()
+{
+    constexpr uint8_t bayer[4][4] = {
+        {0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+    constexpr uint8_t coverage[] = {16, 10, 5, 0};
+    for (int y = 0; y < kGray16TestHeight; ++y) {
+        for (int x = 0; x < kGray16TestWidth; ++x) {
+            const bool ink = bayer[y % 4][x % 4] < coverage[Gray16TestTile(x, y)];
+            DrawEpdPixel(kGray16TestX + x, kGray16TestY + y, ink);
+        }
+    }
+    // Exactly one windowed OTP attempt. The fresh true full baseline has
+    // already cleared partial debt. Keep a failed comparison distinct from
+    // the normal UI's automatic full-refresh fallback.
+    const esp_err_t result = SendDirtyRectToPanel(kGray16TestWindow);
+    if (result == ESP_OK) ++g_partial_refreshes_since_full;
+    for (int y = 0; y < kGray16TestHeight; ++y) {
+        std::memset(g_framebuffer + (kGray16TestY + y) * kEpdBytesPerRow + kGray16TestX / 8,
+                    0xFF, kGray16TestWidth / 8);
+    }
+    return result;
+}
+
+}  // namespace
+
+esp_err_t RunGray16Test(Gray16TestMode mode, uint32_t run_id,
+                       bool (*may_continue)(), Gray16TestStep step)
+{
+    ESP_RETURN_ON_FALSE(g_epd_owner_task && xTaskGetCurrentTaskHandle() == g_epd_owner_task,
+                        ESP_ERR_INVALID_STATE, kTag, "gray16 test requires the EPD owner");
+    EpdFrameTransaction transaction;
+    ESP_RETURN_ON_FALSE(transaction.locked(), ESP_ERR_NO_MEM, kTag, "gray16 test transaction");
+    const bool baseline = step == Gray16TestStep::kBaselineAndPaint;
+    ESP_RETURN_ON_FALSE(g_framebuffer && may_continue &&
+                        static_cast<size_t>(mode) < kGray16TestModeNames.size() &&
+                        (baseline || (IsGray16WhiteResetMode(mode) &&
+                         (step == Gray16TestStep::kPaint || step == Gray16TestStep::kResetWhite))),
+                        ESP_ERR_INVALID_ARG, kTag, "gray16 test arguments");
+    if (!may_continue()) return ESP_ERR_NOT_FINISHED;
+
+    const int64_t start_us = esp_timer_get_time();
+    Gray16TestTrace trace{run_id};
+    trace.may_continue = may_continue;
+    g_gray16_test_trace = &trace;
+    ESP_LOGI(kTag, "gray16_test run=%lu mode=%s window=%d,%d,%d,%d rail=%d booster=%d mono_sync=%d step=%s",
+             static_cast<unsigned long>(run_id), kGray16TestModeNames[static_cast<size_t>(mode)],
+             kGray16TestX, kGray16TestY, kGray16TestWidth, kGray16TestHeight,
+             g_epd_rail_powered, g_epd_booster_on, g_previous_framebuffer_synced,
+             Gray16TestStepName(step));
+
+    // Invalidate mono synchronization throughout the experiment. A new series
+    // also forces a physical baseline even when the card's pixels match.
+    g_previous_framebuffer_synced = false;
+    g_rtc_last_frame_crc_valid = false;
+    esp_err_t result = ESP_OK;
+    if (baseline) {
+        result = RefreshEpdFull(false, true);
+        LogGray16TestStage(trace, start_us, result);
+    }
+    if (result == ESP_OK && !may_continue()) result = ESP_ERR_NOT_FINISHED;
+    if (result == ESP_OK) {
+        const bool reset_white = step == Gray16TestStep::kResetWhite;
+        if (reset_white || mode == Gray16TestMode::kMonoWhiteReset) {
+            trace.stage = reset_white ? "otp-local-white" : "otp-local-black";
+            const int64_t otp_start = esp_timer_get_time();
+            result = RunGray16TestOtpWindow(reset_white, may_continue);
+            LogGray16TestStage(trace, otp_start, result);
+            if (result == ESP_OK) PowerOffEpd();
+        } else if (mode == Gray16TestMode::kMonoDither) {
+            trace.stage = "mono-window";
+            const int64_t dither_start = esp_timer_get_time();
+            result = RunGray16TestDither();
+            LogGray16TestStage(trace, dither_start, result);
+            if (result == ESP_OK) result = TryPowerOffEpd(0);
+        } else {
+            const Gray16TestMode lut_mode = mode == Gray16TestMode::kLocalWhiteReset
+                ? Gray16TestMode::kLocalSingle : mode;
+            result = RunGray16TestLut(lut_mode, may_continue, trace);
+            if (result == ESP_OK) PowerOffEpd();
+        }
+    }
+    // No additional SPI command is attempted after a failed handshake.
+    if (result != ESP_OK) PowerOffEpd(false);
+    g_previous_framebuffer_synced = false;
+    g_rtc_last_frame_crc_valid = false;
+
+    trace.stage = "total";
+    LogGray16TestStage(trace, start_us, result);
+    ESP_LOGI(kTag, "gray16_test run=%lu end rail=%d booster=%d mono_sync=%d internal_free=%u dma_largest=%u psram_free=%u stack_hwm=%u",
+             static_cast<unsigned long>(run_id), g_epd_rail_powered,
+             g_epd_booster_on, g_previous_framebuffer_synced,
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+             static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+    g_gray16_test_trace = nullptr;
+    return result;
+}
+#endif  // CONFIG_WQN_GRAY16_TEST_ENABLE
 
 // [epd-health] Debt only: has enough partial stress accumulated to be worth a
 // cleanup full refresh at all? Two independent channels because they cover
@@ -2359,7 +2796,6 @@ enum SleepPrepState : uint32_t {
 };
 std::atomic<uint32_t> g_sleep_prep_state{kSleepPrepIdle};
 std::atomic<uint32_t> g_sleep_prep_generation{0};
-TaskHandle_t g_epd_owner_task = nullptr;
 // Result is written by the owner before giving the semaphore and read by the
 // requester after taking it; atomic (not plain scalars) because the two tasks
 // touch them without a shared lock. The generation guards against a stale give

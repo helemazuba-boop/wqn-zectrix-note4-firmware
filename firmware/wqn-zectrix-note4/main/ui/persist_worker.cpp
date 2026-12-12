@@ -66,6 +66,7 @@ struct PersistCommand {
     wqn::PersistedNoteSession note_advanced;
     wqn::DurableProblemObservation problem_obs;
     int settings_int = 0;
+    wqn::NightSleepSettings night_sleep;
     std::string settings_str;
 };
 
@@ -239,6 +240,8 @@ esp_err_t ExecutePersistCommand(PersistCommand& command)
                 static_cast<wqn::ImageRenderMode>(command.settings_int));
         case PersistKind::kSettingsVolume:
             return wqn::SaveVolumePercentForeground(command.settings_int);
+        case PersistKind::kSettingsNightSleep:
+            return wqn::SaveNightSleepSettingsForeground(command.night_sleep);
         case PersistKind::kSettingsDefaultDeck:
             // Recoverable marker protocol; one foreground storage transaction
             // (marker -> session clears -> deck+generation -> marker clear).
@@ -520,6 +523,17 @@ uint32_t SubmitImageRenderModeSave(wqn::ImageRenderMode mode)
     return ticket.operation_id;
 }
 
+uint32_t SubmitNightSleepSave(wqn::NightSleepSettings settings)
+{
+    if (!wqn::IsValidNightSleepSettings(settings)) return 0;
+    PersistTicket ticket = TryReservePersist(PersistKind::kSettingsNightSleep);
+    if (!ticket.valid()) return 0;
+    PersistCommand& command = g_pool[ticket.slot_index];
+    command.night_sleep = settings;
+    EnqueueReserved(command, ticket.slot_index, ticket.kind);
+    return ticket.operation_id;
+}
+
 uint32_t SubmitVolumeSave(int percent)
 {
     PersistTicket ticket = TryReservePersist(PersistKind::kSettingsVolume);
@@ -731,6 +745,7 @@ PersistDomain DomainForKind(PersistKind kind)
         case PersistKind::kSettingsVolume:
         case PersistKind::kSettingsDefaultDeck:
         case PersistKind::kSettingsAiFollow:
+        case PersistKind::kSettingsNightSleep:
         case PersistKind::kSettingsAgentDetail:
             return PersistDomain::kSettings;
         case PersistKind::kWordCardPrefetch:

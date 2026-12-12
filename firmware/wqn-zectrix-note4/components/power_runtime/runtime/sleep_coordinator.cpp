@@ -132,6 +132,24 @@ esp_err_t InitSleepCoordinator()
 #endif
 }
 
+DeepSleepWakeGuard::DeepSleepWakeGuard()
+#if CONFIG_PM_ENABLE
+    : locked_(g_no_light_sleep_lock != nullptr &&
+              esp_pm_lock_acquire(g_no_light_sleep_lock) == ESP_OK)
+#else
+    : locked_(true)
+#endif
+{
+}
+
+DeepSleepWakeGuard::~DeepSleepWakeGuard()
+{
+#if CONFIG_PM_ENABLE
+    if (locked_ && esp_pm_lock_release(g_no_light_sleep_lock) != ESP_OK)
+        ESP_LOGE(kTag, "release deep sleep wake guard failed");
+#endif
+}
+
 CpuPerformanceLease::~CpuPerformanceLease()
 {
     Reset();

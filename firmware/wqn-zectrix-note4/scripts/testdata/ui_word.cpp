@@ -177,7 +177,50 @@ int main(int argc,char** argv){
     frame.word_app.review_due_known=true;frame.word_app.review_due_count=0;frame.word_app.mistake_count=0;Render(frame,output,"zero");CHECK(Seen("0 到期")&&Seen("0 词"));
     frame.word_app.pack_ready=false;Render(frame,output,"unsynced");CHECK(Seen("未同步")&&Seen("需同步词库"));
     frame.word_app.pack_ready=true;frame.word_app.hint="本轮准备失败，可重试";Render(frame,output,"start-failed");CHECK(Seen(frame.word_app.hint));
-    frame.word_app.hint.clear();frame.word_app.mode=WordAppMode::kWordCard;frame.word_app.has_card=true;frame.word_app.word="abandon";frame.word_app.phonetic="/əˈbændən/";
+    frame.word_app.hint.clear();frame.word_app.mode=WordAppMode::kWordCard;frame.word_app.has_card=true;
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+    frame.word_app.scope_title = "高中日语课标词库";
+    frame.word_app.word = "紅葉";
+    frame.word_app.phonetic = "こうよう・もみじ";
+    frame.word_app.meaning = "红叶；树叶变红；枫叶";
+    frame.word_app.card_phase = WordCardPhase::kFront;
+    Render(frame, output, "ja-front");
+    CHECK(Seen("紅葉") && Seen("高中日语课标词库") && !Seen("こうよう・もみじ"));
+    CHECK(!Seen("红叶"));
+    frame.word_app.card_phase = WordCardPhase::kRevealed;
+    Render(frame, output, "ja-back");
+    CHECK(Seen("紅葉") && Seen("こうよう・もみじ") && Seen("红叶；树叶变红；枫叶"));
+    CHECK(WordGlyph(16, "・").first == &wqn_word_ja_reading_16);
+    CHECK(WordGlyph(24, "紅").first == &wqn_word_ja_headword_24);
+    frame.word_app.word = "コーヒー";
+    frame.word_app.card_phase = WordCardPhase::kFront;
+    Render(frame, output, "ja-long-vowel");
+    CHECK(Seen("コーヒー"));
+    if (argc > 2) {
+        std::ifstream cards(argv[2]);
+        CHECK(cards.is_open());
+        std::string row;
+        size_t count = 0;
+        while (std::getline(cards, row)) {
+            const auto first = row.find('\t');
+            const auto second = row.find('\t', first + 1);
+            CHECK(first != std::string::npos && second != std::string::npos);
+            const std::string fields[] = {
+                row.substr(0, first), row.substr(first + 1, second - first - 1), row.substr(second + 1)
+            };
+            const int sizes[] = {24, 16, 20};
+            for (size_t field = 0; field < 3; ++field) {
+                for (size_t pos = 0; pos < fields[field].size();) {
+                    const auto glyph = WordNextCharacter(fields[field], &pos);
+                    CHECK(WordGlyph(sizes[field], glyph.text).second == glyph.text);
+                }
+            }
+            ++count;
+        }
+        CHECK(count == 999);
+    }
+#else
+    frame.word_app.word="abandon";frame.word_app.phonetic="/əˈbændən/";
     frame.word_app.meaning="放弃；抛弃";frame.word_app.part_of_speech="v.";frame.word_app.example="He would never abandon his friends.";frame.word_app.example_translation="他绝不会抛弃自己的朋友。";frame.word_app.progress_line="1/3";
     Render(frame,output,"front");CHECK(Seen("abandon")&&Seen("/əˈbændən/")&&Seen("回忆这个词的意思"));CHECK(!Seen("放弃"));
     auto first=std::find_if(drawn.begin(),drawn.end(),[](const Run& r){return r.font==&wqn_word_bold_32;});CHECK(first!=drawn.end());const int front_y=first->y;
@@ -219,6 +262,7 @@ int main(int argc,char** argv){
     frame.word_app.word="résumé";frame.word_app.phonetic="/ˈrezjʊmeɪ/";Render(frame,output,"accented");CHECK(Seen("résumé"));
     frame.word_app.word="熟悉的单词";Render(frame,output,"cjk-headword");CHECK(Seen("熟悉的单词"));
     frame.word_app.word="abandon";frame.word_app.phonetic="/əˈbændən/";frame.word_app.meaning="放弃；抛弃；中止。指停止原有的行动或计划，也可表示离开本应照顾的人或事物。这个词常带有彻底停止、不再继续的语气，需要结合具体语境判断。";frame.word_app.example="They had to abandon their original plan because the weather was getting worse and the mountain road was no longer safe.";frame.word_app.example_translation="由于天气越来越糟、山路也不再安全，他们不得不放弃原来的计划，选择在附近的村庄等待天气好转。";Render(frame,output,"long-content");CHECK(Seen("..."));
+#endif
     frame.word_app.mode=WordAppMode::kSessionStarting;frame.word_app.hint="正在加载后续单词";Render(frame,output,"loading");CHECK(Seen("正在准备本轮单词")&&Seen(frame.word_app.hint)&&!Seen("abandon"));
     frame.word_app.mode=WordAppMode::kReviewComplete;frame.word_app.review_complete_empty=false;frame.word_app.review_complete_reviewed=30;frame.word_app.review_complete_unknown=6;frame.word_app.review_complete_replayed=4;frame.word_app.sequential_total=3200;frame.word_app.sequential_cursor=128;Render(frame,output,"complete");CHECK(Seen("本轮复习完成")&&Seen("没答对 6 张")&&Seen("重学 4 张"));
     frame.word_app.review_complete_empty=true;Render(frame,output,"no-due");CHECK(Seen("今天没有到期单词")&&Seen("到期 0 词"));

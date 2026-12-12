@@ -191,18 +191,18 @@ namespace {
 // [input-capture] UI task handle for prompt result/sync consumption. Cloud
 // results and sync events used to only sit in a queue until the UI's next
 // idle poll (up to 500 ms); notifying wakes it within one scheduler hop.
-TaskHandle_t g_ui_task_to_notify = nullptr;
+std::atomic<TaskHandle_t> g_ui_task_to_notify{nullptr};
 }  // namespace
 
 void SetUiTaskToNotify(TaskHandle_t ui_task)
 {
-    g_ui_task_to_notify = ui_task;
+    g_ui_task_to_notify.store(ui_task, std::memory_order_release);
 }
 
 void NotifyUiTask()
 {
-    if (g_ui_task_to_notify != nullptr) {
-        xTaskNotifyGive(g_ui_task_to_notify);
+    if (auto task = g_ui_task_to_notify.load(std::memory_order_acquire)) {
+        xTaskNotifyGive(task);
     }
 }
 

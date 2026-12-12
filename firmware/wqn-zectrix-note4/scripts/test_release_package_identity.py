@@ -50,6 +50,7 @@ class PackageIdentityTest(unittest.TestCase):
             seam = patch.object(module, name, value)
             seam.start()
             self.addCleanup(seam.stop)
+        self.collect_identity = release.collect_identity
         self.effects = {}
         for name in ('collect_identity', 'write_record', 'ensure_esptool', 'run'):
             seam = patch.object(release, name)
@@ -100,6 +101,50 @@ class PackageIdentityTest(unittest.TestCase):
         self.assertEqual(info['kind'], 'release')
         command = self.effects['run'].call_args.args[0]
         self.assertEqual(command[command.index('--release-version') + 1], self.version)
+
+
+    def test_formal_version_uses_clean_sources_and_skips_daily_index(self):
+        self.manifest['sdkconfig'] = 'release-config-hash'
+        with patch.object(release.V, 'is_dirty', return_value=False), \
+             patch.object(release.V, 'base_commit', return_value='f' * 40), \
+             patch.object(release.V, 'assign_version') as daily:
+            with patch.object(release, 'collect_identity', new=self.collect_identity):
+                info = release.collect_identity('build-ai-local', 'release', formal_version='1.0.0')
+                self.assertEqual(info['version'], '1.0.0')
+                self.assertTrue(info['formal'])
+                (self.record.parent / '1.0.0').mkdir()
+                with self.assertRaisesRegex(SystemExit, 'already has a local record'):
+                    release.collect_identity('build-ai-local', 'release', formal_version='1.0.0')
+                with self.assertRaisesRegex(SystemExit, 'MAJOR.MINOR.PATCH'):
+                    release.collect_identity('build-ai-local', 'release', formal_version='../out')
+            daily.assert_not_called()
+
+    def test_formal_package_keeps_record_and_refuses_replacement(self):
+        self.identity['formal'] = True
+        self.identity_path.write_text(json.dumps(self.identity))
+        before = self.identity_path.read_bytes()
+
+        def make_zip(command):
+            output = Path(command[command.index('--output-dir') + 1])
+            output.mkdir()
+            (output / self.zip.name).write_bytes(b'first formal package')
+
+        self.effects['run'].side_effect = make_zip
+        self.assertEqual(release.cmd_package(self.cli), 0)
+        packaged = self.record / 'package' / self.zip.name
+        self.assertEqual(packaged.read_bytes(), b'first formal package')
+        with self.assertRaisesRegex(SystemExit, 'already exists'):
+            release.cmd_package(self.cli)
+        self.assertEqual(self.identity_path.read_bytes(), before)
+        self.effects['write_record'].assert_not_called()
+        self.effects['run'].assert_called_once()
+
+    def test_formal_package_is_refused_by_daily_publish(self):
+        self.identity['formal'] = True
+        self.identity_path.write_text(json.dumps(self.identity))
+        with self.assertRaisesRegex(SystemExit, 'separate release channel'):
+            release.cmd_publish(self.cli)
+        self.effects['run'].assert_not_called()
 
 
 if __name__ == '__main__':

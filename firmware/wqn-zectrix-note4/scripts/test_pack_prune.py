@@ -83,6 +83,7 @@ def main():
             'esp_err_t ReadWholeFile(', f'void {add}(',
             f'esp_err_t Parse{suffix}ManifestPayload(', f'esp_err_t ParseStored{suffix}Manifest(')
         if domain == 'word':
+            constants += '\n' + re.search(r'^constexpr char kPackPrefix\[\] = "wp_";', text, re.M)[0]
             constants += '\n' + re.search(r'^constexpr size_t kPackHashStemChars = .*?;', text, re.M)[0]
             constants += '\n' + re.search(r'^constexpr wqn::protocol::word_study_v1::Mode kPersistedSessionModes\[\] = \{.*?\};', text, re.M | re.S)[0]
             signatures = ('bool FileExists(', 'esp_err_t ReadWholeFile(', f'void {add}(', 'esp_err_t ParsePackManifestFile(')

@@ -17,6 +17,7 @@
 #include "device_protocol/note_study.h"
 #include "device_protocol/receipt_values.h"
 #include "device_protocol/word_study.h"
+#include "device_protocol/word_edition.h"
 #include "esp_spiffs.h"
 #include "esp_timer.h"
 #include "mbedtls/sha256.h"
@@ -71,7 +72,9 @@ bool ShaText(std::string_view s){
 bool Managed(std::string_view name,bool word,std::string_view hash_prefix){
     const auto prefix=word?std::string_view("wp_"):std::string_view("np_");
     const auto suffix=word?std::string_view(".wqwp"):std::string_view(".wqnp");
-    if(name.size()<22 || name.size()>27 || name.substr(0,3)!=prefix || name.substr(name.size()-5)!=suffix)return false;
+    if(name.size()<22 || name.size()>27 ||
+        (name.substr(0,3)!=prefix && !(word && name.substr(0,3)=="wj_")) ||
+        name.substr(name.size()-5)!=suffix)return false;
     const size_t stem=name.size()-21;if(stem<1 || stem>6 || name[3+stem]!='_')return false;
     for(size_t i=3;i<3+stem;++i)if(!((name[i]>='0'&&name[i]<='9')||(name[i]>='a'&&name[i]<='z')))return false;
     return name.substr(4+stem,12)==hash_prefix;
@@ -129,7 +132,8 @@ struct Decoder {
             fields.Number(word?"schema_version":"v",0,protocol::v3::kMaxSafeJsonInteger,&schema);
             fields.Number(word?"revision":"content_revision",0,protocol::v3::kMaxSafeJsonInteger,&revision);
             fields.Number(word?"entry_count":"count",0,word?protocol::word_study_v1::kMaxPackEntries:protocol::note_study_v1::kMaxPackEntries,&count);
-            if(word && (fields.Text("format")!="jsonl" || fields.Text("compression")!="none" || fields.Text("lexicon_type")!="english_word"))return ESP_ERR_INVALID_RESPONSE;
+            if(word && (fields.Text("format")!="jsonl" || fields.Text("compression")!="none" ||
+                !protocol::word_edition::IsStudyLexicon(fields.Text("lexicon_type"))))return ESP_ERR_INVALID_RESPONSE;
             if(!fields.valid || schema!=(word?protocol::word_study_v1::kPackSchemaVersion:protocol::note_study_v1::kPackSchemaVersion) || scope!=request.scope_id.data() || revision!=request.content_revision)return ESP_ERR_INVALID_RESPONSE;
             index.domain=request.domain;index.scope_id=request.scope_id;index.content_revision=revision;index.entry_count=count;
             if(count){

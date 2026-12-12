@@ -43,7 +43,8 @@ struct AppState {
     uint64_t revision=1;
     std::string pixels="same pixels";
 };
-struct UiFrame { UiScreen screen=UiScreen::kAi; AiState ai; bool prefer_full_refresh=false; std::string pixels; };
+struct UiFrame { UiScreen screen=UiScreen::kAi; AiState ai; bool prefer_full_refresh=false; std::string pixels; uint32_t night_sleep_notice=0; };
+void ReportNightSleepNoticePresented(uint32_t) {}
 @@VIEW@@
 bool g_force_full_refresh_next=false;
 @@GLOBAL_FORCE@@

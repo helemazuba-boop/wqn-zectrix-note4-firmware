@@ -291,6 +291,19 @@ void Running(Stage stage)
 void LeaseIdentity()
 {
     Reset();
+#if HAS_WAKE_GUARD
+    {
+        DeepSleepWakeGuard guard;
+        Check(guard.locked() && light_pm.holds==1 && !HasActiveSleepBlockers(),
+              "armed deep wake holds PM without reopening normal lease admission");
+        auto preparation=SleepLease::TryAcquireStoragePreparation(42,"prep",__FILE__,__LINE__);
+        Check(static_cast<bool>(preparation) && light_pm.holds==2,
+              "preparation lease retains an independent PM reference");
+        preparation.Reset();
+        Check(light_pm.holds==1,"preparation release preserves wake guard");
+    }
+    Check(light_pm.holds==0,"wake guard releases PM on rollback");
+#endif
     Check(!SleepLease::TryAcquire(SleepBlocker::kStorage,"ordinary",__FILE__,__LINE__),"ordinary lease admission stays closed");
     Check(!SleepLease::TryAcquireStoragePreparation(0,"zero",__FILE__,__LINE__),"zero generation cannot authorize preparation");
     Check(!SleepLease::TryAcquireStoragePreparation(43,"stale",__FILE__,__LINE__),"wrong generation cannot authorize preparation");
@@ -381,7 +394,8 @@ void PowerBroadcast()
         const auto storage=results[static_cast<size_t>(wqn::power::SleepService::kStorage)];
         Check(storage.generation==42 && storage.status==(stall?wqn::power::SleepPrepareStatus::kTimedOut:wqn::power::SleepPrepareStatus::kReady),
               "actual power broadcast passes owning generation and reports Ready versus timeout correctly");
-        Check(wqn::AllServicesReady(command,results)==!stall,"actual normal-sleep readiness gate rejects timed-out storage");
+        Check(wqn::PrepareResultsReady(command,results)==!stall,
+              "actual normal-sleep readiness gate rejects timed-out storage");
         Check(wqn::audio_prepares==1 && wqn::connectivity_prepares==1 && clock_us<=6013000,
               "actual power broadcast continues later services within the storage budget");
         Finish(before); CancelSleepQuiesce(42);

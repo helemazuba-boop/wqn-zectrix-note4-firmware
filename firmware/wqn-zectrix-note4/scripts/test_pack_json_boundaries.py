@@ -31,7 +31,11 @@ def main():
         ('problem','ReadBoundedProblemPackLine','ParseProblemRecordLine','ScanProblemPackFile')]:
         code=source('main/'+domain+'_pack.cpp')
         uses_pack_reader=uses_pack_reader or 'ReadBoundedPackTextLine(' in code
-        constants='\n'.join(re.findall(r'^constexpr (?:char|size_t|uint64_t) .*?;',code,re.M|re.S))
+        constant_pattern = r'^constexpr (?:char|size_t|uint64_t) .*?;'
+        if domain == 'word':
+            edition_paths = r'^#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE\n(?=constexpr char kManifestPath).*?^#endif'
+            constant_pattern = edition_paths + '|' + constant_pattern
+        constants = '\n'.join(re.findall(constant_pattern, code, re.M | re.S))
         doc=function(code,'class JsonDocument {')+';'
         if args.mutation==domain+'-json':
             assert 'JsonInputWithinLimits(' in doc

@@ -28,6 +28,11 @@ esp_err_t StartButtonInputTask(TaskHandle_t ui_task_to_notify);
 // the ring is empty.
 bool ReceiveButtonEvent(ButtonEvent* out);
 
+#if CONFIG_WQN_INK_MOTION_ENABLE
+// Owner-side admission check using events as produced, including pending input.
+bool ButtonInputIdleForMotion(uint32_t focus_seq);
+#endif
+
 // Diagnostics: critical events dropped (ring exhausted with nothing
 // coalescable), repeats coalesced, and the ring occupancy high-water mark.
 uint32_t ButtonEventsDroppedCritical();

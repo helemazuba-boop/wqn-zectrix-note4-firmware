@@ -44,6 +44,8 @@ def validate_word_fixtures(source, schema, checker):
         'observation-batch-response.json': 'observationBatchResponse',
         'observation-batch-partial-response.json': 'observationBatchResponse',
     }
+    if 'word_language' in schema['$defs']['manifestData']['properties']:
+        definitions['manifest-response-ja.json'] = 'manifestResponse'
     actual = {p.name for p in (fixtures/'valid').glob('*.json')}
     if actual != set(definitions) | {'candidate-order.json'}:
         raise SystemExit('FAIL: Word fixture inventory changed; classify every wire fixture explicitly')

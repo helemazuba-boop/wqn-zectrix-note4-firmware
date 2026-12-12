@@ -89,6 +89,7 @@ struct TimeAppState { TimeTile tile=TimeTile::kCountdown; bool config_mode=false
 enum class UiTextStyle { kSelected,kWrappedBody,kBody };
 struct UiLine { UiTextStyle style;std::string text; };
 struct UiFrame {
+    uint32_t night_sleep_notice = 0;
     UiScreen screen=UiScreen::kHome;HomeSummary home;size_t selected_home_task=0;
     NavigationState navigation;TimeAppState time_app;bool prefer_full_refresh=false;
     struct { AiTier tier=AiTier::kStd; } ai;

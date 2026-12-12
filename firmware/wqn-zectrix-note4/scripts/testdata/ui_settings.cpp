@@ -10,11 +10,15 @@
 #include <string>
 #include <vector>
 #include "ui/navigation_model.h"
+#include "power/night_sleep.h"
 #include "ui/ui_fonts.h"
 #include "ui/assets/brand_logo.h"
 #include "ui/assets/about_logo.h"
 #include "ui/provision_qr.h"
 #include "font_zectrix.h"
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+#include "display/gray16_test.h"
+#endif
 
 using esp_err_t = int;
 constexpr int ESP_OK = 0, ESP_FAIL = 1, ESP_ERR_NO_MEM = 2;
@@ -80,6 +84,7 @@ struct NoteState { struct { NoteObservationCommitState commit_state=NoteObservat
 struct ProblemState { ProblemVerdictCommitState commit_state=ProblemVerdictCommitState::kIdle; };
 struct HomeSummary { bool wifi_connected=true,charging=false,full=false; int battery_percent=84,wifi_rssi=-52; };
 struct UiState {
+    uint32_t night_sleep_notice = 0;
     UiScreen screen=UiScreen::kSettings;
     SettingsAppState settings;
     NavigationState navigation;
@@ -89,6 +94,7 @@ struct UiState {
     ProblemState problem_app;
 };
 struct UiFrame {
+    uint32_t night_sleep_notice = 0;
     UiScreen screen=UiScreen::kSettings;
     NavigationState navigation;
     bool paired=true,prefer_full_refresh=false;
@@ -161,7 +167,7 @@ const lv_font_t* PrimaryUiFont() { return &SourceHanSansSC_Regular_slim; }
 
 namespace device_ui_internal {
 constexpr char kTag[]="settings-host";
-enum class RefreshSchedule { kNone,kConfig,kSelection,kCommit,kNavigation };
+enum class RefreshSchedule { kNone,kConfig,kSelection,kCommit,kNavigation,kImmediate };
 struct UiRect { int x,y,width,height; const char* name; };
 constexpr UiRect kSettingsContentRect={0,0,400,300,"settings-page"};
 constexpr size_t kSettingsItemCount=wqn::kSettingsItemCount;
@@ -176,6 +182,7 @@ std::string BytesLabel(size_t value) { return std::to_string(value/1024)+" KiB";
 int regional=0,complete=0;
 int RefreshStableRegion(const UiRect& r,RefreshSchedule) { CHECK(r.x==0&&r.y==0&&r.width==400&&r.height==300);++regional;frame_is_gray=false;return ESP_OK; }
 int RefreshFrame(const wqn::UiFrame&,RefreshSchedule) { ++complete;frame_is_gray=false;return ESP_OK; }
+int DrawNightSleepNotice(const wqn::UiFrame&) { return ESP_OK; }
 int DrawNavigationOverlay(const wqn::UiFrame& frame) {
     if(nav_result!=ESP_OK)return nav_result;
     if(frame.navigation.visible)FillRect(4,214,392,78,true);
@@ -186,6 +193,13 @@ void UpdateSettingsDiagnostics(wqn::UiState*) { ++reads; }
 void RebuildNoteWordDeckRows(wqn::UiState*) {}
 void BuildHomeSummary(wqn::UiState*) {}
 bool AnyLocalPersistPending(const wqn::UiState&);
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+int gray_test_requests = 0;
+int gray_test_cancels = 0;
+wqn::Gray16TestMode requested_gray_mode{};
+void RequestGray16Test(wqn::Gray16TestMode mode) { ++gray_test_requests; requested_gray_mode = mode; }
+void CancelGray16Test() { ++gray_test_cancels; }
+#endif
 bool pack_busy=false;
 bool IsWordPackCloudBusy() { return pack_busy; }
 }  // namespace device_ui_internal
@@ -198,6 +212,7 @@ bool IsAnyPersistBusy() { return persist_busy; }
 bool IsPersistKindBusy(PersistKind) { return persist_busy; }
 uint32_t SubmitAutoSyncIntervalSave(uint32_t) { ++submits;return submit_id; }
 uint32_t SubmitVolumeSave(int) { ++submits;return submit_id; }
+uint32_t SubmitNightSleepSave(wqn::NightSleepSettings) { ++submits;return submit_id; }
 uint32_t SubmitImageRenderModeSave(wqn::ImageRenderMode) { ++submits;return submit_id; }
 uint32_t SubmitDefaultDeckChange(const std::string&) { ++submits;return submit_id; }
 uint32_t SubmitAiFollowSave(bool) { ++submits;return submit_id; }
@@ -231,6 +246,8 @@ public:
     UiUpdate DispatchSettingsTick(int64_t);
     UiUpdate DispatchAutoSyncSaveResult(int,uint32_t);
     UiUpdate DispatchVolumeSaveResult(int,uint32_t);
+    UiUpdate DispatchNightSleepSaveResult(int,uint32_t);
+    UiUpdate DispatchNightSleepNotice(uint32_t);
     UiUpdate DispatchImageRenderSaveResult(int,uint32_t);
     UiUpdate DispatchDefaultDeckChangeResult(int,uint32_t);
     void PumpDefaultDeckAutoRepair(int64_t);
@@ -282,6 +299,35 @@ int main(int argc,char** argv) {
     for(size_t i=0;i<wqn::kSettingsItemCount;++i){f.settings.selected=i;CHECK(RenderSettingsToEpd(f,RefreshSchedule::kSelection)==ESP_OK);}
     f.settings.selected=0;RenderSettingsToEpd(f,RefreshSchedule::kCommit);save_frame(directory,"root");
     CHECK(has_text("设置"));CHECK(has_text("WiFi 管理"));CHECK(!has_text("确认进入"));
+    {
+        UiRuntime night;
+        auto& state = night.state_;
+        auto& settings = state.settings;
+        settings.selected = wqn::kSettingsRowNightSleep;
+        event(state, Button::kConfirm, Event::kShortPress);
+        CHECK(settings.dialog == Dialog::kNightSleep && !settings.night_sleep.enabled);
+        event(state, Button::kConfirm, Event::kShortPress);
+        event(state, Button::kDownPower, Event::kShortPress);
+        event(state, Button::kConfirm, Event::kShortPress);
+        event(state, Button::kDownPower, Event::kShortPress);
+        CHECK(settings.night_sleep_draft.start_minute == 0);
+        event(state, Button::kConfirm, Event::kShortPress);
+        event(state, Button::kUp, Event::kShortPress);
+        CHECK(settings.night_sleep_draft.start_minute == 59);
+        event(state, Button::kConfirm, Event::kShortPress);
+        settings.night_sleep_selected = 4;
+        event(state, Button::kConfirm, Event::kShortPress);
+        CHECK(settings.night_sleep_save_op_id == submit_id && !settings.night_sleep.enabled);
+        CHECK(!night.DispatchNightSleepSaveResult(ESP_OK, submit_id + 1).changed);
+        CHECK(night.DispatchNightSleepSaveResult(ESP_FAIL, submit_id).changed);
+        CHECK(!settings.night_sleep.enabled && settings.dialog == Dialog::kNightSleep);
+        event(state, Button::kConfirm, Event::kShortPress);
+        CHECK(night.DispatchNightSleepSaveResult(ESP_OK, submit_id).changed);
+        CHECK(settings.night_sleep.enabled && settings.night_sleep.start_minute == 59 &&
+              settings.dialog == Dialog::kNone);
+        CHECK(night.DispatchNightSleepNotice(1).refresh == RefreshSchedule::kImmediate);
+        CHECK(!night.DispatchNightSleepNotice(1).changed);
+    }
     CHECK(std::all_of(pixels.begin()+27*400,pixels.begin()+28*400,[](auto p){return p==1;}));
     CHECK(std::any_of(drawn.begin(),drawn.end(),[](const auto& r){return r.text=="设备设置 · 已配对"&&r.x==10&&r.y==6;}));
     CHECK(std::any_of(drawn.begin(),drawn.end(),[](const auto& r){return r.text=="WiFi 管理"&&r.x<=40&&r.font->line_height==20;}));
@@ -290,6 +336,37 @@ int main(int argc,char** argv) {
     f.settings.view=wqn::SettingsView::kDev;
     for(size_t i=0;i<wqn::kDevItemCount;++i){f.settings.dev_selected=i;CHECK(RenderSettingsToEpd(f,RefreshSchedule::kSelection)==ESP_OK);}
     CHECK(has_text("睡眠诊断"));save_frame(directory,"dev-menu");f.settings.view=wqn::SettingsView::kRoot;
+#endif
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+    CHECK(has_text("Gray16 Animation Test"));
+    auto lab = f;
+    lab.settings.dialog = Dialog::kGray16Test;
+    CHECK(RenderSettingsToEpd(lab, RefreshSchedule::kCommit) == ESP_OK);
+    CHECK(has_text("Gray16 Animation Test") && has_text("Full Gray16"));
+    CHECK(has_text("Outside 01") && has_text("Outside 02") && has_text("Outside 03"));
+    for (int y = wqn::kGray16TestY; y < wqn::kGray16TestY + wqn::kGray16TestHeight; ++y) {
+        const auto row = pixels.begin() + y * 400 + wqn::kGray16TestX;
+        CHECK(std::all_of(row, row + wqn::kGray16TestWidth, [](auto p) { return p == 0; }));
+    }
+    const auto lab_signature = SettingsSignature(lab);
+    lab.settings.diagnostics.uptime_label = "changed";
+    CHECK(SettingsSignature(lab) == lab_signature);
+    lab.settings.gray16_test_mode = wqn::Gray16TestMode::kLocalSingle;
+    CHECK(SettingsSignature(lab) != lab_signature);
+    lab.settings.gray16_test_mode = wqn::Gray16TestMode::kLocalWhiteReset;
+    CHECK(RenderSettingsToEpd(lab, RefreshSchedule::kCommit) == ESP_OK);
+    CHECK(has_text("Local White Reset") && has_text("OK: Paint, then another OK: Reset white"));
+    wqn::UiState lab_state{};
+    lab_state.settings.view = wqn::SettingsView::kDev;
+    lab_state.settings.dev_selected = wqn::kDevRowGray16Test;
+    event(lab_state, Button::kConfirm, Event::kShortPress);
+    CHECK(lab_state.settings.dialog == Dialog::kGray16Test && gray_test_requests == 0);
+    event(lab_state, Button::kUp, Event::kShortPress);
+    CHECK(lab_state.settings.gray16_test_mode == wqn::Gray16TestMode::kLocalWhiteReset);
+    event(lab_state, Button::kConfirm, Event::kShortPress);
+    CHECK(gray_test_requests == 1 && requested_gray_mode == wqn::Gray16TestMode::kLocalWhiteReset);
+    event(lab_state, Button::kConfirm, Event::kLongPress);
+    CHECK(lab_state.settings.dialog == Dialog::kNone && gray_test_cancels == 2);
 #endif
     const std::array<std::pair<Dialog,const char*>,17> pages={{{Dialog::kWifiManage,"wifi"},{Dialog::kAutoSync,"auto"},{Dialog::kVolume,"volume"},{Dialog::kImageRendering,"image"},{Dialog::kAiFollow,"follow"},{Dialog::kDefaultWordDeck,"deck"},{Dialog::kAbout,"about"},{Dialog::kPairing,"pairing"},{Dialog::kBatterySummary,"battery"},{Dialog::kBattery,"battery-raw"},{Dialog::kStorage,"storage"},{Dialog::kDevInfo,"dev"},{Dialog::kDevSync,"sync"},{Dialog::kDevErrors,"errors"},{Dialog::kSleepDiag,"sleep"},{Dialog::kFactoryReset,"reset"},{Dialog::kPowerOff,"power"}}};
     f.settings.word_deck_options={{"","全部词库"},{"a","高中英语必修第一册"},{"b","大学英语四级核心词汇"},{"c","考研英语高频词汇"},{"d","学术阅读与专业词汇长标题示例词库（完整名称超过一行）"},{"e","日常交流词汇"},{"f","阅读中遇到的生词"}};
@@ -600,5 +677,5 @@ int main(int argc,char** argv) {
     CHECK(SettingsSignature(network_frame)!=signature_before);
     network_frame.settings=s;network_frame.settings.notice.clear();network_frame.settings.dialog=Dialog::kWifiManage;
     RenderSettingsToEpd(network_frame,RefreshSchedule::kConfig);CHECK(has_text("连接主 WiFi")&&has_text("连接备用 WiFi")&&has_text("已连接"));save_frame(directory,"wifi-switch");
-    std::printf("Settings dev=%d: %d checks PASS; production input/ACK/signature/native pixels, host ports only\n",CONFIG_WQN_DEV_MENU_ENABLE,checks);
+    std::printf("Settings dev=%d gray16_test=%d: %d checks PASS; production input/ACK/signature/native pixels, host ports only\n",CONFIG_WQN_DEV_MENU_ENABLE,CONFIG_WQN_GRAY16_TEST_ENABLE,checks);
 }

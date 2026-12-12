@@ -20,8 +20,27 @@ endif()
 # a proper e-paper note.
 list(APPEND SDKCONFIG_DEFAULTS "sdkconfig.defaults" "sdkconfig.ai-local.defaults")
 
+set(WQN_WORD_LANGUAGE "" CACHE STRING "Vocabulary firmware edition: en or ja")
+set_property(CACHE WQN_WORD_LANGUAGE PROPERTY STRINGS "" en ja)
+if(NOT WQN_WORD_LANGUAGE STREQUAL "")
+    if(NOT WQN_WORD_LANGUAGE MATCHES "^(en|ja)$")
+        message(FATAL_ERROR "WQN_WORD_LANGUAGE must be en or ja")
+    endif()
+    if(NOT DEFINED SDKCONFIG)
+        set(SDKCONFIG "${CMAKE_CURRENT_BINARY_DIR}/sdkconfig")
+    endif()
+    if(WQN_WORD_LANGUAGE STREQUAL "ja")
+        list(APPEND SDKCONFIG_DEFAULTS "sdkconfig.word-ja.defaults")
+    endif()
+endif()
+
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(wqn-zectrix-note4)
+
+if((WQN_WORD_LANGUAGE STREQUAL "ja" AND NOT CONFIG_WQN_WORD_LANGUAGE_JAPANESE) OR
+   (WQN_WORD_LANGUAGE STREQUAL "en" AND NOT CONFIG_WQN_WORD_LANGUAGE_ENGLISH))
+    message(FATAL_ERROR "Resolved sdkconfig does not match WQN_WORD_LANGUAGE. Use a build directory for this edition.")
+endif()
 
 # Opt in to a product contract after Kconfig has resolved all overrides. Custom
 # diagnostic/feature-off builds do not silently inherit the ai-local contract.

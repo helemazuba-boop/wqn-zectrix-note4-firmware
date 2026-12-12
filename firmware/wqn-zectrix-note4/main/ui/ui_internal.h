@@ -75,6 +75,10 @@ TickType_t TicksUntil(TickType_t now, TickType_t due);
 RefreshSchedule StrongerSchedule(RefreshSchedule a, RefreshSchedule b);
 DisplayRecoveryStatus CopyDisplayRecoveryStatus();
 bool RequestDisplayRecovery(int64_t input_at_ms);
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+void RequestGray16Test(wqn::Gray16TestMode mode);
+void CancelGray16Test();
+#endif
 
 // ---- Shared types -----------------------------------------------------------
 
@@ -131,7 +135,6 @@ struct BatteryReading {
 };
 
 bool ReadBatteryStatus(BatteryReading* reading);
-std::string BatteryLabel(const BatteryReading& reading);
 void CheckLowBatteryProtection(const BatteryReading* reading);
 void CheckBatteryProtection();
 
@@ -581,13 +584,16 @@ bool LoadUiState(
 void RetainTimeAppState(const wqn::TimeAppState& state);
 bool RestoreRetainedTimeApp(wqn::TimeAppState* state);
 bool HasRetainedTimeApp();
+void ReadStatusBar(wqn::UiState* state, bool sample_battery);
 void BuildHomeSummary(wqn::UiState* state);
 void UpdateHomeAiSummary(wqn::UiState* state, int64_t now_ms);
 
 bool SameTimeAppState(const wqn::TimeAppState& a, const wqn::TimeAppState& b);
 bool TimeAppStructureChanged(const wqn::TimeAppState& before, const wqn::TimeAppState& after);
+bool ScreenShowsStatusBar(const wqn::UiState& state);
 bool ScreenUsesClockMinute(const wqn::UiState& state);
 
+RefreshSchedule FinishWordNavigationAfterSave(wqn::UiState* state, esp_err_t result);
 RefreshSchedule ApplyButtonEvent(
     const wqn::ButtonEvent& event,
     int64_t event_time_ms,
@@ -600,6 +606,11 @@ void OpenSettingsDialog(wqn::UiState* state, wqn::SettingsDialog dialog);
 // Read/written only by the EPD owner, never retained across sleep.
 extern bool g_last_rendered_navigation_visible;
 esp_err_t DrawNavigationOverlay(const wqn::UiFrame& frame);
+#if CONFIG_WQN_INK_MOTION_ENABLE
+esp_err_t RefreshNavigationIcon(uint8_t selected, bool moving, bool (*may_continue)());
+bool ConsumeInkMotionRepaint();
+#endif
+esp_err_t DrawNightSleepNotice(const wqn::UiFrame& frame);
 esp_err_t RefreshNavigationGrayImage(const wqn::UiFrame& frame, const uint8_t* gray4, size_t size);
 esp_err_t RenderFrameToEpd(const wqn::UiFrame& frame, RefreshSchedule schedule);
 wqn::display::DisplaySubmission RequestEpdUiRefresh(
@@ -672,6 +683,8 @@ int DrawWifiStatusIcon(int right_edge, int y, const wqn::HomeSummary& home);
 int DrawBatteryStatusIcon(int right_edge, int y, const wqn::HomeSummary& home);
 // Draw [wifi][battery] status icons right-aligned at right_edge.
 // Returns the x just left of the cluster (for drawing time/other text before it).
+const char* BatteryIconGlyph(const wqn::HomeSummary& home);
+const char* WifiIconGlyph(const wqn::HomeSummary& home);
 int DrawStatusBarIcons(int right_edge, int y, const wqn::HomeSummary& home);
 
 // ---- Home page --------------------------------------------------------------

@@ -19,6 +19,11 @@
 #include "error_recorder.h"
 #include "runtime/sleep_coordinator.h"
 
+#if CONFIG_WQN_INK_MOTION_ENABLE
+#include "button_input.h"
+#include "navigation_motion.h"
+#endif
+
 namespace device_ui_internal {
 
 constexpr char kTag[] = "wqn_ui";
@@ -170,6 +175,193 @@ using wqn::display::DisplayStatus;
 using wqn::display::WaveformRequirement;
 
 DisplayRecoveryPolicy g_display_recovery;
+
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+struct Gray16TestRequest {
+    uint32_t run_id = 0;
+    DisplayRevision base_revision = wqn::display::kInvalidDisplayRevision;
+    wqn::Gray16TestMode mode = wqn::Gray16TestMode::kFullFive;
+    int64_t deadline_us = 0;
+    int64_t cancelled_at_us = -1;
+};
+
+constexpr int64_t kGray16TestBudgetUs = 30 * 1000 * 1000;
+// Protected by g_refresh_mutex. The slot remains occupied until the owner
+// finishes, so repeated Confirm presses never accumulate more work.
+Gray16TestRequest g_gray16_test_request;
+uint32_t g_gray16_test_run_id = 0;
+bool g_gray16_test_base_presented = false;
+wqn::Gray16TestMode g_gray16_test_base_mode = wqn::Gray16TestMode::kFullFive;
+
+struct Gray16TestRecoveryTrace {
+    uint32_t run_id = 0;
+    int64_t cancelled_at_us = -1;
+};
+Gray16TestRecoveryTrace g_gray16_test_recovery;
+
+struct Gray16WhiteResetSeries {
+    uint32_t id = 0;
+    DisplayRevision base_revision = wqn::display::kInvalidDisplayRevision;
+    wqn::Gray16TestStep step = wqn::Gray16TestStep::kBaselineAndPaint;
+    unsigned cycle = 1;
+    int64_t deadline_us = 0;
+};
+constexpr int64_t kGray16WhiteResetSeriesBudgetUs = 60 * 1000 * 1000;
+constexpr unsigned kGray16WhiteResetCycles = 3;
+
+// A continuation is valid only while the owner retains the same optical card.
+Gray16WhiteResetSeries g_gray16_white_reset_series;
+
+bool Gray16TestBaseCurrentLocked(const Gray16TestRequest& request)
+{
+    return request.cancelled_at_us < 0 && g_gray16_test_base_presented &&
+           request.base_revision == g_last_presented_revision &&
+           !g_refresh_pending && !g_refresh_busy && !g_secondary.pending;
+}
+
+const char* Gray16TestStopReasonLocked(const Gray16TestRequest& request)
+{
+    if (request.cancelled_at_us >= 0) return "user-cancel";
+    if (g_refresh_pending || g_refresh_busy || g_secondary.pending) return "ui-frame";
+    if (!Gray16TestBaseCurrentLocked(request)) return "base-changed";
+    if (esp_timer_get_time() >= request.deadline_us) return "deadline";
+    return nullptr;
+}
+
+bool Gray16TestMayContinue()
+{
+    xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+    const bool current = Gray16TestStopReasonLocked(g_gray16_test_request) == nullptr;
+    xSemaphoreGive(g_refresh_mutex);
+    return current;
+}
+
+void LogGray16TestRestore(DisplayRevision revision, const char* path, int64_t start_us,
+                          esp_err_t result, bool rendered)
+{
+    const bool mono_sync = wqn::IsEpdFramebufferSynchronized();
+    const bool restored = result == ESP_OK && rendered && mono_sync;
+    xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+    const auto recovery = g_gray16_test_recovery;
+    if (restored) g_gray16_test_recovery = {};
+    xSemaphoreGive(g_refresh_mutex);
+    if (recovery.run_id == 0) return;
+
+    const int64_t now_us = esp_timer_get_time();
+    const int64_t cancel_to_frame_ms = recovery.cancelled_at_us >= 0
+        ? (now_us - recovery.cancelled_at_us) / 1000 : -1;
+    ESP_LOGI(kTag, "gray16_test run=%lu event=normal-frame path=%s revision=%llu rendered=%d mono_sync=%d restored=%d frame_ms=%lld cancel_to_frame_ms=%lld result=%s",
+             static_cast<unsigned long>(recovery.run_id), path,
+             static_cast<unsigned long long>(revision), rendered, mono_sync, restored,
+             static_cast<long long>((now_us - start_us) / 1000),
+             static_cast<long long>(cancel_to_frame_ms), esp_err_to_name(result));
+}
+
+bool Gray16TestPending()
+{
+    xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+    const bool pending = g_gray16_test_request.run_id != 0;
+    xSemaphoreGive(g_refresh_mutex);
+    return pending;
+}
+
+bool RunPendingGray16Test(bool sleep_prepared, std::string* displayed_signature)
+{
+    xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+    const auto request = g_gray16_test_request;
+    const char* reason = sleep_prepared ? "sleep-prepared" : Gray16TestStopReasonLocked(request);
+    const bool admitted = request.run_id != 0 && reason == nullptr;
+    Gray16WhiteResetSeries series;
+    if (admitted && wqn::IsGray16WhiteResetMode(request.mode)) {
+        const int64_t now_us = esp_timer_get_time();
+        const auto& pending = g_gray16_white_reset_series;
+        if (pending.id != 0 && pending.base_revision == request.base_revision &&
+            now_us < pending.deadline_us) {
+            series = pending;
+        } else {
+            series = {request.run_id, request.base_revision, wqn::Gray16TestStep::kBaselineAndPaint,
+                      1, now_us + kGray16WhiteResetSeriesBudgetUs};
+        }
+        g_gray16_test_request.deadline_us = std::min(request.deadline_us, series.deadline_us);
+    }
+    xSemaphoreGive(g_refresh_mutex);
+    if (request.run_id == 0) return false;
+
+    esp_err_t result = ESP_ERR_NOT_FINISHED;
+    if (admitted) {
+        auto lease = wqn::runtime::SleepLease::TryAcquire(
+            wqn::runtime::SleepBlocker::kDisplay, "gray16-test", __FILE__, __LINE__);
+        if (!lease) reason = "sleep-lease";
+        if (lease && Gray16TestMayContinue()) {
+            xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+            g_gray16_test_recovery = {request.run_id, g_gray16_test_request.cancelled_at_us};
+            xSemaphoreGive(g_refresh_mutex);
+#if CONFIG_ESP_TASK_WDT_EN
+            const bool wdt_subscribed = esp_task_wdt_add(xTaskGetCurrentTaskHandle()) == ESP_OK;
+#endif
+            // The driver leaves the base pixels in RAM, but the physical
+            // image and its mono mirror no longer match after an experiment.
+            displayed_signature->clear();
+            wqn::NoteEpdActivity();
+            if (series.id != 0) {
+                ESP_LOGI(kTag, "gray16_test run=%lu series=%lu cycle=%u step=%s",
+                         static_cast<unsigned long>(request.run_id),
+                         static_cast<unsigned long>(series.id), series.cycle,
+                         wqn::Gray16TestStepName(series.step));
+            }
+            result = wqn::RunGray16Test(request.mode, request.run_id, Gray16TestMayContinue, series.step);
+            xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+            const bool restore = result != ESP_OK && Gray16TestBaseCurrentLocked(g_gray16_test_request);
+            xSemaphoreGive(g_refresh_mutex);
+            if (restore) {
+                const int64_t start_us = esp_timer_get_time();
+                const esp_err_t recovery = wqn::RefreshEpdFull(false, true);
+                LogGray16TestRestore(request.base_revision, "fault-recovery", start_us, recovery, true);
+                if (recovery != ESP_OK) {
+                    xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+                    g_gray16_test_base_presented = false;
+                    g_display_recovery.Failed(esp_timer_get_time() / 1000);
+                    xSemaphoreGive(g_refresh_mutex);
+                }
+            }
+#if CONFIG_ESP_TASK_WDT_EN
+            if (wdt_subscribed) esp_task_wdt_delete(xTaskGetCurrentTaskHandle());
+#endif
+            wqn::NoteEpdActivity();
+        }
+    }
+    xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+    if (!reason) reason = Gray16TestStopReasonLocked(g_gray16_test_request);
+    g_gray16_test_request = {};
+    g_gray16_white_reset_series = {};
+    if (result == ESP_OK && !reason && series.id != 0) {
+        if (series.step != wqn::Gray16TestStep::kResetWhite) {
+            g_gray16_white_reset_series = series;
+            g_gray16_white_reset_series.step = wqn::Gray16TestStep::kResetWhite;
+        } else if (request.mode == wqn::Gray16TestMode::kLocalWhiteReset &&
+                   series.cycle < kGray16WhiteResetCycles) {
+            g_gray16_white_reset_series = series;
+            g_gray16_white_reset_series.step = wqn::Gray16TestStep::kPaint;
+            ++g_gray16_white_reset_series.cycle;
+        }
+    }
+    const auto continuation = g_gray16_white_reset_series;
+    xSemaphoreGive(g_refresh_mutex);
+    if (series.id != 0) {
+        ESP_LOGI(kTag, "gray16_test run=%lu series=%lu next=%s next_cycle=%u",
+                 static_cast<unsigned long>(request.run_id),
+                 static_cast<unsigned long>(series.id),
+                 continuation.id != 0 ? wqn::Gray16TestStepName(continuation.step) : "new-baseline",
+                 continuation.cycle);
+    }
+    if (!reason) reason = result == ESP_OK ? "completed" : "driver-error";
+    ESP_LOGI(kTag, "gray16_test run=%lu base_revision=%llu terminal=%s reason=%s",
+             static_cast<unsigned long>(request.run_id),
+             static_cast<unsigned long long>(request.base_revision), esp_err_to_name(result), reason);
+    return true;
+}
+
+#endif  // CONFIG_WQN_GRAY16_TEST_ENABLE
 
 void MaybeReleaseDisplayLeaseLocked()
 {
@@ -326,6 +518,41 @@ RefreshSchedule EffectiveSchedule(RefreshSchedule latest_schedule, const Display
 
 }  // namespace
 
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+void RequestGray16Test(wqn::Gray16TestMode mode)
+{
+    xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+    const bool ready = g_gray16_test_request.run_id == 0 &&
+                       g_gray16_test_base_mode == mode &&
+                       Gray16TestBaseCurrentLocked({0, g_last_presented_revision});
+    if (ready) {
+        if (++g_gray16_test_run_id == 0) ++g_gray16_test_run_id;
+        g_gray16_test_request = {g_gray16_test_run_id, g_last_presented_revision,
+                                 mode, esp_timer_get_time() + kGray16TestBudgetUs};
+    }
+    xSemaphoreGive(g_refresh_mutex);
+    if (ready) {
+        xTaskNotifyGive(g_refresh_task);
+    } else {
+        ESP_LOGI(kTag, "gray16_test request ignored: wait for the test card or the active run");
+    }
+}
+
+void CancelGray16Test()
+{
+    xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+    g_gray16_white_reset_series = {};
+    const int64_t now_us = esp_timer_get_time();
+    if (g_gray16_test_request.run_id != 0 && g_gray16_test_request.cancelled_at_us < 0) {
+        g_gray16_test_request.cancelled_at_us = now_us;
+    }
+    if (g_gray16_test_recovery.run_id != 0 && g_gray16_test_recovery.cancelled_at_us < 0) {
+        g_gray16_test_recovery.cancelled_at_us = now_us;
+    }
+    xSemaphoreGive(g_refresh_mutex);
+}
+#endif  // CONFIG_WQN_GRAY16_TEST_ENABLE
+
 // ---- Frame signature (used to dedup) ---------------------------------------
 
 std::string FrameSignature(const wqn::UiFrame& frame)
@@ -353,14 +580,23 @@ std::string FrameSignature(const wqn::UiFrame& frame)
             break;
     }
     std::string signature = std::to_string(static_cast<int>(frame.screen));
+    if (frame.night_sleep_notice != 0)
+        signature.append("|night-sleep=").append(std::to_string(frame.night_sleep_notice));
     signature.append(frame.navigation.visible ? "|nav:1/" : "|nav:0/");
-    if (frame.navigation.visible) signature.append(std::to_string(frame.navigation.selected));
+    if (frame.navigation.visible) {
+        signature.append(std::to_string(frame.navigation.selected));
+#if CONFIG_WQN_INK_MOTION_ENABLE
+        // Even when rapid steps wrap to the same tile, arm from the final
+        // focus's own presented revision (no SPI if its pixels are unchanged).
+        signature.append("/").append(std::to_string(frame.navigation.motion_focus_seq));
+#endif
+    }
     const bool time_config_mode = frame.screen == wqn::UiScreen::kTime && frame.time_app.config_mode;
     if (frame.screen == wqn::UiScreen::kHome) {
         signature.append("|home:");
-        signature.append(frame.home.wifi_label);
+        signature.append(WifiIconGlyph(frame.home));
         signature.push_back('/');
-        signature.append(frame.home.battery_label);
+        signature.append(BatteryIconGlyph(frame.home));
         signature.push_back('/');
         signature.append(frame.home.primary_time_line);
         signature.push_back('/');
@@ -435,7 +671,9 @@ std::string FrameSignature(const wqn::UiFrame& frame)
         signature.push_back('/');
         signature.append(time_app.task_name);
         signature.push_back('/');
-        if (!time_config_mode && time_app.tile == wqn::TimeTile::kClock) {
+        signature.append(WifiIconGlyph(frame.home)).append(BatteryIconGlyph(frame.home));
+        if (time_app.tile == wqn::TimeTile::kClock || time_config_mode ||
+            !wqn::TimeAppHasActiveTimer(time_app)) {
             signature.append(CurrentClockLabel());
         }
     }
@@ -464,12 +702,7 @@ std::string FrameSignature(const wqn::UiFrame& frame)
             signature.append(option.label);
         }
         signature.append(std::to_string(frame.agent_option.focused));
-        // [sig-fix] Do NOT include frame.home.battery_label here: it changes
-        // every minute when BuildHomeSummary refreshes the ADC reading, which
-        // would trigger a signature change → refresh → full refresh (dirty
-        // rect >85% on AI page) every minute. The AI page status bar is drawn
-        // by DrawStatusBar which reads home.battery_label directly; it doesn't
-        // need to be in the dedup signature.
+        signature.append(WifiIconGlyph(frame.home));
         signature.push_back('/');
         signature.append(std::to_string(static_cast<int>(frame.ai.status)));
         signature.push_back('/');
@@ -636,8 +869,7 @@ std::string FrameSignature(const wqn::UiFrame& frame)
         text(frame.todo.status_message);
         text(frame.todo.completion_task_id); text(frame.todo.completion_title);
         text(CurrentClockLabel()); text(CurrentDateLabel());
-        number(frame.home.wifi_connected); number(frame.home.wifi_rssi);
-        number(frame.home.battery_percent); number(frame.home.charging); number(frame.home.full);
+        signature.append(WifiIconGlyph(frame.home)).append(BatteryIconGlyph(frame.home));
         for (const auto& item : frame.todo.todos) {
             text(item.id); text(item.title); text(item.status);
             text(item.due_at); text(item.subject_name); text(item.completed_at);
@@ -690,11 +922,7 @@ std::string FrameSignature(const wqn::UiFrame& frame)
         text(frame.word_app.scope_title);
         text(frame.word_app.mode_label);
         text(frame.word_app.feedback);
-        number(frame.home.wifi_connected);
-        number(frame.home.wifi_rssi);
-        number(frame.home.battery_percent);
-        number(frame.home.charging);
-        number(frame.home.full);
+        signature.append(WifiIconGlyph(frame.home)).append(BatteryIconGlyph(frame.home));
     }
     if (frame.screen == wqn::UiScreen::kNote) {
         // The note page renders entirely from frame.note_app (RenderNote adds no
@@ -704,6 +932,17 @@ std::string FrameSignature(const wqn::UiFrame& frame)
         // hashing the full 16 KB body each frame.
         const wqn::NoteAppSnapshot& note = frame.note_app;
         signature.append("|note:");
+        const auto& problem_image = frame.problem_app;
+        const bool fullscreen_image = problem_image.active
+            ? problem_image.mode == wqn::ProblemAppMode::kProblemView && problem_image.image_ready &&
+                (problem_image.face == wqn::ProblemFace::kProblemImage ||
+                 problem_image.face == wqn::ProblemFace::kSolutionImage)
+            : note.mode == wqn::NoteAppMode::kNoteImageView && !note.note_image_error &&
+                note.note_image_wqni;
+        if (!fullscreen_image && !frame.navigation.visible && frame.night_sleep_notice == 0) {
+            signature.append(CurrentClockLabel());
+            signature.append(WifiIconGlyph(frame.home)).append(BatteryIconGlyph(frame.home));
+        }
         signature.append(std::to_string(static_cast<int>(note.mode)));
         signature.push_back('/');
         signature.append(std::to_string(note.notebook_selected));
@@ -864,6 +1103,13 @@ std::string FrameSignature(const wqn::UiFrame& frame)
         const auto& s = frame.settings;
         const auto& d = s.diagnostics;
         signature.append("|settings:");
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+        if (s.dialog == wqn::SettingsDialog::kGray16Test) {
+            signature.append("gray16-test|");
+            signature.append(std::to_string(static_cast<unsigned>(s.gray16_test_mode)));
+            return signature;
+        }
+#endif
         // Length-prefix every text field so SSIDs, titles and errors containing
         // separators cannot collide with a different visible field sequence.
         const auto text = [&signature](const std::string& value) {
@@ -879,15 +1125,16 @@ std::string FrameSignature(const wqn::UiFrame& frame)
             signature.append("about-gray16|");
             text(d.firmware_version.empty() ? WQN_FIRMWARE_VERSION : d.firmware_version);
             text(d.idf_target); text(d.idf_version);
-            number(!frame.home.wifi_connected ? 0 : frame.home.wifi_rssi >= -55 ? 3 :
-                frame.home.wifi_rssi >= -70 ? 2 : 1);
-            number(frame.home.charging ? 5 : frame.home.full || frame.home.battery_percent >= 80 ? 4 :
-                frame.home.battery_percent >= 60 ? 3 : frame.home.battery_percent >= 40 ? 2 :
-                frame.home.battery_percent >= 20 ? 1 : 0);
+            signature.append(WifiIconGlyph(frame.home)).append(BatteryIconGlyph(frame.home));
             return signature;
         }
         number(s.selected); number(static_cast<int>(s.view)); number(s.dev_selected); number(static_cast<int>(s.dialog));
         number(s.auto_sync_selected); number(s.auto_sync_interval_min);
+        number(wqn::EncodeNightSleepSettings(s.night_sleep));
+        if (s.dialog == wqn::SettingsDialog::kNightSleep) {
+            number(wqn::EncodeNightSleepSettings(s.night_sleep_draft));
+            number(s.night_sleep_selected); number(s.night_sleep_time_field);
+        }
         number(s.volume_selected); number(s.volume_percent);
         number(s.image_render_selected); number(static_cast<int>(s.image_render_mode));
         number(s.ai_follow_selected); number(s.auto_follow); number(s.wifi_action_selected);
@@ -905,8 +1152,7 @@ std::string FrameSignature(const wqn::UiFrame& frame)
         text(s.sync_status); text(s.notice); text(s.wifi_primary_ssid); text(s.wifi_backup_ssid);
         text(s.wifi_active_ssid); number(s.wifi_online); number(s.wifi_switch_op_id);
         number(frame.paired); text(frame.claim_code); number(static_cast<int>(frame.provisioning_phase));
-        number(frame.home.wifi_connected); number(frame.home.wifi_rssi);
-        number(frame.home.battery_percent); number(frame.home.charging); number(frame.home.full);
+        signature.append(WifiIconGlyph(frame.home)).append(BatteryIconGlyph(frame.home));
         number(d.battery_valid); number(d.flash_valid); number(d.nvs_valid); number(d.psram_valid);
         number(d.adc_raw); number(d.adc_mv); number(d.battery_mv); number(d.battery_percent);
         number(d.charging); number(d.full); number(d.external_power_present); number(d.flash_size);
@@ -1172,21 +1418,110 @@ void RunIdleMaintenanceIfStillValid(uint32_t armed_generation)
 #endif
 }
 
+#if CONFIG_WQN_INK_MOTION_ENABLE
+// Full-frame navigation differentials do not use the local-window cooldown.
+constexpr int64_t kInkMotionDebounceMs = 420;
+constexpr int64_t kInkMotionRestoreRetryMs = 50;
+uint32_t g_ink_motion_input_seq = 0;  // EPD owner only.
+std::atomic<bool> g_ink_motion_repaint{false};
+
+bool ConsumeInkMotionRepaint()
+{
+    return g_ink_motion_repaint.exchange(false, std::memory_order_acq_rel);
+}
+
+bool InkMotionMayContinue()
+{
+    if (!wqn::ButtonInputIdleForMotion(g_ink_motion_input_seq) ||
+        wqn::runtime::IsSleepQuiescing() ||
+        xSemaphoreTake(g_refresh_mutex, 0) != pdTRUE) {
+        return false;
+    }
+    const auto recovery = g_display_recovery.status();
+    const bool idle = !g_refresh_pending && !g_refresh_busy && !g_secondary.pending &&
+        !recovery.RequiresFull();
+    xSemaphoreGive(g_refresh_mutex);
+    return idle;
+}
+
+void RunInkMotionIfDue(NavigationMotion* motion, std::string* displayed_signature, int64_t now_ms)
+{
+    if (!motion->Due(now_ms)) return;
+
+    const bool moving = motion->phase == NavigationMotionPhase::kWaiting;
+    g_ink_motion_input_seq = moving ? motion->focus_seq : 0;
+    auto lease = wqn::runtime::SleepLease::TryAcquire(
+        wqn::runtime::SleepBlocker::kDisplay, "navigation-icon", __FILE__, __LINE__);
+    if (!lease || !InkMotionMayContinue()) {
+        if (moving) {
+            ESP_LOGI(kTag, "ink motion: skipped focus=%lu input or display busy",
+                     static_cast<unsigned long>(motion->focus_seq));
+            motion->Cancel();
+        } else {
+            motion->due_ms = now_ms + kInkMotionRestoreRetryMs;
+        }
+        return;
+    }
+
+#if CONFIG_ESP_TASK_WDT_EN
+    const bool wdt_subscribed = esp_task_wdt_add(xTaskGetCurrentTaskHandle()) == ESP_OK;
+#endif
+    const auto ret = RefreshNavigationIcon(motion->selected, moving, InkMotionMayContinue);
+#if CONFIG_ESP_TASK_WDT_EN
+    if (wdt_subscribed) esp_task_wdt_delete(xTaskGetCurrentTaskHandle());
+#endif
+    ESP_LOGI(kTag, "ink motion: phase=%s focus=%lu result=%s elapsed_ms=%lld",
+             moving ? "motion" : "rest", static_cast<unsigned long>(motion->focus_seq),
+             esp_err_to_name(ret),
+             static_cast<long long>(esp_timer_get_time() / 1000 - now_ms));
+    if (ret == ESP_OK && moving) {
+        motion->Shown();
+        return;
+    }
+    if (ret == ESP_ERR_NOT_FINISHED && !moving) {
+        motion->due_ms = esp_timer_get_time() / 1000 + kInkMotionRestoreRetryMs;
+        return;
+    }
+    motion->Cancel();
+    if (ret != ESP_OK && ret != ESP_ERR_NOT_FINISHED) {
+        // An attempted waveform can leave the panel unknown. The next
+        // foreground refresh rebuilds the baseline under the usual policy.
+        motion->panel_fault = true;
+        displayed_signature->clear();
+        xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+        const bool repaint_needed = !g_refresh_pending && !g_secondary.pending;
+        if (repaint_needed) g_ink_motion_repaint.store(true, std::memory_order_release);
+        xSemaphoreGive(g_refresh_mutex);
+        if (repaint_needed) NotifyUiTask();
+    }
+}
+#endif
+
 // Owner-local state: no cross-task publication or additional timer/task.
 struct EpdIdleSchedule {
     int64_t retry_not_before_ms = 0;
     uint32_t retry_generation = 0;
     bool sleep_prepared = false;
+#if CONFIG_WQN_INK_MOTION_ENABLE
+    NavigationMotion motion;
+    std::string* displayed_signature = nullptr;
+#endif
 };
 
 TickType_t EpdIdleWaitTicks(const EpdIdleSchedule& idle)
 {
     if (idle.sleep_prepared) return portMAX_DELAY;
     int64_t delay_ms = wqn::EpdIdleMaintenanceDelayMs();
-    if (delay_ms < 0) return portMAX_DELAY;
-    if (idle.retry_generation == wqn::GetEpdActivityGeneration()) {
+    if (delay_ms >= 0 && idle.retry_generation == wqn::GetEpdActivityGeneration()) {
         delay_ms = std::max(delay_ms, idle.retry_not_before_ms - esp_timer_get_time() / 1000);
     }
+#if CONFIG_WQN_INK_MOTION_ENABLE
+    if (idle.motion.phase != NavigationMotionPhase::kIdle) {
+        const auto motion_ms = std::max<int64_t>(0, idle.motion.due_ms - esp_timer_get_time() / 1000);
+        delay_ms = delay_ms < 0 ? motion_ms : std::min(delay_ms, motion_ms);
+    }
+#endif
+    if (delay_ms < 0) return portMAX_DELAY;
     // Round up and reserve portMAX_DELAY for a truly indefinite wait. A due
     // deadline which could not execute must never become a zero-tick spin.
     const uint64_t ticks = (static_cast<uint64_t>(std::max<int64_t>(1, delay_ms)) *
@@ -1208,6 +1543,10 @@ void WaitForEpdFrameOrIdleMaintenance(EpdIdleSchedule* idle)
         }
         xSemaphoreGive(g_refresh_mutex);
         if (pending) {
+#if CONFIG_WQN_INK_MOTION_ENABLE
+            if (idle->motion.phase == NavigationMotionPhase::kWaiting &&
+                idle->motion.Due(esp_timer_get_time() / 1000)) idle->motion.Cancel();
+#endif
             // A fresh accepted frame owns wake/re-init after sleep prep, even
             // when the eventual render can be deduplicated.
             idle->sleep_prepared = false;
@@ -1221,12 +1560,34 @@ void WaitForEpdFrameOrIdleMaintenance(EpdIdleSchedule* idle)
         // the bounded retry alive rather than park a still-powered panel.
         bool prepared = false;
         if (wqn::ServiceDisplaySleepPrepCommand(&prepared)) {
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+            if (prepared) {
+                xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
+                g_gray16_white_reset_series = {};
+                xSemaphoreGive(g_refresh_mutex);
+            }
+#endif
             idle->sleep_prepared = prepared;
+#if CONFIG_WQN_INK_MOTION_ENABLE
+            if (prepared) {
+                if (idle->motion.phase == NavigationMotionPhase::kVisible) {
+                    idle->displayed_signature->clear();
+                }
+                idle->motion.Cancel();
+            }
+#endif
             idle->retry_generation = wqn::GetEpdActivityGeneration();
             idle->retry_not_before_ms = esp_timer_get_time() / 1000 + kMaintenanceRetryMs;
         } else if (!idle->sleep_prepared) {
             const uint32_t generation = wqn::GetEpdActivityGeneration();
             const int64_t now_ms = esp_timer_get_time() / 1000;
+#if CONFIG_WQN_INK_MOTION_ENABLE
+            if (idle->motion.Due(now_ms)) {
+                RunInkMotionIfDue(&idle->motion, idle->displayed_signature, now_ms);
+                // Re-check for foreground work submitted during the attempt.
+                continue;
+            }
+#endif
             if (wqn::EpdIdleMaintenanceDelayMs() == 0 &&
                 (generation != idle->retry_generation || now_ms >= idle->retry_not_before_ms)) {
                 RunIdleMaintenanceIfStillValid(generation);
@@ -1234,6 +1595,9 @@ void WaitForEpdFrameOrIdleMaintenance(EpdIdleSchedule* idle)
                 idle->retry_not_before_ms = esp_timer_get_time() / 1000 + kMaintenanceRetryMs;
             }
         }
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+        if (Gray16TestPending()) return;
+#endif
         ulTaskNotifyTake(pdTRUE, EpdIdleWaitTicks(*idle));
     }
 }
@@ -1264,8 +1628,14 @@ void EpdRefreshTask(void*)
 
     std::string displayed_signature;
     EpdIdleSchedule idle_schedule;
+#if CONFIG_WQN_INK_MOTION_ENABLE
+    idle_schedule.displayed_signature = &displayed_signature;
+#endif
     while (true) {
         WaitForEpdFrameOrIdleMaintenance(&idle_schedule);
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+        if (RunPendingGray16Test(idle_schedule.sleep_prepared, &displayed_signature)) continue;
+#endif
 
         // Critical section: copy only the signature (24 bytes SSO); the frame is const-reffed
         // outside the lock (because g_consumer_index.store is inside the lock, the frame is
@@ -1284,6 +1654,9 @@ void EpdRefreshTask(void*)
         schedule = g_refresh_schedule;
         local_sig = g_pending_signatures[consume_idx];
         local_intent = g_pending_intents[consume_idx];
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+        g_gray16_white_reset_series = {};
+#endif
         g_refresh_pending = false;
         g_refresh_schedule = RefreshSchedule::kNone;
         g_refresh_due_tick = 0;
@@ -1293,6 +1666,9 @@ void EpdRefreshTask(void*)
         // const-ref outside the lock (producer can only write secondary; promotion only touches the opposite slot)
         const wqn::UiFrame& frame = g_pending_frames[consume_idx];
 
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+        const int64_t frame_started_us = esp_timer_get_time();
+#endif
         esp_err_t render_result = ESP_OK;
         xSemaphoreTake(g_refresh_mutex, portMAX_DELAY);
         const bool recovering = g_display_recovery.status().RequiresFull();
@@ -1304,6 +1680,9 @@ void EpdRefreshTask(void*)
             schedule = RefreshSchedule::kCommit;
         }
         const bool can_deduplicate =
+#if CONFIG_WQN_INK_MOTION_ENABLE
+            idle_schedule.motion.phase != NavigationMotionPhase::kVisible &&
+#endif
             local_sig == displayed_signature &&
             local_intent.waveform != wqn::display::WaveformRequirement::kFull;
         if (!permitted) {
@@ -1348,6 +1727,22 @@ void EpdRefreshTask(void*)
                 static_cast<unsigned long long>(local_intent.revision));
         }
 
+#if CONFIG_WQN_INK_MOTION_ENABLE
+        if (render_result == ESP_OK) {
+            const bool eligible = frame.navigation.visible && frame.night_sleep_notice == 0 &&
+                wqn::IsEpdFramebufferSynchronized();
+            idle_schedule.motion.Presented(
+                eligible ? frame.navigation.motion_focus_seq : 0, frame.navigation.selected,
+                (esp_timer_get_time() + 999) / 1000, kInkMotionDebounceMs);
+        } else {
+            if (idle_schedule.motion.phase == NavigationMotionPhase::kVisible) displayed_signature.clear();
+            idle_schedule.motion.Cancel();
+        }
+#endif
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+        LogGray16TestRestore(local_intent.revision, "ui", frame_started_us,
+                             render_result, permitted && !can_deduplicate);
+#endif
         wqn::display::DisplayResult terminal_result;
         terminal_result.revision = local_intent.revision;
         terminal_result.error = render_result;
@@ -1357,6 +1752,12 @@ void EpdRefreshTask(void*)
             else g_display_recovery.Failed(esp_timer_get_time() / 1000);
         }
         const auto recovery_status = g_display_recovery.status();
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+        g_gray16_test_base_presented = render_result == ESP_OK &&
+            frame.screen == wqn::UiScreen::kSettings && !frame.navigation.visible &&
+            frame.settings.dialog == wqn::SettingsDialog::kGray16Test;
+        if (g_gray16_test_base_presented) g_gray16_test_base_mode = frame.settings.gray16_test_mode;
+#endif
         if (render_result == ESP_OK) {
             g_last_presented_revision = local_intent.revision;
             terminal_result.status = wqn::display::DisplayStatus::kPresented;

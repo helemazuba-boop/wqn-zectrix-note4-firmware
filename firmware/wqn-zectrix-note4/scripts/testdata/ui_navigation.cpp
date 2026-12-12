@@ -9,9 +9,11 @@
 #include <vector>
 
 #include "ui/navigation_model.h"
+#include "ui/navigation_motion.h"
 #include "ui/assets/navigation_icons.h"
 
 #define CONFIG_WQN_AI_ENABLE 1
+#define CONFIG_WQN_INK_MOTION_ENABLE 1
 using esp_err_t = int;
 constexpr int ESP_OK = 0, ESP_ERR_INVALID_ARG = 1, ESP_ERR_NO_MEM = 2;
 constexpr int MALLOC_CAP_SPIRAM = 1, MALLOC_CAP_8BIT = 2;
@@ -88,6 +90,7 @@ struct UiState {
     struct { bool flash_ptt_started = false, agent_ptt_started = false, std_ptt_started = false; int last_ai_confirm_tap_ms = 0; } gestures;
 };
 struct UiFrame {
+    uint32_t night_sleep_notice = 0;
     UiScreen screen = UiScreen::kHome;
     NavigationState navigation;
     bool prefer_full_refresh = false;
@@ -113,6 +116,7 @@ void RequestContentRefresh(SyncContentDomain) {}
 }
 constexpr int kEpdWidth = 400, kEpdHeight = 300, kEpdBytesPerRow = 50;
 constexpr size_t kEpdGray4PayloadSize = 60000;
+constexpr size_t kEpdGray4RowBytes = kEpdWidth / 2;
 std::array<uint8_t, 15000> framebuffer;
 uint8_t* g_framebuffer = framebuffer.data();
 @@READBACK@@
@@ -136,6 +140,18 @@ bool hardware_local = false, hardware_full = false;
 int hardware_result = ESP_OK;
 int RefreshEpdFull(bool local, bool full) {
     ++hardware_refreshes; hardware_local = local; hardware_full = full; return hardware_result;
+}
+}
+
+namespace wqn {
+struct EpdFrameTransaction {
+    bool locked() const { return true; }
+};
+int TryRefreshEpdInkMotion(int x, int y, int width, int height, bool, bool (*may_continue)())
+{
+    CHECK(x >= 32 && x + width <= 400 && y == 228 && width == 24 && height == 24);
+    CHECK(may_continue());
+    return ESP_OK;
 }
 }
 
@@ -185,6 +201,19 @@ void DrawWqnBitmapAsset(int x, int y, const WqnBitmapAsset& asset, bool ink) {
         if (WqnBitmapPixel(asset, xx, yy)) FillRect(x + xx, y + yy, 1, 1, ink);
 }
 int DrawCenteredText(int, int, int, const std::string& text, bool ink) { labels.push_back({text, ink}); return ESP_OK; }
+constexpr int kScreenWidth = wqn::kEpdWidth;
+constexpr int kStatusBarHeight = 28;
+struct UiRect { int x, y, width, height; const char* name; };
+}
+namespace wqn {
+int DrawUtf8Text(int x, int y, const char*, bool ink)
+{
+    DrawEpdPixel(x, y, ink);
+    return ESP_OK;
+}
+}
+namespace device_ui_internal {
+@@NOTICE@@
 @@VIEW@@
 @@GRAY@@
 constexpr const char* kTag = "host";
@@ -202,7 +231,8 @@ int64_t tick = 1000;
 NavigationAction Input(NavigationState& state, UiScreen screen, ButtonId button, ButtonEventType type, bool can_open = true, bool repeat = false) {
     ButtonEvent event;
     event.button = button; event.type = type; event.repeat = repeat;
-    return ReduceNavigationInput(&state, screen, event, ++tick, can_open);
+    event.seq = static_cast<uint32_t>(++tick);
+    return ReduceNavigationInput(&state, screen, event, tick, can_open);
 }
 void Open(NavigationState& state, UiScreen screen) {
     Input(state, screen, ButtonId::kUp, ButtonEventType::kPress);
@@ -374,6 +404,39 @@ void CheckGatesAndEffects() {
     CHECK(!state.word_app.message.empty() && calls.clamp == 0 && calls.summary == 0);
 }
 
+void CheckMotionDeadlines()
+{
+    NavigationState nav;
+    NavigationMotion motion;
+    Open(nav, UiScreen::kHome);
+    CHECK(nav.motion_focus_seq == 0);
+    motion.Presented(nav.motion_focus_seq, nav.selected, 100, 420);
+    CHECK(!motion.Due(1000));
+
+    CHECK(Click(nav, UiScreen::kHome, ButtonId::kDownPower) == NavigationAction::kRepaint);
+    CHECK(nav.motion_focus_seq != 0);
+    motion.Presented(nav.motion_focus_seq, nav.selected, 700, 420);
+    CHECK(!motion.Due(1119) && motion.Due(1120));
+    CHECK(Click(nav, UiScreen::kHome, ButtonId::kDownPower, true) == NavigationAction::kRepaint);
+    motion.Presented(nav.motion_focus_seq, nav.selected, 1000, 420);
+    CHECK(motion.selected == 2 && !motion.Due(1419) && motion.Due(1420));
+    motion.Shown();
+    CHECK(motion.phase == NavigationMotionPhase::kVisible && motion.Due(1800));
+    motion.Presented(nav.motion_focus_seq, nav.selected, 1890, 420);
+    CHECK(motion.phase == NavigationMotionPhase::kIdle && !motion.Due(3000));
+    motion.Presented(nav.motion_focus_seq, nav.selected, 3000, 420);
+    CHECK(!motion.Due(4000));
+
+    CHECK(Click(nav, UiScreen::kHome, ButtonId::kUp) == NavigationAction::kRepaint);
+    motion.Presented(nav.motion_focus_seq, nav.selected, 4000, 420);
+    motion.Cancel(); // Busy at admission consumes the opportunity.
+    motion.Presented(nav.motion_focus_seq, nav.selected, 4600, 420);
+    CHECK(!motion.Due(5500));
+    CHECK(Click(nav, UiScreen::kHome, ButtonId::kConfirm) == NavigationAction::kConfirm);
+    motion.Presented(0, nav.selected, 5500, 420);
+    CHECK(!motion.Due(6000));
+}
+
 void CheckComposition() {
     for (size_t candidate = 0; candidate < kNavigationPages.size(); ++candidate) {
         pixels.fill(1); labels.clear();
@@ -383,15 +446,45 @@ void CheckComposition() {
         CHECK(labels.size() == 7);
         for (size_t i = 0; i < labels.size(); ++i) {
             CHECK(labels[i].text == kNavigationPages[i].label);
-            CHECK(labels[i].ink == (i != candidate));
+            CHECK(labels[i].ink);
         }
         bool outside_unchanged = true;
         for (int y = 0; y < 300; ++y) for (int x = 0; x < 400; ++x)
             if (x < 8 || x >= 392 || y < 214 || y >= 292)
                 outside_unchanged &= pixels[y * 400 + x] == 1;
         CHECK(outside_unchanged);
+        const int x = 20 + static_cast<int>(candidate) * 52;
+        CHECK(pixels[234 * 400 + x + 8] == 1);  // Inside focus fill.
+        CHECK(pixels[234 * 400 + x + 3] == 0);  // Outside the 36px cell.
+        CHECK(pixels[260 * 400 + x + 8] == 0);  // Paper behind label.
         CHECK(pixels[285 * 400 + 200] == 1);
         CHECK(pixels[285 * 400 + 44] == 0);
+
+        const auto rest = pixels;
+        const auto allow = []() { return true; };
+        CHECK(RefreshNavigationIcon(candidate, true, allow) == ESP_OK);
+        int changed = 0;
+        bool inside_icon = true;
+        for (int py = 0; py < 300; ++py) {
+            for (int px = 0; px < 400; ++px) {
+                if (pixels[py * 400 + px] == rest[py * 400 + px]) continue;
+                ++changed;
+                inside_icon &= px >= x + 12 && px < x + 36 && py >= 228 && py < 252;
+            }
+        }
+        CHECK(changed > 0 && inside_icon);
+        if (kNavigationPages[candidate].screen == UiScreen::kNote) {
+            // The raised tip must add visible paper above the old silhouette.
+            // A fold drawn only inside the diagonal looked like an erased corner.
+            int raised_tip = 0;
+            for (int px = 14; px < 22; ++px) {
+                const auto offset = (kNavigationIconY + 1) * 400 + x + 12 + px;
+                if (rest[offset] && !pixels[offset]) ++raised_tip;
+            }
+            CHECK(raised_tip >= 3);
+        }
+        CHECK(RefreshNavigationIcon(candidate, false, allow) == ESP_OK);
+        CHECK(pixels == rest);
     }
     UiFrame frame; frame.prefer_full_refresh = true;
     labels.clear();
@@ -434,13 +527,22 @@ void CheckGrayComposition() {
     CHECK(all_ink_composed); // Includes the actual midpoint-circle outline.
     CHECK(!wqn::ReadEpdPixel(8, 214));
     CHECK(gray_presented[(214 * 400 + 8) / 2] == source[(214 * 400 + 8) / 2]);
-    CHECK((gray_presented[(230 * 400 + 282) / 2] >> 4) == 0); // AI focus fill.
+    CHECK((gray_presented[(230 * 400 + 288) / 2] >> 4) == 0); // AI focus fill.
+    CHECK((gray_presented[(230 * 400 + 282) / 2] >> 4) == 15); // Paper outside focus.
     CHECK((gray_presented[(230 * 400 + 22) / 2] >> 4) == 15); // Other tile is white.
     CHECK(!wqn::ReadEpdPixel(-1, 0) && !wqn::ReadEpdPixel(400, 0));
     CHECK(!wqn::ReadEpdPixel(0, -1) && !wqn::ReadEpdPixel(0, 300));
     frame.navigation.visible = false;
     CHECK(RefreshNavigationGrayImage(frame, source.data(), source.size()) == ESP_OK);
     CHECK(gray_presented == source && allocations == 1 && releases == 1);
+    frame.night_sleep_notice = 42;
+    CHECK(RefreshNavigationGrayImage(frame, source.data(), source.size()) == ESP_OK);
+    CHECK(gray_presented[0] == 0xff && source == original);
+    CHECK((gray_presented[(4 * 400 + 8) / 2] >> 4) == 0);
+    const size_t after_status = kStatusBarHeight * wqn::kEpdGray4RowBytes;
+    CHECK(std::equal(source.begin() + after_status, source.end(),
+                     gray_presented.begin() + after_status));
+    frame.night_sleep_notice = 0;
     frame.navigation.visible = true;
     CHECK(RefreshNavigationGrayImage(frame, nullptr, source.size()) == ESP_ERR_INVALID_ARG);
     allocation_allowed = false;
@@ -451,6 +553,7 @@ void CheckGrayComposition() {
 int main() {
     CheckInputAndTransitions();
     CheckGatesAndEffects();
+    CheckMotionDeadlines();
     CheckComposition();
     CheckGrayComposition();
     std::printf("PASS: navigation input, transitions, modal gates, composition and refresh (%d assertions)\n", checks);

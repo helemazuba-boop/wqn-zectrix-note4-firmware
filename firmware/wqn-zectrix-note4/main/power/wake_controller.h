@@ -10,6 +10,7 @@ enum class TimerWakeSource : uint8_t {
     kDisabled = 0,
     kPcf8563,
     kEsp32,
+    kCalendarAlarmWithBackup,
 };
 
 struct WakeArmResult {
@@ -22,6 +23,10 @@ struct WakeArmResult {
 void SetPcf8563WakeAvailable(bool available);
 void CaptureWakeContext();
 WakeArmResult ArmWakeSources(uint32_t timer_wakeup_seconds, int64_t deadline_us);
+WakeArmResult ArmNightWakeSources(int64_t wake_unix, int64_t deadline_us);
+// Run at boot before automatic ESP-PM, audio, sync or the UI start.
+void CompleteNightWake(bool allow_early_wait);
+bool SuppressHeldNightWakeButton(unsigned gpio);
 void DisarmWakeSources();
 void DisarmWakeSources(int64_t deadline_us);
 const char* TimerWakeSourceName(TimerWakeSource source);

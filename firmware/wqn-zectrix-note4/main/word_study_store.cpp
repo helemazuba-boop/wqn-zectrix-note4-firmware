@@ -2,6 +2,7 @@
 #include "runtime/bounded_word_session.h"
 #include "runtime/bounded_word_descriptor.h"
 #include "device_protocol/receipt_values.h"
+#include "device_protocol/word_edition.h"
 #include <new>
 #include "word_local_session.h"
 
@@ -139,30 +140,51 @@ struct SessionPaths {
 
 bool GetSessionPaths(
     wqn::protocol::word_study_v1::Mode mode,
-    SessionPaths* paths)
+    SessionPaths* paths,
+    bool japanese =
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+        true
+#else
+        false
+#endif
+    )
 {
     if (paths == nullptr) return false;
     switch (mode) {
         case wqn::protocol::word_study_v1::Mode::kSequential:
-            *paths = {"/storage/wsq.v1", "/storage/wsq.tmp", "/storage/wsq.bak"};
+            *paths = japanese
+                ? SessionPaths{"/storage/wjq.v1", "/storage/wjq.tmp", "/storage/wjq.bak"}
+                : SessionPaths{"/storage/wsq.v1", "/storage/wsq.tmp", "/storage/wsq.bak"};
             return true;
         case wqn::protocol::word_study_v1::Mode::kRandom:
-            *paths = {"/storage/wsr.v1", "/storage/wsr.tmp", "/storage/wsr.bak"};
+            *paths = japanese
+                ? SessionPaths{"/storage/wjr.v1", "/storage/wjr.tmp", "/storage/wjr.bak"}
+                : SessionPaths{"/storage/wsr.v1", "/storage/wsr.tmp", "/storage/wsr.bak"};
             return true;
         case wqn::protocol::word_study_v1::Mode::kDictionary:
-            *paths = {"/storage/wsd.v1", "/storage/wsd.tmp", "/storage/wsd.bak"};
+            *paths = japanese
+                ? SessionPaths{"/storage/wjd.v1", "/storage/wjd.tmp", "/storage/wjd.bak"}
+                : SessionPaths{"/storage/wsd.v1", "/storage/wsd.tmp", "/storage/wsd.bak"};
             return true;
         case wqn::protocol::word_study_v1::Mode::kReview:
-            *paths = {"/storage/wsv.v1", "/storage/wsv.tmp", "/storage/wsv.bak"};
+            *paths = japanese
+                ? SessionPaths{"/storage/wjv.v1", "/storage/wjv.tmp", "/storage/wjv.bak"}
+                : SessionPaths{"/storage/wsv.v1", "/storage/wsv.tmp", "/storage/wsv.bak"};
             return true;
         case wqn::protocol::word_study_v1::Mode::kIntake:
-            *paths = {"/storage/wsi.v1", "/storage/wsi.tmp", "/storage/wsi.bak"};
+            *paths = japanese
+                ? SessionPaths{"/storage/wji.v1", "/storage/wji.tmp", "/storage/wji.bak"}
+                : SessionPaths{"/storage/wsi.v1", "/storage/wsi.tmp", "/storage/wsi.bak"};
             return true;
         case wqn::protocol::word_study_v1::Mode::kShuffle:
-            *paths = {"/storage/wsh.v1", "/storage/wsh.tmp", "/storage/wsh.bak"};
+            *paths = japanese
+                ? SessionPaths{"/storage/wjh.v1", "/storage/wjh.tmp", "/storage/wjh.bak"}
+                : SessionPaths{"/storage/wsh.v1", "/storage/wsh.tmp", "/storage/wsh.bak"};
             return true;
         case wqn::protocol::word_study_v1::Mode::kMistakes:
-            *paths = {"/storage/wsm.v1", "/storage/wsm.tmp", "/storage/wsm.bak"};
+            *paths = japanese
+                ? SessionPaths{"/storage/wjm.v1", "/storage/wjm.tmp", "/storage/wjm.bak"}
+                : SessionPaths{"/storage/wsm.v1", "/storage/wsm.tmp", "/storage/wsm.bak"};
             return true;
     }
     return false;
@@ -588,19 +610,47 @@ const char* GetSessionCursorNvsKey(wqn::protocol::word_study_v1::Mode mode)
 {
     switch (mode) {
         case wqn::protocol::word_study_v1::Mode::kSequential:
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+            return "jcur_seq";
+#else
             return "cur_seq";
+#endif
         case wqn::protocol::word_study_v1::Mode::kRandom:
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+            return "jcur_rnd";
+#else
             return "cur_rnd";
+#endif
         case wqn::protocol::word_study_v1::Mode::kDictionary:
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+            return "jcur_dic";
+#else
             return "cur_dic";
+#endif
         case wqn::protocol::word_study_v1::Mode::kReview:
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+            return "jcur_rev";
+#else
             return "cur_rev";
+#endif
         case wqn::protocol::word_study_v1::Mode::kIntake:
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+            return "jcur_int";
+#else
             return "cur_int";
+#endif
         case wqn::protocol::word_study_v1::Mode::kShuffle:
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+            return "jcur_shf";
+#else
             return "cur_shf";
+#endif
         case wqn::protocol::word_study_v1::Mode::kMistakes:
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+            return "jcur_mis";
+#else
             return "cur_mis";
+#endif
     }
     return nullptr;
 }
@@ -612,25 +662,53 @@ bool GetSessionCursorPaths(
     if (paths == nullptr) return false;
     switch (mode) {
         case wqn::protocol::word_study_v1::Mode::kSequential:
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+            *paths = {"/storage/wjq.cur", "/storage/wjq.ctp", "/storage/wjq.cbk"};
+#else
             *paths = {"/storage/wsq.cur", "/storage/wsq.ctp", "/storage/wsq.cbk"};
+#endif
             return true;
         case wqn::protocol::word_study_v1::Mode::kRandom:
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+            *paths = {"/storage/wjr.cur", "/storage/wjr.ctp", "/storage/wjr.cbk"};
+#else
             *paths = {"/storage/wsr.cur", "/storage/wsr.ctp", "/storage/wsr.cbk"};
+#endif
             return true;
         case wqn::protocol::word_study_v1::Mode::kDictionary:
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+            *paths = {"/storage/wjd.cur", "/storage/wjd.ctp", "/storage/wjd.cbk"};
+#else
             *paths = {"/storage/wsd.cur", "/storage/wsd.ctp", "/storage/wsd.cbk"};
+#endif
             return true;
         case wqn::protocol::word_study_v1::Mode::kReview:
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+            *paths = {"/storage/wjv.cur", "/storage/wjv.ctp", "/storage/wjv.cbk"};
+#else
             *paths = {"/storage/wsv.cur", "/storage/wsv.ctp", "/storage/wsv.cbk"};
+#endif
             return true;
         case wqn::protocol::word_study_v1::Mode::kIntake:
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+            *paths = {"/storage/wji.cur", "/storage/wji.ctp", "/storage/wji.cbk"};
+#else
             *paths = {"/storage/wsi.cur", "/storage/wsi.ctp", "/storage/wsi.cbk"};
+#endif
             return true;
         case wqn::protocol::word_study_v1::Mode::kShuffle:
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+            *paths = {"/storage/wjh.cur", "/storage/wjh.ctp", "/storage/wjh.cbk"};
+#else
             *paths = {"/storage/wsh.cur", "/storage/wsh.ctp", "/storage/wsh.cbk"};
+#endif
             return true;
         case wqn::protocol::word_study_v1::Mode::kMistakes:
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+            *paths = {"/storage/wjm.cur", "/storage/wjm.ctp", "/storage/wjm.cbk"};
+#else
             *paths = {"/storage/wsm.cur", "/storage/wsm.ctp", "/storage/wsm.cbk"};
+#endif
             return true;
     }
     return false;
@@ -2461,16 +2539,23 @@ bool EligibilityPaths(const std::string& id, char p[40], char t[40], char b[40])
 {
     if (id.empty())
     {
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+        std::snprintf(p, 40, "/storage/jelig.v1");
+        std::snprintf(t, 40, "/storage/jelig.tmp");
+        std::snprintf(b, 40, "/storage/jelig.bak");
+#else
         std::snprintf(p, 40, "/storage/welig.v1");
         std::snprintf(t, 40, "/storage/welig.tmp");
         std::snprintf(b, 40, "/storage/welig.bak");
+#endif
         return true;
     }
     if (!DeriveLocalDescriptorPaths(id, p, t, b))
         return false;
-    p[10] = 'e';
-    t[10] = 'e';
-    b[10] = 'e'; // wl -> we; full UUID is inside the CRC payload
+    p[10] = t[10] = b[10] = 'e'; // wl -> we; full UUID is in the CRC payload.
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+    p[9] = t[9] = b[9] = 'j'; // Keep round cache pruning within one edition.
+#endif
     return true;
 }
 
@@ -2649,7 +2734,11 @@ esp_err_t WriteEligibilityRaw(const wqn::LocalWordEligibility& e)
                 break;
             }
             std::string name(entry->d_name);
+#if CONFIG_WQN_WORD_LANGUAGE_JAPANESE
+            if (name.size() != 29 || name.compare(0, 2, "je") != 0 || name.substr(26) != ".v1")
+#else
             if (name.size() != 29 || name.compare(0, 2, "we") != 0 || name.substr(26) != ".v1")
+#endif
                 continue;
             std::string path = "/storage/" + name;
             if (!std::all_of(name.begin() + 2, name.begin() + 26,
@@ -3065,19 +3154,21 @@ esp_err_t LocalDescriptorIsResumableSlot(
 {
     *resumable = true;
     *slots_ok = false;
-    for (const auto mode : kPersistedSessionModes) {
-        SessionPaths paths = {};
-        if (!GetSessionPaths(mode, &paths)) return ESP_ERR_INVALID_ARG;
-        wqn::PersistedWordSession parsed;
-        esp_err_t result = LoadSessionFile(paths.primary, &parsed, false);
-        if (result == ESP_ERR_NOT_FOUND) result = LoadSessionFile(paths.backup, &parsed, false);
-        if (result == ESP_ERR_NOT_FOUND) continue;
-        if (result != ESP_OK) return result;
-        // Completed current slots carry the hand-off cursor until their
-        // successor is durably published; active=false does not authorize GC.
-        if (!parsed.remote.session_id.empty() &&
-            !wqn::protocol::outbox::values::Uuid(wqn::storage_codec::View(parsed.remote.session_id))) return ESP_ERR_INVALID_STATE;
-        if (LocalDescriptorSameFamily(parsed.remote.session_id,session_id)) { *slots_ok = true; return ESP_OK; }
+    for (const bool japanese : {false, true}) {
+        for (const auto mode : kPersistedSessionModes) {
+            SessionPaths paths = {};
+            if (!GetSessionPaths(mode, &paths, japanese)) return ESP_ERR_INVALID_ARG;
+            wqn::PersistedWordSession parsed;
+            esp_err_t result = LoadSessionFile(paths.primary, &parsed, false);
+            if (result == ESP_ERR_NOT_FOUND) result = LoadSessionFile(paths.backup, &parsed, false);
+            if (result == ESP_ERR_NOT_FOUND) continue;
+            if (result != ESP_OK) return result;
+            // Completed current slots carry the hand-off cursor until their
+            // successor is durably published; active=false does not authorize GC.
+            if (!parsed.remote.session_id.empty() &&
+                !wqn::protocol::outbox::values::Uuid(wqn::storage_codec::View(parsed.remote.session_id))) return ESP_ERR_INVALID_STATE;
+            if (LocalDescriptorSameFamily(parsed.remote.session_id,session_id)) { *slots_ok = true; return ESP_OK; }
+        }
     }
     *resumable = false;
     *slots_ok = true;

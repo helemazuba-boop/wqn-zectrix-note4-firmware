@@ -6,6 +6,7 @@
 #include <string>
 
 #include "esp_err.h"
+#include "power/night_sleep.h"
 
 namespace wqn {
 
@@ -149,6 +150,7 @@ struct SyncJournal {
     SyncJournalOutboxRetryState note_outbox = {};
     SyncJournalOutboxRetryState problem_outbox = {};
     char protocol_blocked_image_id[65] = {};
+    bool word_packs_japanese = false;
 };
 
 esp_err_t InitStorage();
@@ -187,6 +189,8 @@ esp_err_t SaveSyncJournalThroughStorageService(
     const SyncJournal& journal, const char* reason = "unspecified");
 
 esp_err_t LoadAutoSyncIntervalMinutes(uint32_t* minutes);
+esp_err_t LoadNightSleepSettings(NightSleepSettings* settings);
+esp_err_t SaveNightSleepSettingsForeground(NightSleepSettings settings);
 // [persist-worker] Worker-dedicated variant: routes the NVS commit through the
 // FOREGROUND storage queue so the persist worker's wait behind background pack
 // writes is bounded (once a transaction starts it may still wait without a

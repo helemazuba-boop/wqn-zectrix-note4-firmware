@@ -1,3 +1,9 @@
+if(CONFIG_WQN_WORD_LANGUAGE_JAPANESE)
+    set(word_fonts_source "ui/word_fonts_ja.c")
+else()
+    set(word_fonts_source "ui/word_fonts.c")
+endif()
+
 idf_component_register(
     SRCS
         "main.cpp"
@@ -73,7 +79,7 @@ idf_component_register(
         "ui/diagnostics.cpp"
         "ui/graphics.cpp"
         "ui/ui_fonts.c"
-        "ui/word_fonts.c"
+        "${word_fonts_source}"
         "ui/navigation_model.cpp"
         "ui/home_model.cpp"
         "ui/navigation_view.cpp"

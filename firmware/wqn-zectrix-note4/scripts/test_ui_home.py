@@ -58,7 +58,7 @@ def main():
         '@@LAYOUT@@': part(layout, '// ---- Screen (re-exported', '// ---- Global page navigation ----'),
         '@@RECT@@': re.search(r'constexpr UiRect kHomePrimaryRect[^;]+;', internal).group(),
         '@@PAGE@@': re.sub(r'^#include[^\n]*\n', '', page, flags=re.M),
-        '@@BATTERY@@': part(digits, 'const char* BatteryIconGlyph(', '\n}  // namespace\n'),
+        '@@BATTERY@@': part(digits, 'const char* BatteryIconGlyph(', 'void DrawStandbyClockDigits('),
         '@@STATUS_ICONS@@': part(digits, 'int DrawWifiStatusIcon(', '\n}  // namespace device_ui_internal'),
     }
     for key, value in pieces.items():

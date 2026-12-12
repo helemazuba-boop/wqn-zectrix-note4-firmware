@@ -2,6 +2,7 @@
 // All other responsibilities (rendering, refresh, cloud, state, input) live in main/ui/.
 
 #include <array>
+#include <atomic>
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -24,6 +25,7 @@
 #include "runtime/sleep_coordinator.h"
 #include "runtime/wake_context.h"
 #include "services/sync_service.h"
+#include "services/connectivity_service.h"
 #include "ui/persist_worker.h"
 #include "ui/storage_recovery_ui.h"
 #include "ui/ui_internal.h"
@@ -163,7 +165,8 @@ bool TrySkipInitRefresh(
              static_cast<unsigned long long>(wake.ext1_status), wake.panel_cache_trusted ? 1 : 0,
              static_cast<int>(screen), clock_label ? clock_label : "(null)",
              g_rtc_last_rendered_screen_id, g_rtc_last_rendered_clock);
-    if (wake.kind != wqn::runtime::WakeKind::kScheduledTimer || !wake.panel_cache_trusted) {
+    if (wake.night_wake_unix != 0 ||
+        wake.kind != wqn::runtime::WakeKind::kScheduledTimer || !wake.panel_cache_trusted) {
         return false;
     }
     if (IsBackgroundSyncTimerWake(wake) &&
@@ -245,6 +248,7 @@ bool ShouldSkipMinuteTickRefresh(wqn::UiScreen screen, const char* clock_label)
 constexpr char kTag[] = "wqn_ui";
 constexpr TickType_t kUiPollDelayTicks = pdMS_TO_TICKS(50);
 constexpr TickType_t kUiIdlePollDelayTicks = pdMS_TO_TICKS(500);
+std::atomic<bool> g_power_status_changed{false};
 constexpr TickType_t kStatusRefreshDelayTicks = pdMS_TO_TICKS(60000);
 // Full UI snapshot reloads touch several persistent domains. Keep them out of
 // the word interaction window; typed sync events already update live status.
@@ -285,6 +289,35 @@ bool RetainedStandbyIdleWindow(const wqn::AppState& state)
         !state.status_edit.active;
 }
 
+bool CanPrepareNightSleep(const wqn::AppState& state)
+{
+    using wqn::AiFeaturePhase;
+    using wqn::AiSessionStatus;
+    const auto ai = state.ai.status;
+    const auto agent = state.agent.ui.phase;
+    const auto& settings = state.settings;
+    return !device_ui_internal::AnyLocalPersistPending(state) &&
+        !state.word_app.session.observation_effect_ready &&
+        !state.word_app.session.cursor_intent_armed &&
+        state.word_app.session.commit_state != wqn::WordObservationCommitState::kFailed &&
+        state.note_app.session.commit_state != wqn::NoteObservationCommitState::kFailed &&
+        state.problem_app.commit_state != wqn::ProblemVerdictCommitState::kFailed &&
+        !wqn::TimeAppHasActiveTimer(state.time_app) && !state.time_app.is_editing &&
+        !state.status_edit.active && state.navigation.held_mask == 0 &&
+        state.todo.completion_task_id.empty() &&
+        (!state.problem_app.active || state.problem_app.mode != wqn::ProblemAppMode::kVerdict) &&
+        settings.dialog != wqn::SettingsDialog::kFactoryReset &&
+        settings.dialog != wqn::SettingsDialog::kPowerOff &&
+        !(settings.dialog == wqn::SettingsDialog::kNightSleep &&
+          wqn::EncodeNightSleepSettings(settings.night_sleep_draft) !=
+              wqn::EncodeNightSleepSettings(settings.night_sleep)) &&
+        (ai == AiSessionStatus::kIdle || ai == AiSessionStatus::kReplyReady ||
+         ai == AiSessionStatus::kError) && !state.ai.flash_is_streaming &&
+        (agent == AiFeaturePhase::kIdle || agent == AiFeaturePhase::kComplete ||
+         agent == AiFeaturePhase::kError) &&
+        state.agent.pending_permission_id.empty() && state.agent.pending_question_id.empty();
+}
+
 bool CanWaitInRetainedStandby(const wqn::AppState& state)
 {
     return RetainedStandbyIdleWindow(state) &&
@@ -292,13 +325,13 @@ bool CanWaitInRetainedStandby(const wqn::AppState& state)
 }
 
 TickType_t RetainedStandbyWaitTicks(
-    const wqn::AppState& state,
+    bool needs_status_minute,
     uint64_t todo_desired_revision,
     uint64_t todo_applied_revision,
     int64_t todo_retry_not_before_ms)
 {
     TickType_t wait_ticks = portMAX_DELAY;
-    if (device_ui_internal::ScreenUsesClockMinute(state)) {
+    if (needs_status_minute) {
         wait_ticks = TicksUntilNextClockMinute();
     }
     if (todo_desired_revision > todo_applied_revision &&
@@ -342,6 +375,7 @@ struct SubmittedDisplayRecord {
     char clock_label[8] = {};
     RefreshSchedule schedule = RefreshSchedule::kNone;
     bool full_refresh = false;
+    uint32_t night_sleep_notice = 0;
 };
 
 struct DisplayTrackingState {
@@ -413,7 +447,8 @@ bool TrackDisplaySubmission(
     const std::string& signature,
     wqn::UiScreen screen,
     const char* clock_label,
-    RefreshSchedule schedule)
+    RefreshSchedule schedule,
+    uint32_t night_sleep_notice = 0)
 {
     for (SubmittedDisplayRecord& record : tracking->records) {
         if (!record.occupied) {
@@ -425,6 +460,7 @@ bool TrackDisplaySubmission(
                          sizeof(record.clock_label) - 1);
             record.clock_label[sizeof(record.clock_label) - 1] = '\0';
             record.schedule = schedule;
+            record.night_sleep_notice = night_sleep_notice;
             record.full_refresh =
                 submission.waveform == wqn::display::WaveformRequirement::kFull;
             tracking->submitted_revision = record.revision;
@@ -493,6 +529,9 @@ void ApplyDisplayRecoveryGate(
     DisplayTrackingState* tracking,
     RefreshSchedule* schedule)
 {
+#if CONFIG_WQN_INK_MOTION_ENABLE
+    if (device_ui_internal::ConsumeInkMotionRepaint()) tracking->force_next_submission = true;
+#endif
     if (!device_ui_internal::CopyDisplayRecoveryStatus().CanQueue(esp_timer_get_time() / 1000)) {
         if (*schedule != RefreshSchedule::kNone) tracking->force_next_submission = true;
         *schedule = RefreshSchedule::kNone;
@@ -547,6 +586,7 @@ void DrainDisplayResults(
             // RTC state is a physical-display commit record. It must never be
             // advanced merely because a request entered the refresh pipeline.
             RecordPresentedRefresh(record->screen, record->clock_label, record->signature);
+            wqn::ReportNightSleepNoticePresented(record->night_sleep_notice);
         } else if (result.status == wqn::display::DisplayStatus::kFailed) {
             tracking->force_next_submission = true;
         }
@@ -673,16 +713,12 @@ void TrackHeldCloudResult(device_ui_internal::CloudDomain domain, bool gated)
         vTaskDelete(nullptr);
         return;
     }
-    // [input-capture] Cloud results and sync events wake this same task.
-    device_ui_internal::SetUiTaskToNotify(xTaskGetCurrentTaskHandle());
-    wqn::services::SetSyncEventSink(&device_ui_internal::NotifyUiTask);
-
     const wqn::runtime::WakeContext& wake = wqn::runtime::GetWakeContext();
     // An active retained timer may have crossed a visual milestone or its
     // endpoint while asleep. In that case the frame hash, not the sync wake
     // classification, decides whether the cached panel is still current.
     const bool background_timer_wake =
-        IsBackgroundSyncTimerWake(wake) &&
+        wake.night_wake_unix == 0 && IsBackgroundSyncTimerWake(wake) &&
         !device_ui_internal::HasRetainedTimeApp();
     if (!background_timer_wake) {
         result = wqn::InitEpdDisplay();
@@ -695,6 +731,11 @@ void TrackHeldCloudResult(device_ui_internal::CloudDomain domain, bool gated)
     } else {
         ESP_LOGI(kTag, "background sync timer wake: deferring EPD initialization");
     }
+    // [input-capture] Cloud results and sync events wake this same task.
+    device_ui_internal::SetUiTaskToNotify(xTaskGetCurrentTaskHandle());
+    wqn::services::SetSyncEventSink(&device_ui_internal::NotifyUiTask);
+    wqn::services::SetConnectivityLinkSink(&device_ui_internal::NotifyUiTask);
+
     ESP_LOGI(kTag, "EPD display setup ready, preparing first frame");
 
     device_ui_internal::UiRuntime& ui_runtime = g_ui_runtime;
@@ -702,6 +743,7 @@ void TrackHeldCloudResult(device_ui_internal::CloudDomain domain, bool gated)
     const bool state_loaded =
         device_ui_internal::LoadUiState(
             &g_ui_reload_snapshot, /*restore_screen_from_rtc=*/true);
+    g_ui_reload_snapshot.settings.night_sleep = wqn::GetNightSleepSettings();
     ui_runtime.Initialize(std::move(g_ui_reload_snapshot));
     const wqn::AppState& state = ui_runtime.state();
     ESP_LOGI(kTag, "DeviceUiTask: LoadUiState done");
@@ -772,6 +814,7 @@ void TrackHeldCloudResult(device_ui_internal::CloudDomain domain, bool gated)
     }();
     LogUiStackHighWater("initial-frame-dispatched");
     TickType_t last_status_refresh = xTaskGetTickCount();
+    bool background_panel_deferred = background_timer_wake;
     g_last_active_us_local = esp_timer_get_time();
     TickType_t poll_delay = kUiPollDelayTicks;
     uint32_t last_sync_event_sequence = 0;
@@ -779,11 +822,17 @@ void TrackHeldCloudResult(device_ui_internal::CloudDomain domain, bool gated)
     uint64_t todo_applied_revision = 0;
     int64_t todo_retry_not_before_ms = 0;
     uint8_t todo_retry_attempt = 0;
+#if CONFIG_WQN_AI_ENABLE
+    bool flash_connected = false;
+    bool flash_stop_requested = false;
+#endif
 
     while (true) {
         RefreshSchedule refresh_schedule = pending_refresh_schedule;
         pending_refresh_schedule = RefreshSchedule::kNone;
         DrainDisplayResults(&ui_runtime, &display_tracking, &refresh_schedule);
+        refresh_schedule = StrongerSchedule(refresh_schedule,
+            ui_runtime.DispatchNightSleepNotice(wqn::NightSleepNoticeToken()).refresh);
         bool todo_cloud_completed = false;
         bool word_cloud_completed = false;
         bool word_bulk_completed = false;
@@ -817,6 +866,7 @@ void TrackHeldCloudResult(device_ui_internal::CloudDomain domain, bool gated)
         }
         if (event.HasEvent()) {
             button_consumed_this_iter = true;
+            background_panel_deferred = false;
             MaybeRecoverDisplayForButton(event, &ui_runtime, &display_tracking, &refresh_schedule);
             // [sleep-race] The activity generation/timestamp were already
             // published at PRODUCTION (PushButtonEvent -> NoteUserActivityAtMs,
@@ -1072,13 +1122,9 @@ void TrackHeldCloudResult(device_ui_internal::CloudDomain domain, bool gated)
                     device_ui_internal::PersistKind::kWordObservation,
                     &word_persist)) {
                 const device_ui_internal::UiUpdate persist_update =
-                    ui_runtime.DispatchWordObservationPersistResult(
-                        word_persist.result, word_persist.operation_id);
+                    ui_runtime.DispatchWordObservationPersistResult(word_persist);
                 refresh_schedule =
                     StrongerSchedule(refresh_schedule, persist_update.refresh);
-                device_ui_internal::AckPersistResult(
-                    device_ui_internal::PersistKind::kWordObservation,
-                    word_persist.generation, word_persist.operation_id);
             }
         }
 
@@ -1166,6 +1212,17 @@ void TrackHeldCloudResult(device_ui_internal::CloudDomain domain, bool gated)
         // failure keeps the displayed value and asks for a re-Confirm.
         {
             device_ui_internal::PersistResultReceipt settings_persist;
+            if (device_ui_internal::TakePersistResultToApply(
+                    device_ui_internal::PersistKind::kSettingsNightSleep, &settings_persist)) {
+                const auto update = ui_runtime.DispatchNightSleepSaveResult(
+                    settings_persist.result, settings_persist.operation_id);
+                if (update.state_changed && settings_persist.result == ESP_OK)
+                    wqn::SetNightSleepSettings(state.settings.night_sleep);
+                refresh_schedule = StrongerSchedule(refresh_schedule, update.refresh);
+                device_ui_internal::AckPersistResult(
+                    device_ui_internal::PersistKind::kSettingsNightSleep,
+                    settings_persist.generation, settings_persist.operation_id);
+            }
             if (device_ui_internal::TakePersistResultToApply(
                     device_ui_internal::PersistKind::kSettingsAutoSync,
                     &settings_persist)) {
@@ -1313,6 +1370,7 @@ wqn::AiStreamingStatusView streaming_view{};
         wqn::PollFlashAmpIdle();
         wqn::FlashUiState flash_ui;
         if (wqn::CopyFlashStateToUi(&flash_ui)) {
+            flash_connected = flash_ui.connected;
             const device_ui_internal::UiUpdate update =
                 ui_runtime.DispatchFlashSnapshot(flash_ui);
             refresh_schedule = StrongerSchedule(refresh_schedule, update.refresh);
@@ -1354,30 +1412,25 @@ wqn::AiStreamingStatusView streaming_view{};
         }
 
         const std::string clock_label = CurrentClockLabel();
-        if (clock_label != last_clock_label) {
+        if (display_tracking.presented_revision != wqn::display::kInvalidDisplayRevision)
+            background_panel_deferred = false;
+        const bool cosmetic_refresh_allowed = !background_panel_deferred &&
+            !wqn::ShouldYieldClockRefreshToDeepSleep() &&
+            !(wqn::NightSleepPending() && CanPrepareNightSleep(state));
+        const bool status_bar_visible = cosmetic_refresh_allowed &&
+            device_ui_internal::ScreenShowsStatusBar(state);
+        const bool minute_changed = clock_label != last_clock_label;
+        if (minute_changed && cosmetic_refresh_allowed) {
             last_clock_label = clock_label;
-            // [timer-skip] If the new minute label matches the last
-            // successfully-rendered clock label we still need to update
-            // state.time_app / home.primary_time_line above, but the on-screen
-            // pixels are already correct -- suppress the refresh request so we
-            // don't fall into the deep-sleep-induced forced-full-refresh path.
-            // A minute tick and the default deep-sleep idle threshold both
-            // occur at 60 seconds. Letting this cosmetic refresh acquire the
-            // display SleepLease first can starve quiesce forever: every
-            // minute creates another render just as sleep becomes eligible.
-            // Keep state.time_app current, but yield the panel update once the
-            // battery-powered device is actually ready to sleep. A timer wake
-            // still renders the current minute through the initial-refresh
-            // path before this loop runs.
-            const bool minute_changed_on_panel =
-                !ShouldSkipMinuteTickRefresh(state.screen, clock_label.c_str()) &&
-                !wqn::ShouldYieldClockRefreshToDeepSleep();
-            const device_ui_internal::UiUpdate update =
-                ui_runtime.DispatchClockMinute(minute_changed_on_panel);
+            const auto update = ui_runtime.DispatchClockMinute(
+                !ShouldSkipMinuteTickRefresh(state.screen, clock_label.c_str()));
             refresh_schedule = StrongerSchedule(refresh_schedule, update.refresh);
         }
 
         const TickType_t now = xTaskGetTickCount();
+        const bool power_edge = g_power_status_changed.exchange(false, std::memory_order_acq_rel);
+        refresh_schedule = StrongerSchedule(refresh_schedule,
+            ui_runtime.DispatchStatusBar(now_ms, status_bar_visible, power_edge).refresh);
         const bool status_reload_due =
             now - last_status_refresh >= kStatusRefreshDelayTicks;
         const bool retained_standby_candidate =
@@ -1443,6 +1496,7 @@ wqn::AiStreamingStatusView streaming_view{};
         // Fold RAM acceptance into this frame; do not paint "saving" and then
         // schedule a second e-ink refresh just to advance the card. The buffer
         // lease is acquired before acceptance; durable work stays off UI.
+        if (wqn::NightSleepPending()) ui_runtime.RequestWordBatchFlush();
         refresh_schedule = StrongerSchedule(refresh_schedule,
             device_ui_internal::PumpWordObservationCommit(&ui_runtime));
         refresh_schedule = StrongerSchedule(refresh_schedule,
@@ -1570,7 +1624,8 @@ wqn::AiStreamingStatusView streaming_view{};
                                  device_ui_internal::RefreshScheduleName(refresh_schedule));
                         if (TrackDisplaySubmission(
                                 &display_tracking, submission, frame_signature,
-                                state.screen, last_clock_label.c_str(), refresh_schedule)) {
+                                state.screen, last_clock_label.c_str(), refresh_schedule,
+                                frame.night_sleep_notice)) {
                             display_tracking.force_next_submission = false;
                         }
                         g_last_active_us_local = esp_timer_get_time();
@@ -1670,6 +1725,23 @@ wqn::AiStreamingStatusView streaming_view{};
 
         g_rtc_screen_val = static_cast<int>(state.screen);
         wqn::SetDeepSleepUiPolicy(DeepSleepPolicyForUiState(state));
+        const bool night_ui_ready = CanPrepareNightSleep(state);
+#if CONFIG_WQN_AI_ENABLE
+        if (!wqn::NightSleepPending() || !flash_connected) flash_stop_requested = false;
+        if (night_ui_ready && wqn::NightSleepPending() && flash_connected &&
+            !flash_stop_requested) {
+            // An idle Flash socket still owns the radio. Let the Flash owner
+            // close it using its normal asynchronous lifecycle.
+            flash_stop_requested = wqn::StopFlashSession() == ESP_OK;
+        }
+#endif
+        wqn::SetNightSleepUiReady(night_ui_ready &&
+            pending_refresh_schedule == RefreshSchedule::kNone &&
+            display_tracking.submitted_revision == wqn::display::kInvalidDisplayRevision
+#if CONFIG_WQN_AI_ENABLE
+            && !flash_connected
+#endif
+        );
 
         const int64_t idle_ms = (esp_timer_get_time() - g_last_active_us_local) / 1000;
         const bool screen_active = (state.screen == wqn::UiScreen::kTime ||
@@ -1695,7 +1767,7 @@ wqn::AiStreamingStatusView streaming_view{};
             // persist notifications remain ordinary FreeRTOS wakeups and all
             // RAM/PSRAM/framebuffer state stays live.
             poll_delay = RetainedStandbyWaitTicks(
-                state,
+                status_bar_visible && (state.screen != wqn::UiScreen::kAi || state.home.wifi_connected),
                 todo_desired_revision,
                 todo_applied_revision,
                 todo_retry_not_before_ms);
@@ -1755,6 +1827,17 @@ wqn::AiStreamingStatusView streaming_view{};
 }  // namespace
 
 namespace wqn {
+
+void NotifyDeviceUiForPowerStatus()
+{
+    g_power_status_changed.store(true, std::memory_order_release);
+    device_ui_internal::NotifyUiTask();
+}
+
+void NotifyDeviceUiForNightSleep()
+{
+    device_ui_internal::NotifyUiTask();
+}
 
 esp_err_t StartDeviceUiIfEnabled()
 {

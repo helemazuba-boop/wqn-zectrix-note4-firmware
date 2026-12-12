@@ -8,6 +8,7 @@
 
 #include "power/rtc_timekeep.h"
 #include "runtime/wall_clock.h"
+#include "provision_manager.h"
 
 namespace device_ui_internal {
 
@@ -137,24 +138,43 @@ void UpdateHomePrimaryTimeLine(wqn::UiState* state)
     state->home.primary_time_line = ChooseHomePrimaryTimeLine(state->time_app);
 }
 
+bool ScreenShowsStatusBar(const wqn::UiState& state)
+{
+    if (state.navigation.visible || state.night_sleep_notice != 0 ||
+        wqn::IsProvisioningActive()) return false;
+    switch (state.screen) {
+        case wqn::UiScreen::kProvisioning:
+        case wqn::UiScreen::kOpenCode:
+            return false;
+        case wqn::UiScreen::kNote:
+            if (state.problem_app.active)
+                return !wqn::ProblemShowsFullScreenImage(state.problem_app);
+            return state.note_app.mode != wqn::NoteAppMode::kNoteImageView ||
+                state.note_app.image_error || !state.note_app.image_wqni;
+        case wqn::UiScreen::kSettings:
+#if CONFIG_WQN_GRAY16_TEST_ENABLE
+            if (state.settings.dialog == wqn::SettingsDialog::kGray16Test) return false;
+#endif
+            return state.settings.dialog != wqn::SettingsDialog::kProvisioningResult;
+        case wqn::UiScreen::kHome:
+        case wqn::UiScreen::kAi:
+        case wqn::UiScreen::kTime:
+        case wqn::UiScreen::kWord:
+        case wqn::UiScreen::kTodo:
+            return true;
+    }
+    return false;
+}
+
 bool ScreenUsesClockMinute(const wqn::UiState& state)
 {
-    // The application bar owns the composed page until it closes. A cosmetic
-    // minute tick would become a full-frame partial; switching to a local
-    // window after that partial would instead hit the driver's full-refresh
-    // wedge guard. Closing the bar redraws the current clock/date normally.
-    if (state.navigation.visible) return false;
-    if (state.screen == wqn::UiScreen::kHome) {
-        // The home primary line becomes a static timer-status sentence while
-        // a timer runs, but the status-bar wall clock must keep its normal
-        // minute cadence.
-        return true;
+    if (!ScreenShowsStatusBar(state)) return false;
+    if (state.screen == wqn::UiScreen::kTime) {
+        return state.time_app.tile == wqn::TimeTile::kClock || state.time_app.config_mode ||
+            !wqn::TimeAppHasActiveTimer(state.time_app);
     }
-    if (state.screen == wqn::UiScreen::kTodo) {
-        return true;
-    }
-    return state.screen == wqn::UiScreen::kTime && state.time_app.tile == wqn::TimeTile::kClock &&
-           !state.time_app.config_mode;
+    return state.screen == wqn::UiScreen::kHome || state.screen == wqn::UiScreen::kTodo ||
+        state.screen == wqn::UiScreen::kNote;
 }
 
 }  // namespace device_ui_internal

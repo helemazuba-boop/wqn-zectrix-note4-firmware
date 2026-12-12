@@ -12,6 +12,7 @@
 #include "sse_chunk.h"
 #include "cJSON.h"
 #include "device_protocol/json_depth_guard.h"
+#include "device_protocol/word_edition.h"
 #include "esp_check.h"
 
 constexpr char kTag[]="json-boundary";

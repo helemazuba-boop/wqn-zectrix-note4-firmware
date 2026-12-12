@@ -1,13 +1,17 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <vector>
 
 #include "pcf8563.h"
 #include "power/wake_controller.h"
+#include "power/night_sleep.h"
+#include "runtime/wall_clock.h"
 #include "runtime/wake_context.h"
 #include "runtime/task_delay.h"
 #include "freertos/semphr.h"
@@ -37,9 +41,36 @@ static int bus_token, rtc_token;
 int64_t esp_timer_get_time() { return monotonic_us; }
 TickType_t xTaskGetTickCount() { return static_cast<TickType_t>(monotonic_us / kTickUs); }
 void FixtureLog(const char*, const char*, ...) {}
-namespace wqn { void RecordError(const char*, const char*, ...) {} }
+static std::time_t wall_unix = 1767225600;
+static wqn::runtime::WakeContext boot_wake;
+static bool wall_calibrated = true, usb_powered = false;
+static uint32_t wall_epoch = 1;
+static bool sync_can_wait = true, sleep_blocked = false;
+static uint64_t light_wake_buttons = 0;
+static unsigned light_sleep_entries = 0;
+
+extern "C" std::time_t time(std::time_t* output) noexcept
+{
+    if (output != nullptr) *output = wall_unix;
+    return wall_unix;
+}
+
+namespace wqn {
+void RecordError(const char*, const char*, ...) {}
+bool IsUsbPowered() { return usb_powered; }
+}
 namespace wqn::runtime {
 void CaptureWakeContext(uint64_t, uint64_t, bool, bool, bool) {}
+const WakeContext& GetWakeContext() { return boot_wake; }
+WallClockSnapshot GetWallClockSnapshot()
+{
+    return {wall_calibrated ? WallClockSource::kRtcSntp : WallClockSource::kBuildTime,
+            wall_epoch, true};
+}
+bool HasActiveSleepBlockers() { return sleep_blocked; }
+}
+namespace wqn::services {
+bool CanDeferSyncUntilNightWake() { return sync_can_wait; }
 }
 void vTaskDelay(TickType_t ticks)
 {
@@ -109,7 +140,8 @@ int gpio_get_level(gpio_num_t pin)
     if (pin == GPIO_NUM_8) return monotonic_us >= busy_low_until;
     ++gpio_reads;
     if (gpio_reads == late_gpio_read) monotonic_us = deadline;
-    if (pin == GPIO_NUM_5 && rtc_active_after_arm && (registers[14] & 0x80)) return 0;
+    if (pin == GPIO_NUM_5 && rtc_active_after_arm &&
+        ((registers[14] & 0x80) || (registers[1] & 0x02))) return 0;
     return pins[pin];
 }
 esp_err_t gpio_wakeup_enable(gpio_num_t pin, int)
@@ -123,6 +155,7 @@ esp_err_t esp_sleep_disable_wakeup_source(esp_sleep_wakeup_cause_t cause)
 {
     if (cause == ESP_SLEEP_WAKEUP_EXT1) armed_mask = 0;
     else if (cause == ESP_SLEEP_WAKEUP_TIMER) timer_us = 0;
+    else if (cause == ESP_SLEEP_WAKEUP_GPIO) light_enabled = false;
     else CHECK(false);
     return ESP_OK;
 }
@@ -143,6 +176,18 @@ esp_err_t esp_sleep_enable_timer_wakeup(uint64_t us)
     timer_us = us;
     return ESP_OK;
 }
+
+esp_err_t esp_light_sleep_start()
+{
+    ++light_sleep_entries;
+    if (light_wake_buttons == 0) wall_unix += timer_us / 1000000;
+    return ESP_OK;
+}
+esp_sleep_wakeup_cause_t esp_sleep_get_wakeup_cause()
+{
+    return light_wake_buttons != 0 ? ESP_SLEEP_WAKEUP_EXT1 : ESP_SLEEP_WAKEUP_TIMER;
+}
+uint64_t esp_sleep_get_ext1_wakeup_status() { return light_wake_buttons; }
 
 // Run the complete production BUSY/status functions with GPIO/command ports.
 constexpr char kTag[] = "host_epd";
@@ -296,8 +341,177 @@ static void ShortWaitCases()
     }
 }
 
+static void NightSleepCases()
+{
+    using namespace wqn;
+    using namespace wqn::power;
+    NightSleepSettings settings;
+    const int64_t midnight = 1767225600;
+    CHECK(!GetNightSleepWindow(settings, midnight, midnight).AllowsEntry(midnight));
+    settings.enabled = true;
+    const auto encoded = EncodeNightSleepSettings(settings);
+    CHECK(EncodeNightSleepSettings(DecodeNightSleepSettings(encoded)) == encoded);
+    CHECK(!DecodeNightSleepSettings(encoded | (uint64_t{1} << 32)).enabled);
+
+    const auto pre_start = GetNightSleepWindow(settings, midnight + 22 * 3600, midnight);
+    CHECK(pre_start.start_unix == midnight + 23 * 3600);
+    CHECK(pre_start.end_unix == midnight + 31 * 3600);
+    CHECK(!pre_start.AllowsEntry(pre_start.start_unix - 1));
+    CHECK(pre_start.AllowsEntry(pre_start.start_unix));
+    const auto after_midnight = GetNightSleepWindow(settings, midnight + 3600, midnight);
+    CHECK(after_midnight.start_unix == midnight - 3600);
+    CHECK(after_midnight.end_unix == midnight + 7 * 3600);
+    CHECK(after_midnight.AllowsEntry(after_midnight.end_unix - 300));
+    CHECK(!after_midnight.AllowsEntry(after_midnight.end_unix - 299));
+    CHECK(!after_midnight.AllowsEntry(after_midnight.end_unix));
+    CHECK(!GetNightSleepWindow(settings, after_midnight.end_unix, midnight)
+        .AllowsEntry(after_midnight.end_unix));
+    settings.start_minute = 60; settings.wake_minute = 120;
+    CHECK(GetNightSleepWindow(settings, midnight + 2 * 3600, midnight).start_unix ==
+        midnight + 25 * 3600);
+    settings.start_minute = settings.wake_minute;
+    CHECK(!IsValidNightSleepSettings(settings));
+    CHECK(!DecodeNightSleepSettings(EncodeNightSleepSettings(settings)).enabled);
+
+    Reset();
+    wall_unix = 1769902200;  // 2026-01-31 23:30:00 UTC.
+    const int64_t next_day = wall_unix + 7200;
+    deadline = monotonic_us + 100000;
+    const auto plan = ArmNightWakeSources(next_day, deadline);
+    CHECK(plan.error == ESP_OK && plan.timer_source == TimerWakeSource::kCalendarAlarmWithBackup);
+    CHECK(registers[9] == 0x30 && registers[10] == 0x01 &&
+          registers[11] == 0x01 && registers[12] == 0x80 && registers[1] == 0x02);
+    CHECK(timer_us == 7500000000ULL && (armed_mask & (1ULL << GPIO_NUM_5)) != 0);
+    DisarmWakeSources(deadline);
+    CHECK(registers[1] == 0 && timer_us == 0 && armed_mask == 0);
+
+    Reset(); rtc_active_after_arm = true; deadline = monotonic_us + 100000;
+    CHECK(ArmNightWakeSources(next_day, deadline).error == ESP_ERR_INVALID_STATE);
+    CHECK(registers[1] == 0 && armed_mask == 0 && timer_us == 0);
+    Reset(); fail_timer = true; deadline = monotonic_us + 100000;
+    CHECK(ArmNightWakeSources(next_day, deadline).error != ESP_OK);
+    CHECK(registers[1] == 0 && armed_mask == 0);
+    Reset(); fail_transfer = 8; deadline = monotonic_us + 100000;
+    CHECK(ArmNightWakeSources(next_day, deadline).error != ESP_OK);
+    CHECK(registers[1] == 0 && timer_us == 0 && armed_mask == 0);
+    Reset(); deadline = monotonic_us + 100000;
+    CHECK(ArmNightWakeSources(wall_unix + 299, deadline).error != ESP_OK);
+    CHECK(timer_calls == 0 && ext1_calls == 0);
+
+    Reset();
+    boot_wake.night_wake_unix = wall_unix + 65;
+    boot_wake.raw_cause = ESP_SLEEP_WAKEUP_TIMER;
+    light_sleep_entries = 0;
+    CompleteNightWake(true);
+    CHECK(wall_unix == boot_wake.night_wake_unix && light_sleep_entries == 3);
+    CHECK(armed_mask == 0 && timer_us == 0 && light_enabled &&
+          !SuppressHeldNightWakeButton(GPIO_NUM_0));
+
+    boot_wake.night_wake_unix = wall_unix + 60;
+    light_wake_buttons = 1ULL << GPIO_NUM_18;
+    light_sleep_entries = 0;
+    CompleteNightWake(true);
+    CHECK(wall_unix < boot_wake.night_wake_unix && light_sleep_entries == 1);
+    CHECK(SuppressHeldNightWakeButton(GPIO_NUM_18) && !SuppressHeldNightWakeButton(GPIO_NUM_0));
+
+    wall_calibrated = false;
+    light_sleep_entries = 0;
+    CompleteNightWake(true);
+    CHECK(light_sleep_entries == 0);
+}
+
+namespace wqn {
+namespace {
+
+std::atomic<uint32_t> g_night_settings{EncodeNightSleepSettings({})};
+std::atomic<uint32_t> g_night_settings_revision{1}, g_user_activity_generation{1};
+std::atomic<bool> g_night_ui_ready{true};
+std::atomic<uint32_t> g_night_notice_token{0}, g_night_notice_presented{0};
+std::atomic<int64_t> g_sleep_retry_not_before_us{0}, last_activity{0};
+int64_t g_night_reminded_start_unix = 0;
+uint32_t g_night_reminded_settings = 0;
+bool pending = false;
+unsigned attempts = 0;
+constexpr TickType_t kActiveCoordinatorPollTicks = pdMS_TO_TICKS(1000);
+constexpr TickType_t kRetainedCoordinatorPollTicks = pdMS_TO_TICKS(30000);
+
+int64_t NowMs() { return monotonic_us / 1000; }
+std::atomic<int64_t>& UserActivityMsRef() { return last_activity; }
+void SetNightPending(bool value) { pending = value; }
+void PublishNightNotice(uint32_t token) { g_night_notice_token.store(token); }
+
+@@NIGHT_ATTEMPT@@
+
+void TryNightSleep(const NightSleepAttempt& attempt, uint32_t activity)
+{
+    CHECK(activity == g_user_activity_generation.load() && attempt.StillValid());
+    ++attempts;
+    ++wall_epoch;
+    CHECK(!attempt.StillValid());
+}
+
+@@NIGHT_SCHEDULER@@
+
+void EvaluateNightSleepCases()
+{
+    setenv("TZ", "UTC0", 1);
+    tzset();
+    NightSleepSettings settings;
+    settings.enabled = true;
+    g_night_settings.store(EncodeNightSleepSettings(settings));
+    wall_unix = 1767225600 + 23 * 3600 - 1;
+    monotonic_us = 400000000;
+    wall_calibrated = true;
+    CHECK(EvaluateNightSleep() == pdMS_TO_TICKS(1000) && !pending && attempts == 0);
+    ++wall_unix;
+    wall_calibrated = false;
+    EvaluateNightSleep();
+    CHECK(!pending && attempts == 0);
+    wall_calibrated = true;
+    sleep_blocked = true;
+    EvaluateNightSleep();
+    CHECK(pending && g_night_notice_token.load() == 0 && attempts == 0);
+
+    sleep_blocked = false;
+    EvaluateNightSleep();
+    const uint32_t token = g_night_notice_token.load();
+    CHECK(token != 0 && attempts == 0);
+    g_night_notice_presented.store(token + 1);
+    monotonic_us += 31000000;
+    EvaluateNightSleep();
+    CHECK(attempts == 0);  // No physical presentation of this token yet.
+    g_night_notice_presented.store(token);
+    EvaluateNightSleep();
+    monotonic_us += 29999000;
+    EvaluateNightSleep();
+    CHECK(attempts == 0);
+
+    last_activity.store(NowMs());
+    g_user_activity_generation.fetch_add(1);
+    EvaluateNightSleep();
+    CHECK(!pending && g_night_notice_token.load() == 0 && attempts == 0);
+    monotonic_us += kNightSleepIdleMs * 1000;
+    sync_can_wait = false;
+    EvaluateNightSleep();
+    CHECK(attempts == 0);  // A pending durable checkpoint still blocks.
+    sync_can_wait = true;
+    EvaluateNightSleep();
+    CHECK(attempts == 1 && g_night_notice_token.load() == 0);
+    usb_powered = true;
+    EvaluateNightSleep();
+    CHECK(!pending && attempts == 1);
+    usb_powered = false;
+    wall_unix = 1767225600 + 31 * 3600 - 299;
+    EvaluateNightSleep();
+    CHECK(!pending && attempts == 1);
+}
+
+}  // namespace
+}  // namespace wqn
+
 int main()
 {
-    WakeCases(); RtcBudgetCases(); ShortWaitCases();
+    WakeCases(); RtcBudgetCases(); ShortWaitCases(); NightSleepCases();
+    wqn::EvaluateNightSleepCases();
     std::printf("Wake/RTC deadline and short waits %d Hz: %u checks PASS\n", configTICK_RATE_HZ, checks);
 }

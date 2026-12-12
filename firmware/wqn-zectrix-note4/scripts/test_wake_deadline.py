@@ -53,7 +53,10 @@ def main():
 
     display = (args.display_source or root / 'components/display_service/display_service.cpp').read_text()
     fixture = (root / 'scripts/testdata/wake_deadline.cpp').read_text()
+    power = (root / 'main/power_manager.cpp').read_text()
     for marker, value in {
+        '@@NIGHT_ATTEMPT@@': function(power, 'struct NightSleepAttempt') + ';',
+        '@@NIGHT_SCHEDULER@@': function(power, 'static TickType_t EvaluateNightSleep()'),
         '@@EPD_BUSY@@': function(display, 'esp_err_t WaitBusyTimeout('),
         '@@EPD_STATUS@@': function(display, 'esp_err_t WaitPanelStatusReady('),
     }.items():
@@ -62,7 +65,10 @@ def main():
         fixture = fixture.replace(marker, value)
     headers = dict(HEADERS)
     headers['esp_log.h'] += '#define ESP_LOGD(...) FixtureLog(__VA_ARGS__)\n'
-    headers['freertos/FreeRTOS.h'] += '#define pdTICKS_TO_MS(t) ((t)*1000/FIXTURE_TICK_RATE_HZ)\n'
+    headers['freertos/FreeRTOS.h'] += (
+        '#define pdTICKS_TO_MS(t) ((t)*1000/FIXTURE_TICK_RATE_HZ)\n'
+        '#define portTICK_PERIOD_MS (1000/FIXTURE_TICK_RATE_HZ)\n'
+    )
     headers['freertos/task.h'] += 'TickType_t xTaskGetTickCount();\n'
     headers['driver/gpio.h'] = '''#pragma once
 #include "esp_err.h"
@@ -76,13 +82,18 @@ esp_err_t gpio_wakeup_enable(gpio_num_t, int);
 #include <cstdint>
 #include "esp_err.h"
 enum esp_sleep_wakeup_cause_t { ESP_SLEEP_WAKEUP_UNDEFINED, ESP_SLEEP_WAKEUP_EXT1,
-                              ESP_SLEEP_WAKEUP_TIMER };
+                              ESP_SLEEP_WAKEUP_TIMER, ESP_SLEEP_WAKEUP_GPIO };
 constexpr int ESP_EXT1_WAKEUP_ANY_LOW=0;
 esp_err_t esp_sleep_disable_wakeup_source(esp_sleep_wakeup_cause_t);
 esp_err_t esp_sleep_enable_ext1_wakeup(uint64_t, int);
 esp_err_t esp_sleep_enable_timer_wakeup(uint64_t);
 esp_err_t esp_sleep_enable_gpio_wakeup();
 '''
+    headers['esp_sleep.h'] += '''esp_err_t esp_light_sleep_start();
+esp_sleep_wakeup_cause_t esp_sleep_get_wakeup_cause();
+uint64_t esp_sleep_get_ext1_wakeup_status();
+'''
+    headers['power_manager.h'] = 'namespace wqn { bool IsUsbPowered(); }\n'
     compiler = shutil.which('g++')
     if not compiler:
         raise SystemExit('g++ unavailable')

@@ -4,6 +4,9 @@
 
 namespace wqn {
 
+void NotifyDeviceUiForNightSleep();
+void NotifyDeviceUiForPowerStatus();
+
 esp_err_t StartDeviceUiIfEnabled();
 
 // Boot recovery starts display, input and the maintenance storage owner only.

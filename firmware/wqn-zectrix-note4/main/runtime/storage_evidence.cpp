@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <new>
+#include <string_view>
 #include <sys/stat.h>
 #include <type_traits>
 #include <unistd.h>
@@ -208,9 +209,18 @@ bool FixedName(const char* name) {
     return false;
 }
 bool Selected(const char* name) {
+    const std::string_view word_name(name);
+    const bool japanese_session = word_name.size() >= 6 &&
+        word_name.substr(0, 2) == "wj" &&
+        std::string_view("qrdvihm").find(word_name[2]) != std::string_view::npos &&
+        (word_name.substr(3) == ".v1" || word_name.substr(3) == ".tmp" || word_name.substr(3) == ".bak" ||
+         word_name.substr(3) == ".cur" || word_name.substr(3) == ".ctp" ||
+         word_name.substr(3) == ".cbk");
     return FixedName(name) || std::strncmp(name, "wl", 2) == 0 ||
         std::strncmp(name, "we", 2) == 0 ||
-        std::strncmp(name, "wp_", 3) == 0 || std::strncmp(name, "np_", 3) == 0;
+        std::strncmp(name, "wp_", 3) == 0 || std::strncmp(name, "np_", 3) == 0 ||
+        word_name.substr(0, 3) == "wj_" || word_name.substr(0, 2) == "je" ||
+        japanese_session;
 }
 void PathFor(const char* name, char* path, size_t capacity) {
     std::snprintf(path, capacity, "/storage/%s", name);

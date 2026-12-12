@@ -12,6 +12,7 @@
 #include "freertos/task.h"
 
 #include "power_manager.h"  // NoteUserActivityAtMs (sleep-race linearization)
+#include "power/wake_controller.h"
 
 namespace {
 
@@ -46,6 +47,7 @@ wqn::ButtonId g_last_short_release_button = wqn::ButtonId::kNone;
 struct ButtonState {
     wqn::ButtonId id;
     gpio_num_t pin;
+    bool ignore_until_release = false;
     bool raw_pressed = false;
     bool stable_pressed = false;
     bool long_press_reported = false;
@@ -98,6 +100,10 @@ std::atomic<uint32_t> g_dropped_critical{0};
 std::atomic<uint32_t> g_coalesced_repeat{0};
 std::atomic<uint32_t> g_ring_high_water{0};
 uint32_t g_event_seq = 0;
+#if CONFIG_WQN_INK_MOTION_ENABLE
+uint32_t g_motion_input_seq = 0;
+uint8_t g_motion_held_mask = 0;
+#endif
 
 TaskHandle_t g_button_task = nullptr;
 TaskHandle_t g_ui_task_to_notify = nullptr;
@@ -133,6 +139,15 @@ void PushButtonEvent(wqn::ButtonEvent event)
     }
     taskENTER_CRITICAL(&g_ring_lock);
     event.seq = ++g_event_seq;
+#if CONFIG_WQN_INK_MOTION_ENABLE
+    const uint8_t bit = 1U << static_cast<unsigned>(event.button);
+    if (event.type == wqn::ButtonEventType::kRelease) {
+        g_motion_held_mask &= ~bit;
+    } else {
+        g_motion_input_seq = event.seq;
+        if (event.type == wqn::ButtonEventType::kPress) g_motion_held_mask |= bit;
+    }
+#endif
     // Tail coalescing: a repeat directly following a repeat of the same key
     // replaces it (menus must not replay a burst of held-key steps after the
     // UI unblocks).
@@ -224,6 +239,10 @@ wqn::ButtonEvent ClassifyButtonsOnce()
         }
 
         const bool pressed = ReadPressed(button.pin);
+        if (button.ignore_until_release) {
+            button.ignore_until_release = pressed;
+            continue;
+        }
         if (pressed != button.raw_pressed) {
             button.raw_pressed = pressed;
             button.raw_changed_at_ms = now_ms;
@@ -302,7 +321,7 @@ bool AnyButtonWindowActive()
         return true;
     }
     for (const ButtonState& button : g_buttons) {
-        if (button.raw_pressed || button.stable_pressed ||
+        if (button.ignore_until_release || button.raw_pressed || button.stable_pressed ||
             button.edge_event_pending ||
             button.raw_pressed != button.stable_pressed) {
             return true;
@@ -338,7 +357,7 @@ void ReenableIdleButtonInterrupts()
 {
     for (ButtonState& button : g_buttons) {
         if (button.isr_disabled.load(std::memory_order_acquire) &&
-            !button.raw_pressed && !button.stable_pressed) {
+            !button.ignore_until_release && !button.raw_pressed && !button.stable_pressed) {
             // Clear before enabling: an asserted line can immediately enter
             // the ISR again and publish a new disabled state.
             button.isr_disabled.store(0, std::memory_order_release);
@@ -372,6 +391,17 @@ void ButtonInputTask(void*)
 
 namespace wqn {
 
+#if CONFIG_WQN_INK_MOTION_ENABLE
+bool ButtonInputIdleForMotion(uint32_t focus_seq)
+{
+    taskENTER_CRITICAL(&g_ring_lock);
+    const bool idle = g_motion_held_mask == 0 && g_ring_count == 0 &&
+        (focus_seq == 0 || focus_seq == g_motion_input_seq);
+    taskEXIT_CRITICAL(&g_ring_lock);
+    return idle;
+}
+#endif
+
 esp_err_t InitButtonInput()
 {
     gpio_config_t config = {};
@@ -389,8 +419,9 @@ esp_err_t InitButtonInput()
     const int64_t now_ms = NowMs();
     for (ButtonState& button : g_buttons) {
         const bool pressed = ReadPressed(button.pin);
-        button.raw_pressed = pressed;
-        button.stable_pressed = pressed;
+        button.ignore_until_release = pressed && power::SuppressHeldNightWakeButton(button.pin);
+        button.raw_pressed = pressed && !button.ignore_until_release;
+        button.stable_pressed = button.raw_pressed;
         button.long_press_reported = false;
         button.raw_changed_at_ms = now_ms;
         button.stable_changed_at_ms = now_ms;

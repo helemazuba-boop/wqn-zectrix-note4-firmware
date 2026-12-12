@@ -34,7 +34,8 @@ MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 CHUNK_BYTES = 65536
 REQUEST_ID = re.compile(r'[A-Za-z0-9_-]{16,64}\Z', re.ASCII)
 UUID = re.compile(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\Z', re.ASCII)
-DESCRIPTOR_NAME = re.compile(r'(wl|we)([0-9a-fA-F]{24})\.(v1|tmp|bak)\Z', re.ASCII)
+DESCRIPTOR_NAME = re.compile(r'(wl|we|je)([0-9a-fA-F]{24})\.(v1|tmp|bak)\Z', re.ASCII)
+JAPANESE_SESSION_PATH = re.compile(r'wj[qrdvihm]\.(?:v1|tmp|bak|cur|ctp|cbk)\Z', re.ASCII)
 
 
 @dataclass(frozen=True)
@@ -88,7 +89,9 @@ def source_names(domain, observed_names=()):
     # Preserve malformed/future names as opaque evidence, never replay proof.
     discovered = set()
     for name in observed_names:
-        if domain != 'word' or not isinstance(name, str) or not name.startswith(('wl', 'we')):
+        if domain != 'word' or not isinstance(name, str):
+            continue
+        if not (name.startswith(('wl', 'we', 'je')) or JAPANESE_SESSION_PATH.fullmatch(name)):
             continue
         if '/' in name or '\\' in name or '\0' in name:
             raise ValueError('unsafe word descriptor path')
@@ -97,9 +100,12 @@ def source_names(domain, observed_names=()):
             raise ValueError('descriptor inventory exceeds capture bound; preserve the raw image')
     for name in sorted(discovered):
         match = DESCRIPTOR_NAME.fullmatch(name)
-        if name in ('welig.v1', 'welig.tmp', 'welig.bak'):
+        if JAPANESE_SESSION_PATH.fullmatch(name):
+            names[name] = 'opaque-japanese-word'
+        elif name in ('welig.v1', 'welig.tmp', 'welig.bak', 'jelig.v1', 'jelig.tmp', 'jelig.bak'):
+            stem = name.partition('.')[0]
             for suffix in ('v1', 'tmp', 'bak'):
-                names[f'welig.{suffix}'] = 'personal-eligibility-cache'
+                names[f'{stem}.{suffix}'] = 'personal-eligibility-cache'
         elif match:
             for suffix in ('v1', 'tmp', 'bak'):
                 names[f'{match[1]}{match[2]}.{suffix}'] = (

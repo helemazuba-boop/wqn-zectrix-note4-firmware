@@ -263,6 +263,8 @@ def cases():
                        r'STD production session: \d+ checks, [1-9]\d* failures \(production duration/owner; host ports; NOT HIL\)'))
     result.append(Case('storage_restart_codecs', 'R-15: real in-memory protocol fixtures/codecs must pass the schema restart checkpoint',
                        'runtime', ('test_storage_restart_codecs.py',)))
+    result.append(Case('storage_restart_codecs_ja', 'R-15: real startup codecs must pass with Japanese manifest scope',
+                       'runtime', ('test_storage_restart_codecs.py', '--language', 'ja')))
     result.append(Case('restart-codecs-corrupt-fixture', 'R-15: invalid real fixture must make the actual health probe fail', 'controls',
                        ('test_storage_restart_codecs.py','--mutation','bad-bootstrap-device'), r'^fixture check failed:',
                        r'Storage restart codecs: 4 checks, [1-9]\d* failures \(production fixtures/codecs/row parser; SDK cJSON; NOT HIL\)'))
@@ -464,6 +466,8 @@ def cases():
         result.append(Case(f'raw-flash-{mutation}', 'R-08: sensitive scope, physical size and source reread cannot be bypassed', 'controls',
                            ('test_raw_flash_evidence.py', '--mutation', mutation), r'^FAIL raw-flash:',
                            r'Raw Flash evidence: \d+ scenarios, [1-9]\d* failures, 0 errors \(host SDK ports; NOT HIL\)'))
+    result.append(Case('storage_maintenance_ja', 'R-08: read-only Japanese scope and cursor evidence',
+                       'runtime', ('test_storage_maintenance.py', '--language', 'ja')))
     for mutation in ('ignore-nvs-size', 'truncate-size', 'write-open'):
         result.append(Case(f'maintenance-nvs-{mutation}', 'R-08: raw size, explicit presence and read-only evidence', 'controls',
                            ('test_storage_maintenance.py', '--mutation', mutation), r'^FAIL maintenance-nvs:',
@@ -544,6 +548,7 @@ def selftest():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--group', choices=('runtime', 'ui', 'controls', 'all'), default='all')
+    parser.add_argument('--case-list', type=Path, help='JSON array of exact case IDs to run')
     parser.add_argument('--output-dir', type=Path)
     parser.add_argument('--list', action='store_true')
     parser.add_argument('--selftest', action='store_true')
@@ -552,6 +557,14 @@ def main():
         selftest()
         return 0
     selected = [c for c in cases() if args.group == 'all' or c.group == args.group]
+    if args.case_list:
+        names = json.loads(args.case_list.read_text(encoding='utf-8'))
+        available = {case.name: case for case in selected}
+        if (not isinstance(names, list) or not names or
+                any(not isinstance(name, str) or name not in available for name in names) or
+                len(set(names)) != len(names)):
+            parser.error('--case-list must contain unique IDs from the selected case inventory')
+        selected = [available[name] for name in names]
     if args.list:
         print(json.dumps([dict(name=c.name, fault_model=c.model, group=c.group, command=list(c.args))
                           for c in selected], indent=2))

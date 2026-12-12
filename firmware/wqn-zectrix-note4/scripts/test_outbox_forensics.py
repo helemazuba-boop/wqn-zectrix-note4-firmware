@@ -228,15 +228,19 @@ class ForensicsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             directory=Path(tmp); source=self.new_export(directory,'word')
             round_cache='we'+'a'*24+'.tmp'
-            for name in ('welig.v1',round_cache,'weunknown.future'):
+            japanese_cache = 'je'+'b'*24+'.tmp'
+            names = ('welig.v1', round_cache, 'weunknown.future', 'jelig.v1', japanese_cache, 'wjq.cur')
+            for name in names:
                 (source/name).write_bytes(b'opaque-personal-cache\0\xff')
             output=directory/'bundle';taken=FORENSICS.capture(source,output,'word',True)
             manifest=json.loads((output/'manifest.json').read_text())
-            for name in ('welig.v1',round_cache,'weunknown.future'):
+            for name in names:
                 self.assertIn(name,manifest['files'], 'personal cache was omitted from capture')
                 self.assertEqual((output/name).read_bytes(),(source/name).read_bytes())
                 self.assertNotIn('analysis',manifest['files'][name])
             self.assertEqual(manifest['files'][round_cache]['category'],'personal-eligibility-cache')
+            self.assertEqual(manifest['files'][japanese_cache]['category'],'personal-eligibility-cache')
+            self.assertEqual(manifest['files']['wjq.cur']['category'],'opaque-japanese-word')
             self.assertFalse(manifest['repair_authorized'])
             self.assertEqual(FORENSICS.verify(output,taken['manifest_sha256'])['status'],'verified')
 

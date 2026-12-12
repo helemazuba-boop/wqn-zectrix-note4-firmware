@@ -62,6 +62,8 @@ const char* AppEventKindName(AppEventKind event)
             return "flash";
         case AppEventKind::kAgentSnapshot:
             return "agent";
+        case AppEventKind::kStatusBar:
+            return "status-bar";
         case AppEventKind::kClockMinute:
             return "clock-minute";
         case AppEventKind::kStatusEditTimeout:
@@ -139,7 +141,10 @@ void UiRuntime::Initialize(wqn::AppState&& initial_state)
 {
     state_ = std::move(initial_state);
     state_.navigation = {};
+    word_boundary_pending_ = false;
     state_.settings.sync_confirm_pending = false;
+    next_signal_sample_ms_ = 0;
+    next_battery_sample_ms_ = 0;
     settings_provision_phase_ = wqn::ProvisionState::kIdle;
     settings_provision_active_ = false;
     settings_provision_ssid_.clear();
@@ -178,7 +183,8 @@ UiUpdate UiRuntime::DispatchButton(
     }
     if (wqn::HasBufferedWordObservations(state_.word_app) &&
         event.type == wqn::ButtonEventType::kLongPress &&
-        event.button == wqn::ButtonId::kConfirm && !state_.navigation.visible &&
+        event.button == wqn::ButtonId::kConfirm && state_.screen == wqn::UiScreen::kWord &&
+        !state_.navigation.visible && !state_.navigation.word_exit_pending &&
         (state_.navigation.blocked_mask & (1U << static_cast<unsigned>(event.button))) == 0) {
         if (!word_boundary_pending_) {
             word_boundary_pending_ = true;
@@ -190,6 +196,8 @@ UiUpdate UiRuntime::DispatchButton(
         return FinishEvent(AppEventKind::kButton, RefreshSchedule::kSelection, true);
     }
     const RefreshSchedule refresh = ApplyButtonEvent(event, event_time_ms, &state_);
+    // Opening the global menu supersedes any earlier deferred Word pause.
+    if (state_.navigation.visible) word_boundary_pending_ = false;
     RetainTimeAppState(state_.time_app);
     return FinishEvent(
         AppEventKind::kButton, refresh, refresh != RefreshSchedule::kNone);
@@ -398,64 +406,49 @@ bool UiRuntime::TakeWordObservationEffect(
         advanced_session);
 }
 
-UiUpdate UiRuntime::DispatchWordObservationPersistResult(
-    esp_err_t result, uint32_t operation_id)
+UiUpdate UiRuntime::DispatchWordObservationPersistResult(const PersistResultReceipt& receipt)
 {
-    if (state_.word_app.session.batch_operation_id == operation_id &&
-        state_.word_app.session.batch_in_flight != 0) {
-        const bool applied = wqn::ApplyWordObservationBatchResult(&state_.word_app, result,
-            operation_id, esp_timer_get_time() / 1000);
-        if (applied && result == ESP_OK) wqn::services::RequestWordOutboxUpload();
-        RefreshSchedule boundary_refresh = RefreshSchedule::kNone;
-        if (applied && result == ESP_OK && !wqn::HasBufferedWordObservations(state_.word_app) &&
-            !state_.word_app.session.observation_effect_ready && word_boundary_pending_) {
-            word_boundary_pending_ = false;
-            // Apply the original navigation/pause gesture once, only after
-            // all buffered events are durable. No second user press required.
-            boundary_refresh = ApplyButtonEvent(word_boundary_event_, esp_timer_get_time() / 1000, &state_);
-        }
-        BuildHomeSummary(&state_);
-        return FinishEvent(AppEventKind::kWordObservationPersist,
-            StrongerSchedule(boundary_refresh,
-                state_.screen == wqn::UiScreen::kWord ? RefreshSchedule::kSelection : RefreshSchedule::kNone),
-            applied);
-    }
-    // [persist-worker] Bind the result to the word state it was taken from.
-    // The worker ran async; the user may have left the scoped page or switched
-    // decks (ResetWordSessionsForScopeChange resets the session, clearing the
-    // expected id and commit_state). Applying then would install a stale/empty
-    // advanced session over freshly-reset state. Drop it (log), but the caller
-    // still acks the mailbox so the pool slot frees.
-    const wqn::WordSessionState& session = state_.word_app.session;
-    if (session.commit_state != wqn::WordObservationCommitState::kPersisting ||
-        session.pending_persist_operation_id != operation_id) {
-        ESP_LOGW(kTag,
-                 "stale word persist result: op=%lu expected=%lu state=%d",
-                 static_cast<unsigned long>(operation_id),
+    const auto& session = state_.word_app.session;
+    const bool batch = session.batch_in_flight != 0 && session.batch_operation_id == receipt.operation_id;
+    bool applied = false;
+    if (batch) {
+        applied = wqn::ApplyWordObservationBatchResult(&state_.word_app, receipt.result,
+            receipt.operation_id, esp_timer_get_time() / 1000);
+    } else if (session.commit_state == wqn::WordObservationCommitState::kPersisting &&
+               session.pending_persist_operation_id == receipt.operation_id) {
+        wqn::ApplyWordObservationCommitResult(&state_.word_app, receipt.result);
+        applied = true;
+    } else {
+        ESP_LOGW(kTag, "stale word persist result: op=%lu expected=%lu state=%d",
+                 static_cast<unsigned long>(receipt.operation_id),
                  static_cast<unsigned long>(session.pending_persist_operation_id),
                  static_cast<int>(session.commit_state));
-        return FinishEvent(
-            AppEventKind::kWordObservationPersist, RefreshSchedule::kNone, false);
     }
-    // Worker-side storage has completed; apply it on the UI task (the worker
-    // never touches AppState). The card leaves kPersisting: on success the
-    // advanced session installs and the next card shows; on failure it moves to
-    // a Confirm-to-retry state. Either way it is a content change on the word
-    // screen -> selection-level partial (never a full refresh for bookkeeping),
-    // matching the old synchronous path.
-    wqn::ApplyWordObservationCommitResult(&state_.word_app, result);
-    if (result == ESP_OK) {
-        // Outbox is the interaction boundary; upload after a quiet period only
-        // once the record is durable.
+
+    // Even a stale result must release its own slot. A scoped page exit can
+    // reserve a Word-session reset only after the observation releases it.
+    const bool acked = AckPersistResult(PersistKind::kWordObservation,
+        receipt.generation, receipt.operation_id);
+    if (!applied) return FinishEvent(AppEventKind::kWordObservationPersist, RefreshSchedule::kNone, false);
+
+    if (receipt.result == ESP_OK) {
         wqn::services::RequestWordOutboxUpload();
     } else {
-        ESP_LOGW(kTag, "word observation persist failed: %s", esp_err_to_name(result));
+        ESP_LOGW(kTag, "word observation persist failed: %s", esp_err_to_name(receipt.result));
+    }
+    RefreshSchedule boundary_refresh = RefreshSchedule::kNone;
+    if (acked && state_.navigation.word_exit_pending) {
+        boundary_refresh = FinishWordNavigationAfterSave(&state_, receipt.result);
+    } else if (acked && batch && receipt.result == ESP_OK && word_boundary_pending_ &&
+               !wqn::HasBufferedWordObservations(state_.word_app) && !session.observation_effect_ready) {
+        word_boundary_pending_ = false;
+        boundary_refresh = ApplyButtonEvent(word_boundary_event_, esp_timer_get_time() / 1000, &state_);
     }
     BuildHomeSummary(&state_);
-    const RefreshSchedule refresh = state_.screen == wqn::UiScreen::kWord
-        ? RefreshSchedule::kSelection
-        : RefreshSchedule::kNone;
-    return FinishEvent(AppEventKind::kWordObservationPersist, refresh, true);
+    return FinishEvent(AppEventKind::kWordObservationPersist,
+        StrongerSchedule(boundary_refresh,
+            state_.screen == wqn::UiScreen::kWord ? RefreshSchedule::kSelection : RefreshSchedule::kNone),
+        true);
 }
 
 UiUpdate UiRuntime::DispatchWordObservationBuffered(const std::string& request_id,
@@ -520,6 +513,9 @@ UiUpdate UiRuntime::DispatchWordCardPrefetchResult(esp_err_t result, uint32_t op
 
 UiUpdate UiRuntime::DispatchWordObservationTakeFailed()
 {
+    if (state_.word_app.session.commit_state == wqn::WordObservationCommitState::kFailed) {
+        FinishWordNavigationAfterSave(&state_, ESP_FAIL);
+    }
     // wqn::TakeWordObservationEffect already moved the session to kFailed and
     // cleared the armed effect; this only advances the revision (via
     // FinishEvent) so the failure frame is not treated as a duplicate of the
@@ -891,6 +887,31 @@ void UiRuntime::PumpDefaultDeckAutoRepair(int64_t now_ms)
         // Reserve/busy failure: intent stays armed with bounded backoff.
         ESP_LOGW(kTag, "default deck autorepair deferred: worker busy");
     }
+}
+
+UiUpdate UiRuntime::DispatchNightSleepSaveResult(esp_err_t result, uint32_t operation_id)
+{
+    auto& settings = state_.settings;
+    if (operation_id == 0 || settings.night_sleep_save_op_id != operation_id)
+        return FinishEvent(AppEventKind::kSettingsPersist, RefreshSchedule::kNone, false);
+    settings.night_sleep_save_op_id = 0;
+    if (result == ESP_OK) {
+        settings.night_sleep = settings.night_sleep_draft;
+        settings.dialog = wqn::SettingsDialog::kNone;
+        settings.notice = "夜间深睡已保存";
+    } else {
+        settings.notice = "未保存，请重试";
+    }
+    return FinishEvent(AppEventKind::kSettingsPersist, RefreshSchedule::kConfig, true);
+}
+
+UiUpdate UiRuntime::DispatchNightSleepNotice(uint32_t token)
+{
+    const bool changed = state_.night_sleep_notice != token;
+    state_.night_sleep_notice = token;
+    return FinishEvent(AppEventKind::kSettingsTick,
+                       changed ? RefreshSchedule::kImmediate : RefreshSchedule::kNone,
+                       changed);
 }
 
 UiUpdate UiRuntime::DispatchAiFollowSaveResult(esp_err_t result, uint32_t operation_id)
@@ -1433,6 +1454,39 @@ UiUpdate UiRuntime::DispatchAgentSnapshot(const wqn::AgentSessionState& snapshot
         AppEventKind::kAgentSnapshot,
         refresh,
         true);
+}
+
+UiUpdate UiRuntime::DispatchStatusBar(int64_t now_ms, bool visible, bool power_changed)
+{
+    if (!visible) {
+        // The first visible frame after a hidden page or sleep deferral must
+        // sample again, including any edge observed behind the overlay.
+        next_signal_sample_ms_ = next_battery_sample_ms_ = 0;
+        return {};
+    }
+    const bool shows_battery = state_.screen != wqn::UiScreen::kAi;
+    if (!shows_battery) next_battery_sample_ms_ = 0;
+    const bool sample_battery = shows_battery && (power_changed || now_ms >= next_battery_sample_ms_);
+    if (!sample_battery && now_ms < next_signal_sample_ms_ &&
+        state_.home.wifi_connected == wqn::services::IsConnectivityOnline()) return {};
+
+    // Link/charger notifications bypass these sampling intervals. In retained
+    // standby the UI only runs at a visible minute deadline or on a notification.
+    constexpr int64_t kSignalSampleMs = 5000;
+    constexpr int64_t kBatterySampleMs = 60000;
+    next_signal_sample_ms_ = now_ms + kSignalSampleMs;
+    if (sample_battery) next_battery_sample_ms_ = now_ms + kBatterySampleMs;
+
+    const char* old_wifi = WifiIconGlyph(state_.home);
+    const char* old_battery = BatteryIconGlyph(state_.home);
+    ReadStatusBar(&state_, sample_battery);
+    const bool changed = std::strcmp(old_wifi, WifiIconGlyph(state_.home)) != 0 ||
+        (state_.screen != wqn::UiScreen::kAi &&
+         std::strcmp(old_battery, BatteryIconGlyph(state_.home)) != 0);
+    // A clock/timer/config region can exclude the header. Compose the current
+    // page and let the EPD owner diff the actual changed pixels.
+    return FinishEvent(AppEventKind::kStatusBar,
+        changed ? RefreshSchedule::kCoalesced : RefreshSchedule::kNone, changed);
 }
 
 UiUpdate UiRuntime::DispatchClockMinute(bool panel_needs_refresh)

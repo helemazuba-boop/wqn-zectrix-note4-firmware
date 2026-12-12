@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 from test_outbox_forensics import function, section
 from test_recovery_candidate import SHA
 
@@ -91,6 +92,29 @@ esp_err_t Ordinary{domain}ForTest(const char* path,Persisted{domain}Session* s){
  return codecs
 
 
+def compile_cached(directory, flags, sources, linker_flags):
+    """Cache individual objects, then link the exact objects for this variant."""
+    deadline = time.monotonic() + 90
+    prefix_map = f'-ffile-prefix-map={directory}=.'
+    flags = ['-I.' if flag == '-I'+str(directory) else flag for flag in flags]
+    objects = []
+    for index, source in enumerate(map(Path, sources)):
+        name = str(source.relative_to(directory) if source.is_relative_to(directory) else source)
+        if source.suffix in ('.o', '.a'):
+            objects.append(name)
+            continue
+        output = f'unit-{index}.o'
+        subprocess.run(
+            ['ccache', 'g++', *flags, prefix_map, '-c', name, '-o', output],
+            cwd=directory, check=True, timeout=max(0, deadline - time.monotonic()),
+        )
+        objects.append(output)
+    subprocess.run(
+        ['g++', *objects, *linker_flags], cwd=directory,
+        check=True, timeout=max(0, deadline - time.monotonic()),
+    )
+
+
 def build(directory,mutation,fixture=None,extra_sources=(),extra_wraps=(),source_transform=None):
  sdk=Path(os.environ.get('IDF_PATH','/home/unknow/esp/esp-idf-v5.5'))
  headers={'sdkconfig.h':'#pragma once\n','esp_timer.h':'#pragma once\n#include <cstdint>\nint64_t esp_timer_get_time();\n',
@@ -114,10 +138,29 @@ def build(directory,mutation,fixture=None,extra_sources=(),extra_wraps=(),source
  flags=['-O1','-g','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-sanitize-recover=all','-fno-omit-frame-pointer','-fno-pie']
  subprocess.run(['gcc',*flags,'-I'+str(sdk/'components/esp_rom/include'),'-c',str(sdk/'components/esp_rom/linux/esp_rom_crc.c'),'-o',str(directory/'crc.o')],check=True,timeout=30)
  binary=directory/'native'
- subprocess.run(['g++','-std=c++17',*flags,'-no-pie','-DWQN_WORD_STUDY_SCHEMA_SHA256="host"','-DWQN_NOTE_STUDY_SCHEMA_SHA256="host"','-DWQN_DEVICE_CONTROL_SCHEMA_SHA256="host"','-DWQN_PROBLEM_STUDY_SCHEMA_SHA256="host"',
-  '-I'+str(directory),'-I'+str(ROOT/'main'),'-I'+str(ROOT/'components/device_protocol/include'),'-I'+str(sdk/'components/esp_common/include'),'-I'+str(sdk/'components/esp_rom/include'),
-  *codecs,str(directory/'runtime.cpp'),str(directory/'eligibility.cpp'),str(fixture or ROOT/'scripts/testdata/recovery_session_source.cpp'),*[str(p) for p in extra_sources],str(ROOT/'scripts/testdata/session_allocation_monitor.cpp'),str(directory/'crc.o'),'-lcrypto','-o',str(binary),
-  *['-Wl,--wrap='+n for n in ['open','read','__read_chk','fstat','stat','close',*extra_wraps]]],check=True,timeout=90)
+ compile_flags=[
+     '-std=c++17', *flags,
+     '-DWQN_WORD_STUDY_SCHEMA_SHA256="host"', '-DWQN_NOTE_STUDY_SCHEMA_SHA256="host"',
+     '-DWQN_DEVICE_CONTROL_SCHEMA_SHA256="host"', '-DWQN_PROBLEM_STUDY_SCHEMA_SHA256="host"',
+     '-I'+str(directory), '-I'+str(ROOT/'main'), '-I'+str(ROOT/'components/device_protocol/include'),
+     '-I'+str(sdk/'components/esp_common/include'), '-I'+str(sdk/'components/esp_rom/include'),
+ ]
+ sources=[
+     *codecs, directory/'runtime.cpp', directory/'eligibility.cpp',
+     fixture or ROOT/'scripts/testdata/recovery_session_source.cpp', *extra_sources,
+     ROOT/'scripts/testdata/session_allocation_monitor.cpp', directory/'crc.o',
+ ]
+ linker_flags=[
+     '-lcrypto', '-o', str(binary),
+     *['-Wl,--wrap='+name for name in ['open','read','__read_chk','fstat','stat','close',*extra_wraps]],
+ ]
+ if os.environ.get('WQN_HOST_CCACHE') == '1':
+     compile_cached(directory, compile_flags, sources, [*flags, '-no-pie', *linker_flags])
+ else:
+     subprocess.run(
+         ['g++', *compile_flags, '-no-pie', *map(str, sources), *linker_flags],
+         check=True, timeout=90,
+     )
  return binary
 
 

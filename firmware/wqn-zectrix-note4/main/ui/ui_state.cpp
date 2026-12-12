@@ -52,6 +52,20 @@ bool TimeAppStructureChanged(const wqn::TimeAppState& before, const wqn::TimeApp
            before.config_mode != after.config_mode || before.pomodoro_phase != after.pomodoro_phase;
 }
 
+void ReadStatusBar(wqn::UiState* state, bool sample_battery)
+{
+    auto& home = state->home;
+    home.wifi_connected = wqn::services::IsConnectivityOnline();
+    home.wifi_rssi = home.wifi_connected ? wqn::services::GetConnectivityRssi() : 0;
+    state->status.wifi_connected = home.wifi_connected;
+    BatteryReading battery = {};
+    if (sample_battery && ReadBatteryStatus(&battery)) {
+        home.battery_percent = battery.percent;
+        home.charging = battery.charging;
+        home.full = battery.full && battery.external_power_present;
+    }
+}
+
 void UpdateHomeAiSummary(wqn::UiState* state, int64_t now_ms)
 {
     if (state == nullptr) return;
@@ -98,19 +112,9 @@ void BuildHomeSummary(wqn::UiState* state)
         return;
     }
 
-    wqn::HomeSummary home;
-    home.wifi_label = state->status.wifi_connected ? "WiFi" : "离线";
-    home.wifi_connected = state->status.wifi_connected;
-    home.wifi_rssi = wqn::services::GetConnectivityRssi();
-    BatteryReading battery = {};
-    if (ReadBatteryStatus(&battery)) {
-        home.battery_label = BatteryLabel(battery);
-        home.battery_percent = battery.percent;
-        home.charging = battery.charging;
-        home.full = battery.full && battery.external_power_present;
-    } else {
-        home.battery_label = "--%";
-    }
+    auto& home = state->home;
+    home.study = {};
+    home.notice.clear();
 
     // UI contract: one line only. Source priority is pomodoro > countdown > clock.
     home.primary_time_line = ChooseHomePrimaryTimeLine(state->time_app);
@@ -151,7 +155,6 @@ void BuildHomeSummary(wqn::UiState* state)
         }
     }
 
-    state->home = std::move(home);
     UpdateHomeAiSummary(state, esp_timer_get_time() / 1000);
     wqn::ClampUiSelection(state);
 }
@@ -251,6 +254,7 @@ bool LoadUiState(wqn::UiState* state, bool restore_screen_from_rtc)
     state->status.wifi_connected = false;
 #endif
 
+    if (restore_screen_from_rtc) ReadStatusBar(state, true);
     UpdateSettingsDiagnostics(state);
     if (restore_screen_from_rtc) {
         // [ai-follow][detail] Boot seeding for the two settings that live in a

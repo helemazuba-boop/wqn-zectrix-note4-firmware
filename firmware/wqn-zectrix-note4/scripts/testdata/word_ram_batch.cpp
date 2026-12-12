@@ -89,7 +89,10 @@ bool Accept(WordAppState* state,int64_t at,Action action=Action::kKnown) {
     state->card_phase=WordCardPhase::kPersisting;
     return BufferWordObservationEffect(state,"request-"+std::to_string(sequence),"time",at);
 }
+@@WORD_NAVIGATION_TEST@@
+
 int main() {
+    CheckWordNavigationAfterSave();
     auto state=Initial();
     std::vector<DurableWordObservation> batch; PersistedWordSession advanced;
     Check(Accept(&state,0) && state.session.persisted.remote.next_sequence==1 &&

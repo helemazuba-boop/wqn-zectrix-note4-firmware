@@ -1,4 +1,5 @@
 #include "wqn_api.h"
+#include "device_protocol/word_edition.h"
 
 #include <algorithm>
 #include <array>
@@ -1484,7 +1485,7 @@ esp_err_t FetchWordPackManifest(
     }
     protocol::word_study_v1::ManifestData data;
     protocol::v3::Error error;
-    const esp_err_t parse_result = protocol::word_study_v1::ParseManifestResponse(
+    const esp_err_t parse_result = protocol::word_study_v1::ParseDeviceManifestResponse(
         body, metadata.request_id, &data, &error);
     NormalizeProtocolHttpError(status_code, &error);
     if (status_code != 200 || parse_result != ESP_OK) {

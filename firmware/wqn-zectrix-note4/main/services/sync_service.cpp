@@ -1,4 +1,5 @@
 #include "services/sync_service.h"
+#include "device_protocol/word_edition.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1568,6 +1569,13 @@ esp_err_t EnsureSyncJournalLoaded()
         return result;
     }
     bool journal_changed = false;
+    if (g_sync_journal.word_packs_japanese != wqn::protocol::word_edition::kJapanese) {
+        // A revision applied by the previous edition says nothing about
+        // this edition's pack cache. Keep control cursors and all outbox state.
+        g_sync_journal.word_packs = {};
+        g_sync_journal.word_packs_japanese = wqn::protocol::word_edition::kJapanese;
+        journal_changed = true;
+    }
     const auto recover = [&](wqn::SyncJournalContentState* state) {
         if (state->phase == wqn::SyncJournalPhase::kFetching ||
             state->phase == wqn::SyncJournalPhase::kInstalling) {
@@ -3983,6 +3991,18 @@ void NotifyAutoSyncIntervalChanged(uint32_t minutes)
     }
 #else
     (void)minutes;
+#endif
+}
+
+bool CanDeferSyncUntilNightWake()
+{
+#if CONFIG_WQN_WIFI_STA_ENABLE
+    constexpr uint32_t interactive_reasons = kFullSyncManual | kFullSyncCredentials;
+    return (g_full_sync_reasons.load(std::memory_order_acquire) & interactive_reasons) == 0 &&
+        g_sync_journal_retry_not_before_ms.load(std::memory_order_acquire) == 0 &&
+        g_control_journal_retry_not_before_ms.load(std::memory_order_acquire) == 0;
+#else
+    return true;
 #endif
 }
 
