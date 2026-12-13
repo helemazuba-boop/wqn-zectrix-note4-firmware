@@ -1,0 +1,108 @@
+{
+  "schema_version": 1,
+  "description": "README product illustrations composed from native host-rendered firmware UI fixtures; not physical device captures.",
+  "assets": [
+    {
+      "path": "assets/readme/agent.webp",
+      "sha256": "74bee5f527c548ce794fdeba23f291618afc86d265f15dde4c57ce01206edb9a",
+      "origin": "native-host-renderer-refresh",
+      "source_ref": "v1.0.0",
+      "source_commit": "d32f7362022a31ac786b2c5e1c73cc8c37ba7b8f",
+      "source": "agent/picker-first.pgm"
+    },
+    {
+      "path": "assets/readme/badges/epaper.svg",
+      "sha256": "335ad14eb5e9cfde65cd3c621af7dcd2ec549fd8dd83dc5e14ec49271d8c5f16",
+      "origin": "README technology badge"
+    },
+    {
+      "path": "assets/readme/badges/idf.svg",
+      "sha256": "b5678719cb26ccf011c3b22b8e2b1b4b4795a0ff9b0ff841477a6266d32471af",
+      "origin": "README technology badge"
+    },
+    {
+      "path": "assets/readme/badges/mcu.svg",
+      "sha256": "c1cb847825e83015877788c4d0e8a1711f5f79f8df11977aac52155d684caa0c",
+      "origin": "README technology badge"
+    },
+    {
+      "path": "assets/readme/hero.webp",
+      "sha256": "4814cfaef1817235f25e1ed904c6ad034205dc44173023cbea94dce61100592c",
+      "origin": "original-product-composite",
+      "source_commit_verified": false
+    },
+    {
+      "path": "assets/readme/home.webp",
+      "sha256": "a8c1a574405953025787a824e883180d13aa3bf06e80560281fbbcae33565570",
+      "origin": "original-native-framebuffer",
+      "source": "home/home-1-0.pbm",
+      "source_frame_sha256": "c7634a4ed10fe8c46a613ec711ba3ca4a99755b20677eaf5aa3cc957de0f26b9",
+      "source_commit_verified": false
+    },
+    {
+      "path": "assets/readme/note-library.webp",
+      "sha256": "72195178eb053351f4ec925c3ae29f399d28bd13cadc1d5791820de64d2f3d69",
+      "origin": "native-host-renderer-refresh",
+      "source_ref": "v1.0.0",
+      "source_commit": "d32f7362022a31ac786b2c5e1c73cc8c37ba7b8f",
+      "source": "note/notebooks.pgm"
+    },
+    {
+      "path": "assets/readme/problem-list.webp",
+      "sha256": "fb955b3da56b20ec86d948b378dfd891510fa4704ab2f0da307cb83c9477c595",
+      "origin": "native-host-renderer-refresh",
+      "source_ref": "v1.0.0",
+      "source_commit": "d32f7362022a31ac786b2c5e1c73cc8c37ba7b8f",
+      "source": "problem/list-head.pgm"
+    },
+    {
+      "path": "assets/readme/problem-review.webp",
+      "sha256": "3fd18b3f3a1dc15ca4647cbce93b1480c965c0445c30277e9046e6777bb2cca3",
+      "origin": "native-host-renderer-refresh",
+      "source_ref": "v1.0.0",
+      "source_commit": "d32f7362022a31ac786b2c5e1c73cc8c37ba7b8f",
+      "sources": [
+        "problem-list.webp",
+        "problem-verdict.webp"
+      ]
+    },
+    {
+      "path": "assets/readme/problem-verdict.webp",
+      "sha256": "9e48472887eb9728b61d94ca983c75828959999ab376605e852afc507a547219",
+      "origin": "native-host-renderer-refresh",
+      "source_ref": "v1.0.0",
+      "source_commit": "d32f7362022a31ac786b2c5e1c73cc8c37ba7b8f",
+      "source": "problem/verdict-0.pgm"
+    },
+    {
+      "path": "assets/readme/settings.webp",
+      "sha256": "5ffac2c35a73af2c79192503da65793bfe5ecc561a97d4a08d288ba79a52da59",
+      "origin": "native-host-renderer-refresh",
+      "source_ref": "v1.0.0",
+      "source_commit": "d32f7362022a31ac786b2c5e1c73cc8c37ba7b8f",
+      "source": "settings/dev-0/about.pgm"
+    },
+    {
+      "path": "assets/readme/std-confirm.webp",
+      "sha256": "da1f5d6779dc18d837a6ef5728eea41b9807486d0346e19e234cce4d6586cdf8",
+      "origin": "original-native-framebuffer",
+      "source": "agent/std-write-confirmation.pgm",
+      "source_frame_sha256": "d1f718e1201ed92ea44f3019b62c0fed21bf6e964c572ee2f0a416c236aa5a78",
+      "source_commit_verified": false
+    },
+    {
+      "path": "assets/readme/todo.webp",
+      "sha256": "ad997401c45867a9265734e1ee136a89c33485fdfa5857ba2200cfce1d353252",
+      "origin": "native-host-renderer-refresh",
+      "source_ref": "v1.0.0",
+      "source_commit": "d32f7362022a31ac786b2c5e1c73cc8c37ba7b8f",
+      "source": "todo/list.pgm"
+    },
+    {
+      "path": "assets/readme/word-study.webp",
+      "sha256": "03c357a392f0190987cec5b7489664b1ada078aa8184c197039c84eafa3faf08",
+      "origin": "original-product-composite",
+      "source_commit_verified": false
+    }
+  ]
+}
