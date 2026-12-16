@@ -37,8 +37,11 @@ void CaptureWakeContext(
     context.sleep_snapshot_valid = LoadSleepSnapshot(&sleep_snapshot);
     if (context.sleep_snapshot_valid) {
         context.sleep_generation = sleep_snapshot.generation;
+        context.previous_sleep_mode = sleep_snapshot.mode;
         context.consecutive_sleep_cycles = sleep_snapshot.consecutive_cycles;
         context.requested_timer_wakeup = sleep_snapshot.timer_wakeup_enabled;
+        context.requested_display_timer_wakeup =
+            sleep_snapshot.timer_wakeup_for_display;
     }
 
     if (context.raw_cause == ESP_SLEEP_WAKEUP_TIMER) {
@@ -84,6 +87,8 @@ void CaptureWakeContext(
     context.panel_cache_trusted =
         context.deep_sleep_resume && context.sleep_snapshot_valid &&
         IsResetCacheSafe(context.reset_reason);
+    if (context.panel_cache_trusted && context.reset_reason == ESP_RST_DEEPSLEEP)
+        context.night_wake_unix = sleep_snapshot.night_wake_unix;
     g_wake_context = context;
 }
 

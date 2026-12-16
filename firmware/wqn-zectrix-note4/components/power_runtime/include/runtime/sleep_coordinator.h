@@ -28,6 +28,20 @@ const char* SleepBlockerName(SleepBlocker blocker);
 // The shared ESP_PM_NO_LIGHT_SLEEP lock is held while at least one lease exists.
 esp_err_t InitSleepCoordinator();
 
+// Hold after quiesce, before configuring deep-sleep wake timers. ESP-PM
+// uses the same RTC wake timer when it enters automatic light sleep.
+class DeepSleepWakeGuard {
+public:
+    DeepSleepWakeGuard();
+    ~DeepSleepWakeGuard();
+    DeepSleepWakeGuard(const DeepSleepWakeGuard&) = delete;
+    DeepSleepWakeGuard& operator=(const DeepSleepWakeGuard&) = delete;
+    bool locked() const { return locked_; }
+
+private:
+    bool locked_;
+};
+
 // Short-lived ownership token for CPU-bound foreground work. This requests
 // the configured maximum CPU frequency without disabling DFS globally. Keep
 // its scope narrow; work that must also block sleep still needs a SleepLease.
@@ -72,10 +86,19 @@ public:
         const char* file = "unknown",
         int line = 0);
 
+    // Only storage work explicitly started by the current sleep preparation
+    // may acquire while quiescing. A stale/zero generation is rejected. This
+    // lease survives a timed-out caller and blocks a new normal sleep attempt.
+    static SleepLease TryAcquireStoragePreparation(
+        uint32_t generation, const char* holder, const char* file, int line);
+
     explicit operator bool() const { return active_; }
     void Reset();
 
 private:
+    static SleepLease TryAcquireInternal(
+        SleepBlocker blocker, const char* holder, const char* file, int line,
+        uint32_t preparation_generation);
     explicit SleepLease(SleepBlocker blocker, uint8_t slot, uint32_t lease_id)
         : blocker_(blocker), slot_(slot), lease_id_(lease_id), active_(true)
     {
@@ -95,7 +118,6 @@ bool TryBeginSleepQuiesce(uint32_t generation);
 bool BeginEmergencySleepQuiesce(uint32_t generation);
 void CancelSleepQuiesce(uint32_t generation);
 bool IsSleepQuiescing();
-uint32_t CurrentSleepGeneration();
 bool HasActiveSleepBlockers();
 uint32_t ActiveSleepBlockerCount(SleepBlocker blocker);
 void LogLongHeldSleepLeases(int64_t now_us, int64_t warning_after_us);

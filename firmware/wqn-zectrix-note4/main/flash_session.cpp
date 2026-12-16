@@ -7,18 +7,22 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "audio_player.h"
 #include "audio_capture.h"
 #include "ai_history.h"
 #include "cJSON.h"
 #include "config.h"
+#include "voice_endpoint.h"
+#include "device_protocol/json_depth_guard.h"
 #include "esp_check.h"
 #include "esp_crt_bundle.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_websocket_client.h"
 #include "esp_tls.h"
@@ -26,10 +30,18 @@
 #include "freertos/ringbuf.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "psram_task_stack.h"
+#include "flash_uplink_queue.h"
+#include "flash_frame_assembly.h"
 #include "services/audio_service.h"
 #include "services/connectivity_service.h"
 #include "storage.h"
-#include "audio_volume.h"
+
+namespace wqn {
+esp_err_t StartFlashSessionNow(uint32_t generation);
+esp_err_t StopFlashSessionNow();
+void ProcessFlashControlCommands();
+}
 
 namespace {
 
@@ -48,7 +60,7 @@ void HandleV2DownlinkAudio(const uint8_t* data, size_t len,
 //   * Subproto:  wqn-flash-v2
 //   * Auth:      Bearer {access_token} (same long-term token as the v2 SSE path)
 //   * Uplink:    binary frames (0x02).  Frame layout is a 24-byte little-endian
-//                header followed by raw PCM s16le mono audio at 16 kHz:
+//                header followed by raw PCM s16le mono audio at 24 kHz:
 //                  [u32 magic      = 0x57464C56  ('WFLV')]
 //                  [u16 version    = 2]
 //                  [u16 flags      = 0x0001 stream | 0x0002 final]
@@ -57,20 +69,17 @@ void HandleV2DownlinkAudio(const uint8_t* data, size_t len,
 //                  [u32 channels   = 1]
 //                  [u32 reserved   = 0]
 //                  [audio bytes ...]
-//   * Downlink:  binary frames containing Opus (24 kHz) for TTS playback OR
+//   * Downlink:  binary frames containing PCM16 (24 kHz) for TTS playback OR
 //                text frames containing JSON control events (`session.ready`,
 //                `text.delta`, `tool.*`, `state`, `error`, `done`).  The
 //                MagicByte in the first 4 bytes lets us route: 'WFLV' + ver=2
 //                means audio; 'WFCJ' + ver=2 means JSON control.
 // ============================================================================
 #if CONFIG_WQN_FLASH_PROTOCOL_V2
-constexpr char kWsHost[] = WQN_API_BASE_HOST;        // https://wqn.helema.cn
-constexpr char kWsPath[] = WQN_FLASH_WS_PATH;        // /api/esp32/realtime
 constexpr char kWsSubprotocol[] = WQN_FLASH_WS_SUBPROTOCOL;  // wqn-flash-v2
 constexpr char kDefaultVoice[] = WQN_FLASH_VOICE;
 constexpr char kDefaultInstructions[] = WQN_FLASH_DEFAULT_INSTRUCTIONS;
 constexpr uint32_t kAudioFrameMagic = 0x57464C56u;   // 'W','F','L','V'
-constexpr uint32_t kControlFrameMagic = 0x5746434Au; // 'W','F','C','J'
 constexpr uint16_t kFrameVersion = 2;
 constexpr uint16_t kFlagStream = 0x0001;
 constexpr uint16_t kFlagFinal = 0x0002;
@@ -82,14 +91,16 @@ constexpr char kDefaultVoice[] = "qingchunshaonv";
 
 constexpr int kSampleRate = 24000;
 constexpr int kChunkFrames = 360;
-constexpr int kChunkBytes = kChunkFrames * 2;
-constexpr int kChunkIntervalMs = 15;
 
-constexpr int kMaxReconnectAttempts = 3;
-constexpr TickType_t kWifiReadyWait = pdMS_TO_TICKS(15000);
+constexpr TickType_t kWifiReadyWait = pdMS_TO_TICKS(35000);
 constexpr TickType_t kWsConnectTimeout = pdMS_TO_TICKS(20000);
 constexpr uint32_t kLifecycleTaskStackBytes = 8192;
 constexpr UBaseType_t kLifecycleTaskPriority = 6;
+constexpr uint32_t kPlaybackTaskStackBytes = 4096;
+constexpr uint32_t kStreamTaskStackBytes = 8192;
+constexpr uint32_t kUplinkTaskStackBytes = 8192;
+constexpr int64_t kUplinkDrainBudgetUs = 3000000;
+using FlashUplink = wqn::FlashUplinkQueue<192, 360>;
 
 enum class InternalStatus {
     kIdle,
@@ -99,16 +110,44 @@ enum class InternalStatus {
     kError,
 };
 
+struct FlashToolCard {
+    std::string call_id;
+    wqn::ChatMessageId message_id = wqn::kInvalidChatMessageId;
+    int64_t started_ms = 0;
+    bool completed = false;
+};
+
 struct FlashState {
     SemaphoreHandle_t mutex = nullptr;
     InternalStatus status = InternalStatus::kIdle;
     bool button_pressed = false;
+    // One admitted press plus its release. A release cannot be displaced by
+    // repeated input while the lifecycle owner is draining/sending FINAL.
+    bool ptt_admitted = false;
+    bool ptt_capture_admitted = false;
+    bool finalizing = false;
+    bool ptt_press_pending = false;
+    bool ptt_release_pending = false;
+    bool ptt_release_submit = false;
+    bool ptt_ready_pending = false;
+    bool playback_abort_pending = false;
     bool capture_started = false;
     bool ws_connected = false;
     std::string user_transcript;
     std::string assistant_text;
     std::string thinking_text;
     bool history_user_committed = false;
+    wqn::ChatMessageId user_message_id = wqn::kInvalidChatMessageId;
+    bool asr_done = false;
+    uint32_t turn_epoch = 0;
+    uint64_t history_after_revision = 0;
+    uint32_t server_turn_id = 0;
+    bool awaiting_server_turn = false;
+    bool accept_turn_events = false;
+    std::string assistant_response_id;
+    std::string assistant_text_source;
+    std::string last_error_history;
+    std::deque<FlashToolCard> tool_cards;
     bool thinking_done = false;
     bool turn_done_received = false;
     wqn::ChatMessageId thinking_message_id = wqn::kInvalidChatMessageId;
@@ -119,12 +158,14 @@ struct FlashState {
     int reconnect_attempts = 0;
     int64_t status_since_ms = 0;
     esp_websocket_client_handle_t ws_client = nullptr;
+    esp_websocket_client_handle_t ws_client_to_destroy = nullptr;
+    std::atomic<uint32_t> active_ws_sends{0};
     bool changed = false;
     wqn::AiTier tier = wqn::AiTier::kFlash;
     // WebSocket frame reassembly buffer for fragmented payloads
-    std::string ws_reassembly_buf;
+    wqn::FlashFrameAssembly ws_assembly;
     // Streaming audio state
-    TaskHandle_t stream_task = nullptr;
+    TaskHandle_t stream_task = nullptr; // active marker; permanent task is g_capture_task
     wqn::services::AudioChannelHandle stream_rx = nullptr;
     wqn::services::AudioChannelHandle stream_tx = nullptr;
     wqn::services::AudioBusHandle stream_i2c_bus = nullptr;
@@ -137,7 +178,7 @@ struct FlashState {
     int64_t amp_idle_due_ms = 0;
     bool amp_idle_armed = false;
     // v2 uplink frame counter
-    uint32_t uplink_seq = 0;
+    std::atomic<uint32_t> uplink_seq{0};
     // [barge-fix] uplink_seq snapshot at PTT press. If unchanged on release,
     // the user tapped too fast (<250ms) for the streaming task to capture any
     // audio -> skip the empty final frame, which would otherwise trigger a
@@ -154,7 +195,13 @@ struct FlashState {
     bool response_in_flight = false;
     bool response_started = false;  // [phase-fix] delta received for CURRENT turn
     // v2 downlink binary frame reassembly buffer
-    std::string audio_reassembly_buf;
+    std::atomic<uint32_t> playback_generation{1};
+    std::atomic<uint32_t> playback_reset_generation{0};
+    bool playback_accepting = false;
+    bool playback_epoch_valid = false;
+    uint32_t playback_epoch = 0;
+    uint32_t downlink_seq = 0;
+    bool downlink_seq_valid = false;
     // [playback-fix] Decouple I2S writes from the WebSocket event task.
     // The WS task only enqueues decoded PCM into a FreeRTOS byte ringbuffer;
     // a dedicated FlashPlaybackTask drains the ringbuffer and writes to I2S.
@@ -162,7 +209,7 @@ struct FlashState {
     // stalls the WS event loop, which would otherwise delay heartbeats and
     // subsequent response.audio.delta events.
     RingbufHandle_t playback_ringbuf = nullptr;
-    TaskHandle_t playback_task = nullptr;
+    std::atomic<TaskHandle_t> playback_task{nullptr};
     std::atomic<size_t> playback_queued_bytes{0};  // [race-fix] accessed from WS task + playback task + UI task
     std::atomic<bool> drain_playback{false};       // [drain-fix] flag set by UI task, consumed by playback task
     // [i2s-handoff] Set by StopFlashSession so FlashPlaybackTask self-exits
@@ -175,33 +222,116 @@ struct FlashState {
 
 FlashState g_flash;
 wqn::services::AudioSession g_flash_audio_session;
+// Stable copy for the active acquisition turn, protected by g_flash.mutex.
+wqn::services::AudioSession g_flash_indicator_session;
+bool g_flash_indicator_on = false;
+bool g_flash_indicator_desired = false;
+bool g_flash_indicator_dirty = false;
+wqn::services::ConnectivityDemand g_flash_connectivity_demand;
+
+class FlashWsSendRegistration {
+public:
+    explicit FlashWsSendRegistration(esp_websocket_client_handle_t client)
+        : client_(client) {}
+
+    ~FlashWsSendRegistration()
+    {
+        if (client_ != nullptr) {
+            g_flash.active_ws_sends.fetch_sub(1, std::memory_order_release);
+        }
+    }
+
+    FlashWsSendRegistration(const FlashWsSendRegistration&) = delete;
+    FlashWsSendRegistration& operator=(const FlashWsSendRegistration&) = delete;
+
+private:
+    esp_websocket_client_handle_t client_;
+};
 
 enum class FlashTerminalReason : uint8_t {
     kNone,
+    kIntentional,
     kDisconnected,
     kTransportError,
     kServerError,
+    kUplinkOverflow,
+    kFinalUnconfirmed,
+    kPlaybackIncomplete,
+    kCaptureIncomplete,
 };
 
 StaticTask_t g_lifecycle_task_tcb;
-StackType_t g_lifecycle_task_stack[
-    kLifecycleTaskStackBytes / sizeof(StackType_t)] = {};
+// Token reads execute on StorageService, not this PSRAM-backed lifecycle stack.
+StackType_t* g_lifecycle_task_stack = nullptr;
 TaskHandle_t g_lifecycle_task = nullptr;
+// These workers' stacks live in PSRAM; allocating them internally made memory
+// disappear from MALLOC_CAP_DMA.  Retain one PSRAM stack for each worker and
+// keep their TCBs in internal RAM. Capture/uplink/playback workers persist and
+// block while idle. Active markers acknowledge session-level quiescence.
+TaskHandle_t g_permanent_playback_task = nullptr;
+StaticTask_t g_playback_task_tcb;
+StackType_t* g_playback_task_stack = nullptr;
+StaticTask_t g_stream_task_tcb;
+StackType_t* g_stream_task_stack = nullptr;
+TaskHandle_t g_capture_task = nullptr;
+StaticTask_t g_uplink_task_tcb;
+StackType_t* g_uplink_task_stack = nullptr;
+TaskHandle_t g_uplink_task = nullptr;
+FlashUplink g_uplink;
+FlashUplink::Block* g_uplink_storage = nullptr;
 std::atomic<FlashTerminalReason> g_terminal_reason{
     FlashTerminalReason::kNone};
 std::atomic<bool> g_intentional_stop{false};
+std::atomic<bool> g_teardown_pending{false};
+std::atomic<bool> g_restart_after_teardown{false};
+std::atomic<uint32_t> g_session_generation{0};
+std::atomic<uint32_t> g_terminal_generation{0};
+std::atomic<bool> g_start_pending{false};
+std::atomic<uint32_t> g_start_generation{0};
 
 void SetErrorLocked(const std::string& message);
+void ApplyFlashIndicator();
+void CheckAmpIdleTail();
+void CheckFlashProgressDeadline();
+
+StackType_t* EnsurePsramTaskStack(
+    StackType_t** stack, size_t bytes, const char* owner)
+{
+    if (*stack != nullptr) {
+        return *stack;
+    }
+    *stack = static_cast<StackType_t*>(heap_caps_calloc(
+        1, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (*stack == nullptr) {
+        ESP_LOGE(kTag, "%s PSRAM task stack allocation failed: bytes=%u",
+                 owner, static_cast<unsigned>(bytes));
+        return nullptr;
+    }
+    ESP_LOGI(kTag,
+             "%s task stack retained in PSRAM: bytes=%u stack=%p dma_free=%u internal_free=%u",
+             owner, static_cast<unsigned>(bytes), *stack,
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA)),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+    return *stack;
+}
 
 const char* FlashTerminalMessage(FlashTerminalReason reason)
 {
     switch (reason) {
+        case FlashTerminalReason::kPlaybackIncomplete:
+            return "播放中断，请查看本轮结果";
+        case FlashTerminalReason::kCaptureIncomplete:
+            return "录音中断，本轮未提交";
         case FlashTerminalReason::kDisconnected:
             return "连接断开";
         case FlashTerminalReason::kTransportError:
             return "WebSocket 错误";
         case FlashTerminalReason::kServerError:
             return "服务端错误";
+        case FlashTerminalReason::kUplinkOverflow:
+            return "网络拥堵，录音未提交，请重试";
+        case FlashTerminalReason::kFinalUnconfirmed:
+            return "结果暂无法确认，请先检查原记录";
         default:
             return "Flash 会话已结束";
     }
@@ -210,24 +340,118 @@ const char* FlashTerminalMessage(FlashTerminalReason reason)
 void FlashLifecycleTask(void*)
 {
     while (true) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        const bool active = g_flash.ws_client != nullptr ||
+            g_flash.status == InternalStatus::kConnecting ||
+            g_flash.status == InternalStatus::kSessionUpdating ||
+            g_flash.ptt_admitted || g_flash_indicator_dirty ||
+            g_start_pending.load(std::memory_order_acquire) ||
+            g_teardown_pending.load(std::memory_order_acquire);
+        xSemaphoreGive(g_flash.mutex);
+        // Deadline polling belongs only to an active Flash session. Leave the
+        // retained worker asleep after teardown instead of adding idle wakes.
+        ulTaskNotifyTake(pdTRUE, active ? pdMS_TO_TICKS(100) : portMAX_DELAY);
         // Let the WebSocket event callback return before destroying its client.
         vTaskDelay(pdMS_TO_TICKS(20));
         const FlashTerminalReason reason =
             g_terminal_reason.exchange(
                 FlashTerminalReason::kNone, std::memory_order_acq_rel);
         if (reason == FlashTerminalReason::kNone) {
+            if (g_start_pending.exchange(false, std::memory_order_acq_rel)) {
+                const uint32_t generation =
+                    g_start_generation.load(std::memory_order_acquire);
+                const esp_err_t start_result =
+                    wqn::StartFlashSessionNow(generation);
+                ESP_LOGI(kTag, "Flash lifecycle stack HWM: phase=start free_bytes=%u",
+                         static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+                if (start_result != ESP_OK &&
+                    !g_teardown_pending.load(std::memory_order_acquire)) {
+                    xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+                    if (generation ==
+                        g_session_generation.load(std::memory_order_acquire)) {
+                        if (g_flash.status != InternalStatus::kError) {
+                            SetErrorLocked("Flash 会话启动失败");
+                        }
+                        g_flash_connectivity_demand.Reset();
+                    }
+                    xSemaphoreGive(g_flash.mutex);
+                }
+            }
+            ApplyFlashIndicator();
+            if (!g_teardown_pending.load(std::memory_order_acquire)) {
+                wqn::ProcessFlashControlCommands();
+                CheckFlashProgressDeadline();
+            }
+            ApplyFlashIndicator();
             continue;
         }
-        const esp_err_t stop_result = wqn::StopFlashSession();
+        const uint32_t generation =
+            g_terminal_generation.load(std::memory_order_acquire);
+        if (generation != g_session_generation.load(std::memory_order_acquire)) {
+            ESP_LOGW(kTag, "discard stale Flash teardown generation=%lu active=%lu",
+                     static_cast<unsigned long>(generation),
+                     static_cast<unsigned long>(
+                         g_session_generation.load(std::memory_order_relaxed)));
+            continue;
+        }
+
         xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-        SetErrorLocked(FlashTerminalMessage(reason));
+        const std::string detail = g_flash.error_message;
+        xSemaphoreGive(g_flash.mutex);
+        g_intentional_stop.store(true, std::memory_order_release);
+        const int64_t deadline_us = esp_timer_get_time() + 30LL * 1000 * 1000;
+        esp_err_t stop_result = ESP_FAIL;
+        uint32_t attempts = 0;
+        do {
+            ++attempts;
+            stop_result = wqn::StopFlashSessionNow();
+            if (stop_result == ESP_OK) {
+                break;
+            }
+            ESP_LOGW(kTag,
+                     "Flash teardown deferred: generation=%lu attempt=%lu error=%s",
+                     static_cast<unsigned long>(generation),
+                     static_cast<unsigned long>(attempts),
+                     esp_err_to_name(stop_result));
+            vTaskDelay(pdMS_TO_TICKS(250));
+        } while (esp_timer_get_time() < deadline_us &&
+                 generation == g_session_generation.load(std::memory_order_acquire));
+
         if (stop_result != ESP_OK) {
-            g_flash.error_message += "（清理失败：";
-            g_flash.error_message += esp_err_to_name(stop_result);
-            g_flash.error_message += "）";
+            // [audio-lease-fix] A live task may still enter a wrapper with its
+            // session token, so deleting its I2S handle would be a UAF. A
+            // controlled restart is the only bounded safe recovery after the
+            // lifecycle task has retried for 30 seconds.
+            ESP_LOGE(
+                kTag,
+                "Flash teardown stuck; controlled restart: generation=%lu attempts=%lu error=%s internal_free=%u psram_free=%u",
+                static_cast<unsigned long>(generation),
+                static_cast<unsigned long>(attempts),
+                esp_err_to_name(stop_result),
+                static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+            vTaskDelay(pdMS_TO_TICKS(100));
+            esp_restart();
+        }
+
+        g_teardown_pending.store(false, std::memory_order_release);
+        ESP_LOGI(kTag, "Flash lifecycle stack HWM: phase=stop free_bytes=%u",
+                 static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+        g_intentional_stop.store(false, std::memory_order_release);
+        const bool restart =
+            g_restart_after_teardown.exchange(false, std::memory_order_acq_rel);
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        if (reason != FlashTerminalReason::kIntentional) {
+            SetErrorLocked(reason == FlashTerminalReason::kServerError && !detail.empty() ? detail : FlashTerminalMessage(reason));
         }
         xSemaphoreGive(g_flash.mutex);
+        if (restart) {
+            const esp_err_t restart_result = wqn::StartFlashSession();
+            if (restart_result != ESP_OK) {
+                ESP_LOGW(kTag, "Flash reconnect after teardown failed: %s",
+                         esp_err_to_name(restart_result));
+            }
+        }
     }
 }
 
@@ -236,15 +460,26 @@ esp_err_t EnsureFlashLifecycleTask()
     if (g_lifecycle_task != nullptr) {
         return ESP_OK;
     }
+    bool in_psram = false;
+    g_lifecycle_task_stack = wqn::AllocTaskStack(
+        kLifecycleTaskStackBytes, "flash_lifecycle", &in_psram);
+    if (g_lifecycle_task_stack == nullptr) {
+        return ESP_ERR_NO_MEM;
+    }
     g_lifecycle_task = xTaskCreateStatic(
         FlashLifecycleTask,
         "flash_lifecycle",
-        kLifecycleTaskStackBytes,
+        wqn::TaskStackWords(kLifecycleTaskStackBytes),
         nullptr,
         kLifecycleTaskPriority,
         g_lifecycle_task_stack,
         &g_lifecycle_task_tcb);
-    return g_lifecycle_task == nullptr ? ESP_ERR_NO_MEM : ESP_OK;
+    if (g_lifecycle_task == nullptr) {
+        heap_caps_free(g_lifecycle_task_stack);
+        g_lifecycle_task_stack = nullptr;
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
 }
 
 void RequestFlashTerminalStop(FlashTerminalReason reason)
@@ -253,41 +488,71 @@ void RequestFlashTerminalStop(FlashTerminalReason reason)
         g_lifecycle_task == nullptr) {
         return;
     }
+    bool expected = false;
+    if (!g_teardown_pending.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel,
+            std::memory_order_acquire)) {
+        return;
+    }
+    g_terminal_generation.store(
+        g_session_generation.load(std::memory_order_acquire),
+        std::memory_order_relaxed);
     g_terminal_reason.store(reason, std::memory_order_release);
     xTaskNotifyGive(g_lifecycle_task);
 }
 
+std::string BoundedFlashText(std::string text, size_t limit)
+{
+    if (text.size() <= limit) return text;
+    const std::string suffix = "\n（显示已截断）";
+    size_t end = limit - suffix.size();
+    while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xc0) == 0x80) --end;
+    text.resize(end);
+    text += suffix;
+    return text;
+}
+
+#if CONFIG_WQN_FLASH_PROTOCOL_V2
+bool EnsureFlashUserHistoryLocked(int64_t now_ms)
+{
+    auto& history = wqn::GetAiHistory(wqn::AiHistoryChannel::kFlash);
+    const std::string text = g_flash.user_transcript.empty()
+        ? (g_flash.asr_done ? "语音提问（未识别到文本）" : "语音提问（识别中…）")
+        : g_flash.user_transcript;
+    if (g_flash.user_message_id != wqn::kInvalidChatMessageId &&
+        history.ReplaceText(g_flash.user_message_id, wqn::ChatMessageKind::kUser, text, now_ms)) return true;
+    if (g_flash.user_message_id == wqn::kInvalidChatMessageId || !history.Contains(g_flash.user_message_id))
+        g_flash.user_message_id = history.AppendUser(text, now_ms);
+    g_flash.history_user_committed = g_flash.user_message_id != wqn::kInvalidChatMessageId;
+    return g_flash.history_user_committed;
+}
+
+bool MirrorFlashMessageLocked(wqn::ChatMessageId* id, wqn::ChatMessageKind kind,
+                               const std::string& text, int64_t now_ms)
+{
+    if (text.empty()) return false;
+    EnsureFlashUserHistoryLocked(now_ms);
+    auto& history = wqn::GetAiHistory(wqn::AiHistoryChannel::kFlash);
+    if (*id != wqn::kInvalidChatMessageId && history.ReplaceText(*id, kind, text, now_ms)) return true;
+    if (*id != wqn::kInvalidChatMessageId && history.Contains(*id)) return false;
+    *id = kind == wqn::ChatMessageKind::kThinking
+        ? history.AppendThinking(text, now_ms) : history.AppendAssistant(text, now_ms);
+    return *id != wqn::kInvalidChatMessageId;
+}
+
 bool EnsureFlashThinkingHistoryLocked(int64_t now_ms)
 {
-    if (!g_flash.history_user_committed || g_flash.thinking_text.empty()) {
-        return false;
-    }
-    const std::string label = "💭 " + g_flash.thinking_text;
-    wqn::AiHistory& history = wqn::GetAiHistory(wqn::AiHistoryChannel::kFlash);
-    if (g_flash.thinking_message_id == wqn::kInvalidChatMessageId) {
-        g_flash.thinking_message_id = history.AppendThinking(label, now_ms);
-        return g_flash.thinking_message_id != wqn::kInvalidChatMessageId;
-    }
-    return history.ReplaceText(g_flash.thinking_message_id,
-                               wqn::ChatMessageKind::kThinking,
-                               label, now_ms);
+    return MirrorFlashMessageLocked(&g_flash.thinking_message_id,
+        wqn::ChatMessageKind::kThinking, g_flash.thinking_text, now_ms);
 }
 
 bool FinalizeFlashAssistantLocked(int64_t now_ms)
 {
-    if (!g_flash.history_user_committed || g_flash.assistant_text.empty()) {
-        return false;
-    }
-    wqn::AiHistory& history = wqn::GetAiHistory(wqn::AiHistoryChannel::kFlash);
-    if (g_flash.assistant_message_id == wqn::kInvalidChatMessageId) {
-        g_flash.assistant_message_id =
-            history.AppendAssistant(g_flash.assistant_text, now_ms);
-        return g_flash.assistant_message_id != wqn::kInvalidChatMessageId;
-    }
-    return history.ReplaceText(g_flash.assistant_message_id,
-                               wqn::ChatMessageKind::kAssistant,
-                               g_flash.assistant_text, now_ms);
+    return MirrorFlashMessageLocked(&g_flash.assistant_message_id,
+        wqn::ChatMessageKind::kAssistant, g_flash.assistant_text, now_ms);
 }
+
+#endif
 
 void ResetFlashTurnAssemblyLocked()
 {
@@ -295,6 +560,19 @@ void ResetFlashTurnAssemblyLocked()
     g_flash.assistant_text.clear();
     g_flash.thinking_text.clear();
     g_flash.history_user_committed = false;
+    g_flash.ptt_capture_admitted = false;
+    g_flash.finalizing = false;
+    g_flash.user_message_id = wqn::kInvalidChatMessageId;
+    g_flash.asr_done = false;
+    ++g_flash.turn_epoch;
+    const auto history = wqn::GetAiHistorySnapshot(wqn::AiHistoryChannel::kFlash);
+    g_flash.history_after_revision = history ? history->revision : 0;
+    g_flash.server_turn_id = 0;
+    g_flash.awaiting_server_turn = false;
+    g_flash.accept_turn_events = false;
+    g_flash.assistant_response_id.clear();
+    g_flash.assistant_text_source.clear();
+    g_flash.last_error_history.clear();
     g_flash.thinking_done = false;
     g_flash.turn_done_received = false;
     g_flash.thinking_message_id = wqn::kInvalidChatMessageId;
@@ -306,11 +584,62 @@ void MarkChanged()
     g_flash.changed = true;
 }
 
+// All callers hold g_flash.mutex. A read finishing after release/error cannot
+// re-arm the indicator, even while the duplex channels remain for TTS.
+void SetFlashCaptureIndicatorLocked(bool ready)
+{
+    const bool enabled = ready && g_flash.capture_started && g_flash.ws_connected &&
+        g_flash.status != InternalStatus::kError;
+    if (enabled == g_flash_indicator_desired && !g_flash_indicator_dirty && enabled == g_flash_indicator_on) return;
+    g_flash_indicator_desired = enabled;
+    g_flash_indicator_dirty = true;
+    if (g_lifecycle_task != nullptr) xTaskNotifyGive(g_lifecycle_task);
+}
+
+// Never hold the UI snapshot mutex across an AudioService operation.
+void ApplyFlashIndicator()
+{
+    xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+    const bool dirty = g_flash_indicator_dirty;
+    const bool enabled = g_flash_indicator_desired;
+    const auto session = g_flash_indicator_session;
+    g_flash_indicator_dirty = false;
+    xSemaphoreGive(g_flash.mutex);
+    if (!dirty || !session) return;
+    const esp_err_t result = wqn::services::SetAudioRecordingIndicator(session, enabled);
+    if (result == ESP_OK) {
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        if (g_flash_indicator_session.id == session.id) g_flash_indicator_on = enabled;
+        xSemaphoreGive(g_flash.mutex);
+    } else {
+        ESP_LOGW(kTag, "Flash recording indicator: %s", esp_err_to_name(result));
+    }
+}
+
+void CheckFlashProgressDeadline()
+{
+    xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+    const int64_t elapsed = esp_timer_get_time() / 1000 - g_flash.status_since_ms;
+    const bool final_unconfirmed = g_flash.response_in_flight && elapsed > 45000;
+    const bool config_stalled =
+        (g_flash.status == InternalStatus::kConnecting ||
+         g_flash.status == InternalStatus::kSessionUpdating) && elapsed > 45000;
+    xSemaphoreGive(g_flash.mutex);
+    if (final_unconfirmed) RequestFlashTerminalStop(FlashTerminalReason::kFinalUnconfirmed);
+    else if (config_stalled) RequestFlashTerminalStop(FlashTerminalReason::kTransportError);
+}
+
 void SetErrorLocked(const std::string& message)
 {
     g_flash.status = InternalStatus::kError;
+    SetFlashCaptureIndicatorLocked(false);
     g_flash.pending_text.clear();
-    g_flash.error_message = message;
+    g_flash.error_message = BoundedFlashText(message, 4096);
+    if (g_flash.last_error_history != g_flash.error_message) {
+        wqn::GetAiHistory(wqn::AiHistoryChannel::kFlash).AppendAssistant(
+            "提示：" + g_flash.error_message, esp_timer_get_time() / 1000);
+        g_flash.last_error_history = g_flash.error_message;
+    }
     g_flash.response_in_flight = false;  // [inflight-fix] error ends any in-flight response
     g_flash.response_started = false;
     g_flash.status_since_ms = esp_timer_get_time() / 1000;
@@ -352,6 +681,7 @@ void SetErrorLocked(const std::string& message)
     return out;
 }
 
+#if CONFIG_WQN_FLASH_PROTOCOL_V2
 // Build a v2 binary uplink frame: little-endian header (24 B) + audio bytes.
 struct AudioFrameHeader {
     uint32_t magic;        // 'WFLV'
@@ -375,7 +705,7 @@ void WriteLE32(uint8_t* dst, uint32_t v) {
     dst[3] = static_cast<uint8_t>((v >> 24) & 0xff);
 }
 
-void BuildV2AudioFrame(std::vector<uint8_t>* frame, const uint8_t* pcm,
+void EncodeV2AudioFrame(uint8_t* p, const uint8_t* pcm,
                        size_t pcm_size, uint32_t seq, bool final)
 {
     AudioFrameHeader h{};
@@ -386,9 +716,6 @@ void BuildV2AudioFrame(std::vector<uint8_t>* frame, const uint8_t* pcm,
     h.sample_rate = static_cast<uint32_t>(kSampleRate);
     h.channels = 1;
     h.reserved = 0;
-    const size_t base = frame->size();
-    frame->resize(base + sizeof(AudioFrameHeader) + pcm_size);
-    uint8_t* p = frame->data() + base;
     WriteLE32(p, h.magic);     p += 4;
     WriteLE16(p, h.version);   p += 2;
     WriteLE16(p, h.flags);     p += 2;
@@ -400,6 +727,16 @@ void BuildV2AudioFrame(std::vector<uint8_t>* frame, const uint8_t* pcm,
         std::memcpy(p, pcm, pcm_size);
     }
 }
+
+void BuildV2AudioFrame(std::vector<uint8_t>* frame, const uint8_t* pcm,
+                       size_t pcm_size, uint32_t seq, bool final)
+{
+    const size_t base = frame->size();
+    frame->resize(base + sizeof(AudioFrameHeader) + pcm_size);
+    EncodeV2AudioFrame(frame->data() + base, pcm, pcm_size, seq, final);
+}
+
+#endif
 
 [[maybe_unused]] std::vector<uint8_t> DecodeBase64Chunk(const char* encoded, size_t len)
 {
@@ -457,15 +794,61 @@ void BuildV2AudioFrame(std::vector<uint8_t>* frame, const uint8_t* pcm,
 
 void ParseAndHandleEvent(const char* data, size_t len);
 
-constexpr uint32_t kStreamDmaFrameNum = 256;
+// Six 256-frame descriptors require 6,216 bytes of explicit DMA memory per
+// direction (6 * (256 stereo-s16 frames * 4 bytes + 12-byte descriptor)). At
+// the observed 12-13 KiB Flash admission point, TX can consume its half and
+// deterministically starve RX. Six 128-frame descriptors retain 32 ms of audio
+// per direction at 24 kHz while reducing the explicit duplex DMA request from
+// 12,432 to 6,288 bytes.
+constexpr uint32_t kStreamDmaDescNum = 6;
+constexpr uint32_t kStreamDmaFrameNum = 128;
 // The duplex stream is stereo 16-bit, so one DMA frame is four bytes.  Keep
 // this alongside the channel configuration: ResetAudioTxChannel preloads the
 // complete TX descriptor ring with silence after a barge-in/abort.
 constexpr size_t kStreamTxDmaBytes =
-    6U * static_cast<size_t>(kStreamDmaFrameNum) * sizeof(int16_t) * 2U;
+    kStreamDmaDescNum * static_cast<size_t>(kStreamDmaFrameNum) *
+    sizeof(int16_t) * 2U;
 constexpr int kStreamChunkFrames = 360;    // 15 ms at 24 kHz
 constexpr int kStreamChunkBytes = kStreamChunkFrames * 2;  // 16-bit mono
 constexpr int64_t kAmpIdleTailMs = 600;    // turn amp off this long after last audio-delta write
+constexpr TickType_t kI2sClockWarmup = pdMS_TO_TICKS(20);
+constexpr TickType_t kCodecWarmup = pdMS_TO_TICKS(250);
+constexpr size_t kCodecWarmupFrames = kSampleRate / 4;
+
+void LogFlashHeapPoint(const char* point)
+{
+    wqn::services::AudioChannelHandle tx = nullptr;
+    wqn::services::AudioChannelHandle rx = nullptr;
+    TaskHandle_t playback_task = nullptr;
+    TaskHandle_t stream_task = nullptr;
+    if (g_flash.mutex != nullptr) {
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        tx = g_flash.stream_tx;
+        rx = g_flash.stream_rx;
+        playback_task = g_flash.playback_task;
+        stream_task = g_flash.stream_task;
+        xSemaphoreGive(g_flash.mutex);
+    } else {
+        tx = g_flash.stream_tx;
+        rx = g_flash.stream_rx;
+        playback_task = g_flash.playback_task;
+        stream_task = g_flash.stream_task;
+    }
+    ESP_LOGI(
+        kTag,
+        "[flash-heap] point=%s dma_free=%u dma_largest=%u internal_free=%u "
+        "internal_largest=%u desc=%u frames=%u bytes_per_frame=%u tx=%p "
+        "rx=%p tx_retained=%d rx_retained=%d playback_task=%p stream_task=%p",
+        point,
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA)),
+        static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)),
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+        static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+        static_cast<unsigned>(kStreamDmaDescNum),
+        static_cast<unsigned>(kStreamDmaFrameNum),
+        static_cast<unsigned>(sizeof(int16_t) * 2U), tx, rx,
+        tx != nullptr, rx != nullptr, playback_task, stream_task);
+}
 
 // [playback-fix] FreeRTOS ringbuffer for decoded downlink PCM. Sized for
 // ~11 s of 24 kHz mono audio = 524288 bytes (512 KB). Cloud TTS (StepFun)
@@ -475,44 +858,6 @@ constexpr int64_t kAmpIdleTailMs = 600;    // turn amp off this long after last 
 // (the v2 downlink frames arrive in 24-byte-header + variable-length PCM chunks).
 constexpr size_t kPlaybackRingbufBytes = 524288;
 constexpr size_t kPlaybackRingbufItemMax = 4096;  // matches an average downlink chunk
-
-constexpr uint8_t ES8311_REG_RESET = 0x00;
-constexpr uint8_t ES8311_REG_CLK_MAN1 = 0x01;
-constexpr uint8_t ES8311_REG_CLK_MAN2 = 0x02;
-constexpr uint8_t ES8311_REG_CLK_MAN3 = 0x03;
-constexpr uint8_t ES8311_REG_RESERVED1 = 0x04;
-constexpr uint8_t ES8311_REG_RESERVED2 = 0x05;
-constexpr uint8_t ES8311_REG_RESERVED3 = 0x06;
-constexpr uint8_t ES8311_REG_RESERVED4 = 0x07;
-constexpr uint8_t ES8311_REG_SDPOUT = 0x0A;
-constexpr uint8_t ES8311_REG_SDPIN = 0x09;
-constexpr uint8_t ES8311_REG_SYSTEM1 = 0x0B;
-constexpr uint8_t ES8311_REG_SYSTEM2 = 0x0C;
-constexpr uint8_t ES8311_REG_ADC_CTRL1 = 0x10;
-constexpr uint8_t ES8311_REG_ADC_CTRL2 = 0x11;
-constexpr uint8_t ES8311_REG_ADC_DGAIN1 = 0x13;
-constexpr uint8_t ES8311_REG_ADC_DGAIN2 = 0x14;
-constexpr uint8_t ES8311_REG_ADC_DGAIN3 = 0x15;
-constexpr uint8_t ES8311_REG_ADC_DGAIN4 = 0x16;
-constexpr uint8_t ES8311_REG_ADC_DGAIN5 = 0x17;
-constexpr uint8_t ES8311_REG_ADC_DGAIN6 = 0x1B;
-constexpr uint8_t ES8311_REG_ADC_DGAIN7 = 0x1C;
-constexpr uint8_t ES8311_REG_GPIO = 0x44;
-constexpr uint8_t ES8311_REG_GP = 0x45;
-
-esp_err_t WriteEs8311Reg(
-    wqn::services::AudioCodecHandle dev, uint8_t reg, uint8_t value)
-{
-    return wqn::services::WriteAudioCodecRegister(
-        g_flash_audio_session, dev, reg, value);
-}
-
-esp_err_t ReadEs8311Reg(
-    wqn::services::AudioCodecHandle dev, uint8_t reg, uint8_t* value)
-{
-    return wqn::services::ReadAudioCodecRegister(
-        g_flash_audio_session, dev, reg, value);
-}
 
 // [amp-fix] Was: amp was hard-tied to power and forced off, so response.audio.delta
 // PCM data went into I2S TX but the user heard nothing (ES8311 line-out disabled).
@@ -541,6 +886,7 @@ void CheckAmpIdleTail()
         return;
     }
     xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+    bool turn_off = false;
     if (g_flash.amp_idle_armed) {
         const int64_t now_ms = esp_timer_get_time() / 1000;
         const bool queue_empty =
@@ -548,10 +894,22 @@ void CheckAmpIdleTail()
         if (!g_flash.playback_write_active && queue_empty &&
             now_ms >= g_flash.amp_idle_due_ms) {
             g_flash.amp_idle_armed = false;
-            SetStreamAudioAmp(false);
+            MarkChanged();
+            turn_off = true;
         }
     }
     xSemaphoreGive(g_flash.mutex);
+    if (turn_off) SetStreamAudioAmp(false);
+}
+
+// Retire exactly the bytes owned by one returned item. A concurrent producer
+// may publish another block: never overwrite that admission with store(0).
+void RetirePlaybackBytes(size_t bytes)
+{
+    size_t queued = g_flash.playback_queued_bytes.load(std::memory_order_acquire);
+    while (!g_flash.playback_queued_bytes.compare_exchange_weak(
+        queued, queued >= bytes ? queued - bytes : 0,
+        std::memory_order_acq_rel, std::memory_order_acquire)) {}
 }
 
 // [playback-fix] Decode PCM (mono s16le) into the playback ringbuffer.
@@ -560,225 +918,178 @@ void CheckAmpIdleTail()
 //   1. v1 WS event handler for `response.audio.delta` (base64 + mono audio).
 //   2. v2 WS event handler for binary downlink frames (post header parse).
 //
-// Returns true if the bytes were enqueued, false if the ringbuffer is full
-// and we had to drop the most recent bytes (preserving older audio so the
-// user still hears the leading edge of the response).
-bool EnqueuePlaybackPcm(const uint8_t* pcm, size_t bytes)
+// Never block the socket callback for space. Overflow ends the audio session
+// explicitly; it must not be reported as a complete spoken answer.
+bool EnqueuePlaybackPcm(const uint8_t* pcm, size_t bytes, uint32_t generation = 0)
 {
-    if (g_flash.playback_ringbuf == nullptr || pcm == nullptr || bytes == 0) {
-        return false;
+    if (g_flash.playback_ringbuf == nullptr || pcm == nullptr || bytes == 0 || (bytes & 1) != 0) return false;
+    if (generation == 0) generation = g_flash.playback_generation.load(std::memory_order_acquire);
+    std::vector<uint8_t> packet(sizeof(generation) + std::min(bytes, kPlaybackRingbufItemMax));
+    for (size_t offset = 0; offset < bytes;) {
+        const size_t count = std::min(bytes - offset, kPlaybackRingbufItemMax);
+        std::memcpy(packet.data(), &generation, sizeof(generation));
+        std::memcpy(packet.data() + sizeof(generation), pcm + offset, count);
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        if (generation != g_flash.playback_generation.load(std::memory_order_acquire) ||
+            !g_flash.playback_accepting || g_flash.capture_started ||
+            g_teardown_pending.load(std::memory_order_acquire)) {
+            xSemaphoreGive(g_flash.mutex);
+            return false;
+        }
+        // Reserve before publication: the consumer may retire immediately.
+        g_flash.playback_queued_bytes.fetch_add(count, std::memory_order_release);
+        const BaseType_t ok = xRingbufferSend(g_flash.playback_ringbuf,
+            packet.data(), count + sizeof(generation), 0);
+        if (ok != pdTRUE) {
+            RetirePlaybackBytes(count);
+            g_flash.playback_dropped_bytes += count;
+        }
+        MarkChanged();
+        xSemaphoreGive(g_flash.mutex);
+        if (ok != pdTRUE) {
+            RequestFlashTerminalStop(FlashTerminalReason::kPlaybackIncomplete);
+            return false;
+        }
+        offset += count;
     }
-    const size_t aligned = bytes & ~static_cast<size_t>(1);
-    if (aligned == 0) {
-        return false;
-    }
-    // No-blocking send; if there is no room we drop the *newest* chunk. Older
-    // queued audio plays through so the start of the response is preserved.
-    const BaseType_t ok = xRingbufferSend(g_flash.playback_ringbuf,
-                                          pcm, aligned, 0);
-    if (ok != pdTRUE) {
-        g_flash.playback_dropped_bytes += aligned;
-        ESP_LOGW(kTag, "playback ringbuf full, dropped %u B (total %u)",
-                 static_cast<unsigned>(aligned),
-                 static_cast<unsigned>(g_flash.playback_dropped_bytes));
-        return false;
-    }
-    g_flash.playback_queued_bytes.fetch_add(aligned, std::memory_order_relaxed);
     return true;
 }
 
-// [playback-fix] Reset the playback ringbuffer. Used when the user barge-ins
-// or when the session transitions to idle/error, so queued audio is dropped
-// immediately and the next response starts from silence.
+// Invalidate queued AND currently borrowed packets. New response packets have
+// their own generation and survive a slow consumer retiring the previous turn.
 void DrainPlaybackRingbuf()
 {
-    // The playback task is the only ringbuffer consumer. Request a drain and
-    // remember that any write currently returning must not re-arm the PA tail.
+    xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+    g_flash.playback_generation.fetch_add(1, std::memory_order_acq_rel);
+    g_flash.playback_accepting = false;
+    g_flash.playback_epoch_valid = false;
+    g_flash.playback_abort_requested = true;
+    g_flash.amp_idle_armed = false;
     g_flash.drain_playback.store(true, std::memory_order_release);
-    if (g_flash.mutex != nullptr) {
-        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-        g_flash.playback_abort_requested = true;
-        g_flash.amp_idle_armed = false;
-        xSemaphoreGive(g_flash.mutex);
-    }
+    MarkChanged();
+    xSemaphoreGive(g_flash.mutex);
 }
 
-// [playback-fix] Independent FreeRTOS task that drains the ringbuffer and
-// writes to I2S. Runs on core 1 alongside the streaming (capture) task so
-// neither path competes with the UI loop on core 0.
-void FlashPlaybackTask(void* /*param*/)
+bool WaitForPlaybackReset()
+{
+    const int64_t deadline = esp_timer_get_time() + 2000000;
+    while (g_flash.playback_reset_generation.load(std::memory_order_acquire) !=
+           g_flash.playback_generation.load(std::memory_order_acquire)) {
+        if (esp_timer_get_time() >= deadline || g_teardown_pending.load(std::memory_order_acquire)) return false;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    return true;
+}
+
+void FlashPlaybackTask(void*)
 {
     ESP_LOGI(kTag, "flash playback task started");
-    std::vector<int16_t> stereo;  // reused scratch buffer
-    stereo.reserve(kPlaybackRingbufItemMax);
+    std::vector<int16_t> stereo;
     while (true) {
-        // [i2s-handoff] StopFlashSession sets this before deleting stream_tx.
-        // The receive below uses a 100 ms timeout so we re-check this flag
-        // promptly even when idle (blocked on the ringbuf). A blocked
-        // i2s_channel_write is unblocked separately by i2s_channel_disable
-        // in TearDownStreamChannels.
-        if (g_flash.playback_stop.load(std::memory_order_relaxed)) {
-            ESP_LOGI(kTag, "flash playback task exiting (stop)");
-            xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-            g_flash.playback_task = nullptr;
-            xSemaphoreGive(g_flash.mutex);
-            vTaskDelete(nullptr);
-        }
-        size_t item_size = 0;
-        char* item = static_cast<char*>(xRingbufferReceiveUpTo(
-            g_flash.playback_ringbuf, &item_size, pdMS_TO_TICKS(100),
-            kPlaybackRingbufItemMax));
-        if (item == nullptr) {
-            continue;
-        }
-        // If playback was explicitly interrupted, do not leave the PA state
-        // marked active while discarding the current and queued PCM.
-        if (g_flash.drain_playback.load(std::memory_order_relaxed)) {
-            // A byte-mode RingBuffer item remains owned by the receiver until
-            // it is returned.  Do that before receiving any more items: the
-            // FreeRTOS ringbuffer does not permit a second receive while an
-            // item is outstanding, and doing so can stall/corrupt the drain.
-            vRingbufferReturnItem(g_flash.playback_ringbuf, item);
-            item = nullptr;
-            size_t drain_size = 0;
-            char* drain_item = nullptr;
-            while ((drain_item = static_cast<char*>(xRingbufferReceive(
-                           g_flash.playback_ringbuf, &drain_size, 0))) != nullptr) {
-                vRingbufferReturnItem(g_flash.playback_ringbuf, drain_item);
-            }
-            g_flash.playback_queued_bytes.store(0, std::memory_order_release);
-            g_flash.drain_playback.store(false, std::memory_order_relaxed);
-            xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-            g_flash.playback_write_active = false;
-            g_flash.playback_abort_requested = false;
-            g_flash.amp_idle_armed = false;
-            xSemaphoreGive(g_flash.mutex);
-            continue;
-        }
-
-        const size_t sample_count = item_size / sizeof(int16_t);
-        const int16_t* mono = reinterpret_cast<const int16_t*>(item);
-
-        // [tts-diag] Downlink PCM level (mirrors uplink pcm diag). If max is
-        // full-scale (~32767) -> noisy source data (StepFun content issue). If
-        // speech level (few thousand) -> data OK (points to ES8311 analog domain).
-        static int downlink_diag_counter = 0;
-        if (downlink_diag_counter++ % 10 == 0) {
-            int16_t max_sample = 0;
-            int64_t sum_sq = 0;
-            for (size_t i = 0; i < sample_count; ++i) {
-                int16_t s = mono[i];
-                int16_t a = s < 0 ? static_cast<int16_t>(-s) : s;
-                if (a > max_sample) max_sample = a;
-                sum_sq += static_cast<int64_t>(s) * s;
-            }
-            int32_t rms = sample_count > 0
-                ? static_cast<int32_t>(std::sqrt(static_cast<double>(sum_sq) / sample_count))
-                : 0;
-            // max=peak, rms=energy. rms/max>0.5 -> noisy data (StepFun content).
-            // rms/max<0.3 -> clean speech (DAC analog issue).
-            ESP_LOGI(kTag, "downlink pcm diag: frames=%u max=%d rms=%d",
-                     static_cast<unsigned>(sample_count), max_sample, rms);
-        }
-
-        if (g_flash.stream_tx == nullptr) {
-            // PCM cannot be played until the duplex TX channel exists. Put the
-            // block back after a short delay instead of dropping response audio
-            // during first-turn codec/I2S initialization.
-            vRingbufferReturnItem(g_flash.playback_ringbuf, item);
-            vTaskDelay(pdMS_TO_TICKS(10));
-            continue;
-        }
-
-        // Mark the full blocking write as active before opening the PA. Do not
-        // start the idle tail yet: a byte-buffer receive can represent much more
-        // than 600 ms of PCM, and another task must not close GPIO46 mid-write.
-        {
-            xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-            if (g_flash.playback_abort_requested ||
-                g_flash.drain_playback.load(std::memory_order_acquire)) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        stereo.reserve(kPlaybackRingbufItemMax);
+        while (true) {
+            if (g_flash.playback_stop.load(std::memory_order_acquire)) {
+                SetStreamAudioAmp(false);
+                size_t stale_size = 0;
+                void* stale = nullptr;
+                while ((stale = xRingbufferReceive(g_flash.playback_ringbuf, &stale_size, 0)) != nullptr) {
+                    RetirePlaybackBytes(stale_size > sizeof(uint32_t) ? stale_size - sizeof(uint32_t) : 0);
+                    vRingbufferReturnItem(g_flash.playback_ringbuf, stale);
+                }
+                std::vector<int16_t>().swap(stereo);
+                xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
                 g_flash.playback_write_active = false;
                 g_flash.amp_idle_armed = false;
+                g_flash.playback_task = nullptr;
+                MarkChanged();
                 xSemaphoreGive(g_flash.mutex);
+                break;
+            }
+            // Only the playback owner resets TX or changes the idle amp state.
+            // No reset races a borrowed item still inside WriteAudioChannel.
+            if (g_flash.drain_playback.exchange(false, std::memory_order_acq_rel)) {
+                const uint32_t generation = g_flash.playback_generation.load(std::memory_order_acquire);
+                SetStreamAudioAmp(false);
+                if (g_flash.stream_tx != nullptr) {
+                    if (wqn::services::ResetAudioTxChannel(g_flash_audio_session,
+                            g_flash.stream_tx, kStreamTxDmaBytes) != ESP_OK) {
+                        RequestFlashTerminalStop(FlashTerminalReason::kPlaybackIncomplete);
+                    }
+                }
+                xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+                g_flash.playback_write_active = false;
+                g_flash.playback_abort_requested = !g_flash.playback_accepting || g_flash.capture_started;
+                g_flash.amp_idle_armed = false;
+                MarkChanged();
+                xSemaphoreGive(g_flash.mutex);
+                g_flash.playback_reset_generation.store(generation, std::memory_order_release);
+            }
+            CheckAmpIdleTail();
+            size_t item_size = 0;
+            auto* item = static_cast<uint8_t*>(xRingbufferReceive(
+                g_flash.playback_ringbuf, &item_size, pdMS_TO_TICKS(100)));
+            if (item == nullptr) continue;
+            if (item_size <= sizeof(uint32_t) || item_size > sizeof(uint32_t) + kPlaybackRingbufItemMax) {
+                vRingbufferReturnItem(g_flash.playback_ringbuf, item);
+                RequestFlashTerminalStop(FlashTerminalReason::kPlaybackIncomplete);
+                continue;
+            }
+            uint32_t generation;
+            std::memcpy(&generation, item, sizeof(generation));
+            const size_t pcm_bytes = item_size - sizeof(generation);
+            xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+            const bool allowed = generation == g_flash.playback_generation.load(std::memory_order_acquire) &&
+                g_flash.playback_accepting && !g_flash.capture_started &&
+                !g_flash.playback_abort_requested && !g_flash.drain_playback.load(std::memory_order_acquire);
+            g_flash.playback_write_active = allowed;
+            if (allowed) g_flash.amp_idle_armed = false;
+            MarkChanged();
+            xSemaphoreGive(g_flash.mutex);
+            if (!allowed) {
+                RetirePlaybackBytes(pcm_bytes);
                 vRingbufferReturnItem(g_flash.playback_ringbuf, item);
                 continue;
             }
-            g_flash.playback_write_active = true;
-            g_flash.amp_idle_armed = false;
-            xSemaphoreGive(g_flash.mutex);
-        }
-        SetStreamAudioAmp(true);
-
-        // [hw-volume] PCM sent at 100% - volume is the ES8311 DAC register
-        // (0x32/0x31) set during InitStreamEs8311Adc, not software scaling
-        // (which ruined SNR + quantization + log feel).
-        stereo.resize(sample_count * 2);
-        for (size_t i = 0; i < sample_count; ++i) {
-            stereo[i * 2] = mono[i];
-            stereo[i * 2 + 1] = mono[i];
-        }
-        // A bounded 250 ms write keeps normal 85 ms audio blocks lossless but
-        // still gives emergency PrepareSleep a finite drain bound. Looping
-        // handles short writes without allowing a portMAX_DELAY operation to
-        // pin the audio Lease forever.
-        const size_t total_bytes = stereo.size() * sizeof(int16_t);
-        // GPIO46 must cover the samples already queued in I2S DMA as well as
-        // the blocking write itself. At 24 kHz stereo s16, 6 x 256 DMA frames
-        // hold about 64 ms; add that to the post-write PA tail.
-        constexpr int64_t kStreamDmaTailMs =
-            (6LL * kStreamDmaFrameNum * 1000 + kSampleRate - 1) / kSampleRate;
-        const int64_t audio_duration_ms =
-            (static_cast<int64_t>(sample_count) * 1000 + kSampleRate - 1) /
-            kSampleRate;
-        size_t total = 0;
-        int64_t write_start_us = esp_timer_get_time();
-        esp_err_t last_werr = ESP_OK;
-        while (total < total_bytes) {
-            size_t written = 0;
-            last_werr = wqn::services::WriteAudioChannel(
-                g_flash_audio_session, g_flash.stream_tx,
-                reinterpret_cast<const uint8_t*>(stereo.data()) + total,
-                total_bytes - total, &written, pdMS_TO_TICKS(250));
-            if (last_werr != ESP_OK || written == 0) {
-                break;  // channel disabled/closed on stop - drop the rest
+            SetStreamAudioAmp(true);
+            const size_t samples = pcm_bytes / sizeof(int16_t);
+            const auto* mono = reinterpret_cast<const int16_t*>(item + sizeof(generation));
+            stereo.resize(samples * 2);
+            for (size_t i = 0; i < samples; ++i) stereo[i * 2] = stereo[i * 2 + 1] = mono[i];
+            const size_t total_bytes = stereo.size() * sizeof(int16_t);
+            const int64_t deadline = esp_timer_get_time() + 1000000;
+            size_t total = 0;
+            while (total < total_bytes && esp_timer_get_time() < deadline &&
+                   generation == g_flash.playback_generation.load(std::memory_order_acquire) &&
+                   !g_flash.playback_stop.load(std::memory_order_acquire)) {
+                size_t written = 0;
+                const esp_err_t result = wqn::services::WriteAudioChannel(
+                    g_flash_audio_session, g_flash.stream_tx,
+                    reinterpret_cast<const uint8_t*>(stereo.data()) + total,
+                    total_bytes - total, &written, 250);
+                if (written > total_bytes - total) break;
+                total += written;
+                if (result != ESP_OK || written == 0) break;
             }
-            total += written;
-        }
-        // The write duration should track the PCM duration at 1x. With the
-        // 4096-byte mono receive cap this is about 85 ms per block.
-        int64_t write_ms = (esp_timer_get_time() - write_start_us) / 1000;
-        static int write_log_counter = 0;
-        if (write_log_counter++ % 10 == 0 || write_ms > 200) {
-            ESP_LOGI(kTag, "i2s write: ms=%lld total=%u werr=%s",
-                     static_cast<long long>(write_ms),
-                     static_cast<unsigned>(total), esp_err_to_name(last_werr));
-        }
-        vRingbufferReturnItem(g_flash.playback_ringbuf, item);
-
-        size_t queued = g_flash.playback_queued_bytes.load(std::memory_order_relaxed);
-        if (queued >= item_size) {
-            g_flash.playback_queued_bytes.fetch_sub(item_size, std::memory_order_release);
-        } else {
-            g_flash.playback_queued_bytes.store(0, std::memory_order_release);
-        }
-
-        // Arm the PA deadline after this write. `i2s_channel_write` returns when
-        // data is copied to DMA, so include this block's audio duration and the
-        // DMA reservoir before applying the idle tail. If another block follows,
-        // it cancels/replaces this deadline while keeping GPIO46 high.
-        {
+            RetirePlaybackBytes(pcm_bytes);
+            vRingbufferReturnItem(g_flash.playback_ringbuf, item);
             xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+            const bool interrupted = generation != g_flash.playback_generation.load(std::memory_order_acquire) ||
+                g_flash.playback_stop.load(std::memory_order_acquire);
             g_flash.playback_write_active = false;
-            if (g_flash.playback_abort_requested) {
-                g_flash.playback_abort_requested = false;
-                g_flash.amp_idle_armed = false;
-            } else {
+            if (!interrupted && total == total_bytes) {
+                // Write returns on DMA admission, not acoustic completion. Preserve
+                // the reservoir and idle tail in the visible playback state.
+                const int64_t dma_ms = (static_cast<int64_t>(kStreamDmaDescNum) * kStreamDmaFrameNum * 1000 + kSampleRate - 1) / kSampleRate;
                 g_flash.amp_idle_due_ms = esp_timer_get_time() / 1000 +
-                                          audio_duration_ms + kStreamDmaTailMs +
-                                          kAmpIdleTailMs;
+                    (samples * 1000 + kSampleRate - 1) / kSampleRate + dma_ms + kAmpIdleTailMs;
                 g_flash.amp_idle_armed = true;
+            } else {
+                g_flash.amp_idle_armed = false;
             }
+            MarkChanged();
             xSemaphoreGive(g_flash.mutex);
+            if (!interrupted && total != total_bytes) RequestFlashTerminalStop(FlashTerminalReason::kPlaybackIncomplete);
         }
     }
 }
@@ -793,7 +1104,7 @@ esp_err_t EnsurePlaybackRingbuf()
     xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
     if (g_flash.playback_ringbuf == nullptr) {
         g_flash.playback_ringbuf = xRingbufferCreate(
-            kPlaybackRingbufBytes, RINGBUF_TYPE_BYTEBUF);
+            kPlaybackRingbufBytes, RINGBUF_TYPE_NOSPLIT);
         if (g_flash.playback_ringbuf == nullptr) {
             ESP_LOGE(kTag, "playback ringbuf alloc failed (%u B)",
                      static_cast<unsigned>(kPlaybackRingbufBytes));
@@ -807,17 +1118,31 @@ esp_err_t EnsurePlaybackRingbuf()
             vRingbufferReturnItem(g_flash.playback_ringbuf, stale_item);
         }
         g_flash.playback_queued_bytes.store(0, std::memory_order_release);
+        g_flash.playback_generation.fetch_add(1, std::memory_order_acq_rel);
+        g_flash.playback_epoch_valid = false;
+#if CONFIG_WQN_FLASH_PROTOCOL_V2
+        g_flash.playback_accepting = false;
+#else
+        g_flash.playback_accepting = true;
+#endif
         g_flash.drain_playback.store(false, std::memory_order_release);
         g_flash.playback_abort_requested = false;
         g_flash.playback_write_active = false;
         g_flash.amp_idle_armed = false;
         g_flash.playback_stop.store(false, std::memory_order_relaxed);  // [i2s-handoff] clear stale stop from a prior StopFlashSession
-        const BaseType_t created = xTaskCreatePinnedToCore(
-            FlashPlaybackTask, "flash_playback", 4096, nullptr, 10,
-            &g_flash.playback_task, 1);
-        if (created != pdPASS) {
+        if (g_permanent_playback_task == nullptr) {
+            StackType_t* stack = EnsurePsramTaskStack(
+                &g_playback_task_stack, kPlaybackTaskStackBytes, "flash_playback");
+            g_permanent_playback_task = stack == nullptr ? nullptr
+                : xTaskCreateStaticPinnedToCore(
+                    FlashPlaybackTask, "flash_playback", kPlaybackTaskStackBytes,
+                    nullptr, 10, stack, &g_playback_task_tcb, 1);
+        }
+        g_flash.playback_task = g_permanent_playback_task;
+        if (g_permanent_playback_task == nullptr) {
             ESP_LOGE(kTag, "flash playback task create failed");
-            g_flash.playback_task = nullptr;
+        } else {
+            xTaskNotifyGive(g_permanent_playback_task);
         }
     }
     const esp_err_t result =
@@ -829,141 +1154,13 @@ esp_err_t EnsurePlaybackRingbuf()
 
 esp_err_t InitStreamEs8311Adc(wqn::services::AudioBusHandle bus)
 {
-    // [init-once] ES8311 register sequence (incl. 0x00 reset + 0x0B bias) runs
-    // ONCE. Re-running reset per turn wipes the DAC bias (0x0B=0x44) -> DAC
-    // stops consuming I2S TX -> DMA fills -> ringbuffer full -> hiss/no-sound.
-    // Mirrors xiaozhi/Zectrix closed firmware: codec configured once at first
-    // use; subsequent turns only toggle mute/PA. (Gemini cross-checked.)
-    static uint32_t s_configured_session_id = 0;
-    if (s_configured_session_id == g_flash_audio_session.id) {
-        return ESP_OK;
+    if (bus == nullptr) {
+        return ESP_ERR_INVALID_ARG;
     }
-
-    wqn::services::AudioCodecHandle dev = nullptr;
-    ESP_RETURN_ON_ERROR(
-        wqn::services::AddAudioCodec(g_flash_audio_session, bus, &dev),
-        kTag, "add ES8311 device");
-
-    auto write = [&](uint8_t r, uint8_t v) { return WriteEs8311Reg(dev, r, v); };
-    auto read = [&](uint8_t r, uint8_t* v) { return ReadEs8311Reg(dev, r, v); };
-    esp_err_t ret = ESP_OK;
-
-    // [adc-fix] Use the verified ADC init sequence from audio_capture.cpp::
-    // InitEs8311Adc (lines 261-322), NOT the DAC sequence from audio_player.
-    // The DAC sequence was missing ADC-specific registers (ADC_REG15=0x40 MIC
-    // bias, ADC_REG16/17 PGA/ALC, SYSTEM14, CLK08, DAC37) -> ADC input path
-    // unconfigured -> max_sample=0 (silent mic). Register names mapped to this
-    // file's constants; bare addresses where no const exists (0x08/0x0D/0x0E/
-    // 0x12/0x37). Matches audio_capture.cpp verbatim.
-    ret |= write(ES8311_REG_GPIO, 0x08);            // GPIO_REG44
-    ret |= write(ES8311_REG_CLK_MAN1, 0x30);        // CLK01
-    ret |= write(ES8311_REG_CLK_MAN2, 0x00);        // CLK02
-    ret |= write(ES8311_REG_CLK_MAN3, 0x10);        // CLK03
-    ret |= write(ES8311_REG_ADC_DGAIN4, 0x24);      // 0x16 ADC_REG16 (MIC amp)
-    ret |= write(ES8311_REG_RESERVED1, 0x10);        // 0x04 CLK04
-    ret |= write(ES8311_REG_RESERVED2, 0x00);        // 0x05 CLK05
-    ret |= write(ES8311_REG_SYSTEM1, 0x00);          // 0x0B
-    ret |= write(ES8311_REG_SYSTEM2, 0x00);          // 0x0C
-    ret |= write(ES8311_REG_ADC_CTRL1, 0x1F);       // 0x10 (PGA volume)
-    ret |= write(ES8311_REG_ADC_CTRL2, 0x7F);       // 0x11 (ADC max gain)
-    ret |= write(ES8311_REG_RESET, 0x80);
-    vTaskDelay(pdMS_TO_TICKS(2));  // [init-fix] let ES8311 software reset take effect before read-back
-    uint8_t reg00 = 0;
-    if (read(ES8311_REG_RESET, &reg00) == ESP_OK) {
-        ret |= write(ES8311_REG_RESET, reg00 & 0xBF);
-    }  // [init-fix] read failed (I2C jitter) - skip RMW, not fatal (reset + later writes cover it)
-
-    // [analog-bias-fix] REG0B=0x00 aligns official esp_codec_dev es8311_open
-    // (es8311_ref.c:571) which never writes 0x44. Prior 0x44 was misattribution:
-    // the "0x00=silent" symptom was actually REG37=0x08 (ADC-only mode, fixed
-    // to 0x16). 0x44 changes VSEL/VMID analog bias -> unstable reference ->
-    // 味呲 hiss. If 0x00 silent on this board, root cause is elsewhere (not REG0B).
-    ret |= write(ES8311_REG_SYSTEM1, 0x00);  // 0x0B official esp_codec_dev value
-
-    ret |= write(ES8311_REG_CLK_MAN1, 0x3F);
-    uint8_t reg06 = 0;
-    if (read(ES8311_REG_RESERVED3, &reg06) == ESP_OK) {  // 0x06
-        ret |= write(ES8311_REG_RESERVED3, reg06 & ~0x20);
-    }  // [init-fix] read failed (I2C jitter) - skip RMW, not fatal (reset + later writes cover it)
-
-    ret |= write(ES8311_REG_ADC_DGAIN1, 0x10);      // 0x13 SYSTEM13
-    ret |= write(ES8311_REG_ADC_DGAIN6, 0x0A);      // 0x1B
-    ret |= write(ES8311_REG_ADC_DGAIN7, 0x6A);      // 0x1C
-    ret |= write(ES8311_REG_GPIO, 0x58);
-    ret |= write(ES8311_REG_CLK_MAN2, 0x00);
-    ret |= write(ES8311_REG_CLK_MAN3, 0x10);
-    ret |= write(ES8311_REG_RESERVED1, 0x10);        // 0x04
-    ret |= write(ES8311_REG_RESERVED2, 0x00);        // 0x05
-    ret |= write(ES8311_REG_RESERVED3, 0x0F);        // 0x06 (bclk_div = 16, esp_codec_dev official; 0x07 stereo experiment showed no effect - bclk_div not the root cause)
-    ret |= write(ES8311_REG_RESERVED4, 0x00);        // 0x07
-    ret |= write(0x08, 0xFF);                        // CLK08 (no const)
-
-    uint8_t reg = 0;
-    if (read(ES8311_REG_SDPOUT, &reg) == ESP_OK) {   // 0x0A
-        ret |= write(ES8311_REG_SDPOUT, (reg & ~0x40) | 0x0C);  // [wordlen-fix] 16bit I2S (bit[4:2]=011, bit[1:0]=00) - uplink ASR verified working at 0x0C; Gemini 0x0D (LJ) broke ASR
-    }  // [init-fix] read failed (I2C jitter) - skip RMW, not fatal (reset + later writes cover it)
-    if (read(ES8311_REG_SDPIN, &reg) == ESP_OK) {    // 0x09
-        ret |= write(ES8311_REG_SDPIN, (reg & ~0x40) | 0x0C);  // [wordlen-fix] 16bit I2S (bit[4:2]=011, bit[1:0]=00) - uplink ASR verified working at 0x0C; Gemini 0x0D (LJ) broke ASR
-    }  // [init-fix] read failed (I2C jitter) - skip RMW, not fatal (reset + later writes cover it)
-
-    ret |= write(ES8311_REG_ADC_DGAIN5, 0xBF);      // 0x17 ADC_REG17
-    ret |= write(0x0E, 0x02);                        // SYSTEM0E
-    ret |= write(0x12, 0x00);                        // SYSTEM12
-    ret |= write(ES8311_REG_ADC_DGAIN2, 0x1A);      // 0x14 SYSTEM14
-    if (read(ES8311_REG_ADC_DGAIN2, &reg) == ESP_OK) {
-        ret |= write(ES8311_REG_ADC_DGAIN2, reg & ~0x40);
-    }  // [init-fix] read failed (I2C jitter) - skip RMW, not fatal (reset + later writes cover it)
-    ret |= write(0x0D, 0x01);                        // SYSTEM0D
-    ret |= write(ES8311_REG_ADC_DGAIN3, 0x40);      // 0x15 ADC_REG15 (MIC bias) -- KEY: was 0x00
-    ret |= write(0x37, 0x08);  // Official esp_codec_dev DAC/BOTH value; clean A/B with corrected REG32 and PA timing.
-    ret |= write(ES8311_REG_GP, 0x00);               // 0x45
-
-    // [hw-volume] Apply persisted volume before the final DAC readback so the
-    // log reflects the registers used for playback.
-    wqn::SetEs8311Volume(
-        g_flash_audio_session, dev, wqn::GetPlaybackVolumePercent());
-
-    // Read back key ADC and DAC registers to confirm the complete init landed.
-    // Expected: SDPIN(0x09) bit6=0, SDPOUT(0x0A) bit6=0 (both interfaces powered),
-    // SYS1(0x0B)=0x44, CLK06=0x0F, CLK04=0x10, ADC10=0x1F, ADC11=0x7F, ALC1B=0x0A.
-    // If SDPOUT bit6=1 -> ADC still in power-down. If reads return 0xFF -> I2C no-ACK.
-    {
-        uint8_t v09=0xFF, v0A=0xFF, v0B=0xFF, v06=0xFF, v04=0xFF, v10=0xFF, v11=0xFF, v14=0xFF, v1B=0xFF, v37=0xFF;
-        uint8_t v0D=0xFF, v0E=0xFF, v12=0xFF, v13=0xFF, v31=0xFF, v32=0xFF;
-        read(0x09, &v09); read(0x0A, &v0A); read(0x0B, &v0B);
-        read(0x06, &v06); read(0x04, &v04);
-        read(0x10, &v10); read(0x11, &v11); read(0x14, &v14); read(0x1B, &v1B); read(0x37, &v37);
-        read(0x0D, &v0D); read(0x0E, &v0E); read(0x12, &v12); read(0x13, &v13); read(0x31, &v31); read(0x32, &v32);
-        ESP_LOGI(kTag, "es8311 readback: SDPIN=0x%02x SDPOUT=0x%02x SYS1=0x%02x CLK06=0x%02x CLK04=0x%02x ADC10=0x%02x ADC11=0x%02x ADC14=0x%02x ALC1B=0x%02x DAC37=0x%02x",
-                 v09, v0A, v0B, v06, v04, v10, v11, v14, v1B, v37);
-        // DAC analog-domain readback after SetEs8311Volume. Expected: REG0D=0x01,
-        // REG0E=0x02, REG12=0x00, REG13=0x10, REG31 bit6:5 clear when unmuted,
-        // and REG32=0xBF at 100% (0 dB).
-        ESP_LOGI(kTag, "es8311 dac readback: REG0D=0x%02x REG0E=0x%02x REG12=0x%02x REG13=0x%02x REG31=0x%02x REG32=0x%02x",
-                 v0D, v0E, v12, v13, v31, v32);
-    }
-
-    const esp_err_t remove_result =
-        wqn::services::RemoveAudioCodec(g_flash_audio_session, &dev);
-    if (remove_result != ESP_OK) {
-        return remove_result;
-    }
-    // [init-fix] Do NOT fail the whole ADC init on a single register-write
-    // jitter. The ES8311 sequence is idempotent (later writes overwrite
-    // earlier ones) and the readback above already confirms the key registers
-    // landed (ADC10/11/14, ALC1B, DAC37, CLK06/04). A single I2C no-ACK on an
-    // untracked register (GPIO/SYSTEM/0x08) used to set ret!=ESP_OK -> init
-    // "failed" -> the streaming task was killed -> "I2S read timeout" +
-    // max_sample=0 cascaded, even though 99% of writes succeeded. Log and
-    // soldier on; the readback is the real verdict.
-    if (ret != ESP_OK) {
-        ESP_LOGW(kTag, "es8311 ADC init: some register writes jittered (ret=%s) - readback above, continuing", esp_err_to_name(ret));
-    }
-    // Skip reset only within this exact Flash session. A capture/player session
-    // may reconfigure the same codec between Flash visits, so a process-wide
-    // boolean would leave the next Flash session using the wrong profile.
-    s_configured_session_id = g_flash_audio_session.id;
-    return ESP_OK;
+    return wqn::services::ConfigureAudioCodec(
+        g_flash_audio_session,
+        wqn::services::AudioCodecProfile::kDuplex,
+        wqn::GetPlaybackVolumePercent());
 }
 
 esp_err_t InitStreamI2sDuplex(
@@ -981,26 +1178,83 @@ esp_err_t InitStreamI2sDuplex(
     }
     // [duplex-fix] Create BOTH RX and TX channels on I2S_NUM_0 together.
     // This mirrors the official firmware's CreateDuplexChannels pattern and
-    // prevents the port-occupied conflict that occurs when audio_player.cpp
-    // later tries to create a standalone TX on the same I2S port.
+    // avoids a port conflict between independently allocated RX and TX owners.
     return wqn::services::CreateAudioDuplexChannels(
         g_flash_audio_session, kSampleRate, kStreamDmaFrameNum, true,
         rx_handle, &g_flash.stream_tx);
 }
 
+esp_err_t WarmupStreamAdc()
+{
+    if (g_flash.stream_rx == nullptr) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    // Match the board reference: let the analog/reference path settle after
+    // codec open, then actively drain 250 ms of ADC data before TLS starts.
+    vTaskDelay(kCodecWarmup);
+    uint8_t buffer[kStreamChunkBytes * 2] = {};
+    size_t discarded_frames = 0;
+    while (discarded_frames < kCodecWarmupFrames) {
+        size_t bytes_read = 0;
+        const esp_err_t read_result = wqn::services::ReadAudioChannel(
+            g_flash_audio_session, g_flash.stream_rx,
+            buffer, sizeof(buffer), &bytes_read,
+            200);
+        if (read_result != ESP_OK) {
+            ESP_LOGE(kTag,
+                     "Flash ADC warmup read failed: result=%s (%d) rx=%p discarded_frames=%u",
+                     esp_err_to_name(read_result),
+                     static_cast<int>(read_result), g_flash.stream_rx,
+                     static_cast<unsigned>(discarded_frames));
+            return read_result;
+        }
+        if (bytes_read == 0) {
+            ESP_LOGE(kTag,
+                     "Flash ADC warmup made no progress: rx=%p discarded_frames=%u",
+                     g_flash.stream_rx,
+                     static_cast<unsigned>(discarded_frames));
+            return ESP_ERR_INVALID_STATE;
+        }
+        discarded_frames += bytes_read / (sizeof(int16_t) * 2U);
+    }
+    ESP_LOGI(kTag, "Flash audio hardware warm: discarded_frames=%u",
+             static_cast<unsigned>(discarded_frames));
+    return ESP_OK;
+}
+
+esp_err_t PrepareStreamHardware()
+{
+    ESP_LOGI(kTag,
+             "Flash audio reserve begin: dma_free=%u dma_largest=%u internal_free=%u internal_largest=%u",
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+    ESP_RETURN_ON_ERROR(
+        wqn::services::GetSharedAudioBus(
+            g_flash_audio_session, &g_flash.stream_i2c_bus),
+        kTag, "get Flash shared I2C bus");
+    ESP_RETURN_ON_ERROR(
+        InitStreamI2sDuplex(&g_flash.stream_rx),
+        kTag, "reserve Flash duplex I2S");
+    vTaskDelay(kI2sClockWarmup);
+    ESP_RETURN_ON_ERROR(
+        InitStreamEs8311Adc(g_flash.stream_i2c_bus),
+        kTag, "configure Flash ES8311 duplex profile");
+    ESP_RETURN_ON_ERROR(WarmupStreamAdc(), kTag, "warm Flash audio path");
+    ESP_LOGI(kTag,
+             "Flash audio reserve complete: dma_free=%u dma_largest=%u",
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)));
+    return ESP_OK;
+}
+
 void CleanupStreamHardware()
 {
-    // Release the duplex I2S channels (RX + TX) that this module created.
-    // Do NOT delete any shared I2C bus or pull codec power — those are managed
-    // by audio_player (which is also using the same ES8311 codec and audio amp).
-    // Pulling the power here would cut off any audio that is still being played.
-    // [inflight-fix] Do NOT disable/delete I2S channels here. They are常驻
-    // (created once in InitStreamI2sDuplex, reused across turns). Deleting TX
-    // here meant TTS playback (which runs AFTER capture stops) found
-    // stream_tx=nullptr and skipped i2s_channel_write -> no sound. Disabling
-    // TX would break TTS the same way. Mirrors xiaozhi/Zectrix closed
-    // firmware: I2S channels stay enabled; only codec power/mute toggles.
-    // (RX/TX handles remain valid for the next turn + for FlashPlaybackTask.)
+    // Per-turn capture cleanup only drops the borrowed bus pointer. Keep the
+    // duplex channels enabled for the response playback that follows capture;
+    // session-level TearDownStreamChannels releases them before another audio
+    // activity may claim I2S_NUM_0. AudioService owns the rail and amplifier.
     if (g_flash.stream_i2c_bus != nullptr) {
         g_flash.stream_i2c_bus = nullptr;
     }
@@ -1010,20 +1264,23 @@ void CleanupStreamHardware()
     // would race with the first playback block.
 }
 
-void FinishAudioStreamingTask(const char* error_message = nullptr)
+void FinishAudioStreamingTask(uint32_t generation, const char* error_message = nullptr)
 {
     CleanupStreamHardware();
     xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
     g_flash.capture_started = false;
-    g_flash.stream_task = nullptr;
+    SetFlashCaptureIndicatorLocked(false);
     if (error_message != nullptr) {
         SetErrorLocked(error_message);
-    }
-    xSemaphoreGive(g_flash.mutex);
-    if (error_message != nullptr) {
         RequestFlashTerminalStop(FlashTerminalReason::kTransportError);
     }
-    vTaskDelete(nullptr);
+    g_uplink.ProducerDone(generation);
+    g_flash.stream_task = nullptr;
+    MarkChanged();
+    xSemaphoreGive(g_flash.mutex);
+    if (g_uplink_task != nullptr) xTaskNotifyGive(g_uplink_task);
+    // The capture worker is persistent. Publish idle only after its last
+    // hardware/queue access; the next notification cannot reuse a dying TCB.
 }
 
 // [i2s-handoff] Session-level teardown of the duplex I2S channels. Unlike
@@ -1031,16 +1288,22 @@ void FinishAudioStreamingTask(const char* error_message = nullptr)
 // capture stops), this DELETES stream_rx/stream_tx so STD/Pro can claim
 // I2S_NUM_0. Called only from StopFlashSession, AFTER StopAudioStreaming + WS
 // destroy, so AudioStreamingTask is no longer reading stream_rx. The persistent
-// FlashPlaybackTask (writer of stream_tx) is stopped here first.
+// FlashPlaybackTask (writer of stream_tx) acknowledges quiescence here first.
 esp_err_t TearDownStreamChannels()
 {
+    const wqn::services::AudioChannelHandle tx_before = g_flash.stream_tx;
+    const wqn::services::AudioChannelHandle rx_before = g_flash.stream_rx;
+    esp_err_t tx_disable_result = ESP_OK;
+    esp_err_t tx_delete_result = ESP_OK;
+    esp_err_t rx_disable_result = ESP_OK;
+    esp_err_t rx_delete_result = ESP_OK;
     // 1. Stop FlashPlaybackTask so stream_tx has no writer. drain_playback
-    //    discards in-flight PCM; playback_stop makes the task self-exit at its
-    //    loop top (polled every 100 ms). Disabling stream_tx first breaks any
+    //    discards in-flight PCM; playback_stop makes the worker acknowledge idle
+    //    at its loop top (polled every 100 ms), then block on a notification. Disabling stream_tx first breaks any
     //    blocked i2s_channel_write (returns INVALID_STATE) so the task unblocks
     //    even mid-write.
     if (g_flash.stream_tx != nullptr) {
-        wqn::services::DisableAudioChannel(
+        tx_disable_result = wqn::services::DisableAudioChannel(
             g_flash_audio_session, g_flash.stream_tx);
     }
     if (g_flash.playback_task != nullptr) {
@@ -1054,12 +1317,11 @@ esp_err_t TearDownStreamChannels()
         }
     }
 
-    // 2. Delete stream_tx (safe now: playback task stopped). If the playback
+    // 2. Delete stream_tx (safe now: playback worker acknowledged idle). If the playback
     //    task somehow didn't exit, skip to avoid use-after-free on stream_tx.
-    bool tx_torn_down = false;
     if (g_flash.playback_task == nullptr && g_flash.stream_tx != nullptr) {
-        tx_torn_down = wqn::services::DeleteAudioChannel(
-            g_flash_audio_session, &g_flash.stream_tx) == ESP_OK;
+        tx_delete_result = wqn::services::DeleteAudioChannel(
+            g_flash_audio_session, &g_flash.stream_tx);
     } else if (g_flash.playback_task != nullptr) {
         ESP_LOGE(kTag, "playback task still alive; skipping stream_tx teardown (UAF risk)");
     }
@@ -1075,88 +1337,199 @@ esp_err_t TearDownStreamChannels()
         xSemaphoreGive(g_flash.mutex);
     }
     if (stream_task == nullptr && g_flash.stream_rx != nullptr) {
-        wqn::services::DisableAudioChannel(
+        rx_disable_result = wqn::services::DisableAudioChannel(
             g_flash_audio_session, g_flash.stream_rx);
-        wqn::services::DeleteAudioChannel(
+        rx_delete_result = wqn::services::DeleteAudioChannel(
             g_flash_audio_session, &g_flash.stream_rx);
     } else if (stream_task != nullptr) {
         ESP_LOGE(kTag, "stream task still alive; skipping stream_rx teardown (UAF risk)");
     }
 
-    ESP_LOGI(kTag, "stream I2S teardown: tx=%s rx=%s",
-             tx_torn_down ? "released" : "kept",
-             (g_flash.stream_rx == nullptr) ? "released" : "kept");
+    const char* tx_disposition = tx_before == nullptr
+        ? "absent"
+        : (g_flash.stream_tx == nullptr ? "released" : "retained");
+    const char* rx_disposition = rx_before == nullptr
+        ? "absent"
+        : (g_flash.stream_rx == nullptr ? "released" : "retained");
+    ESP_LOGI(
+        kTag,
+        "stream I2S teardown: tx=%s rx=%s tx_before=%p tx_after=%p "
+        "rx_before=%p rx_after=%p tx_disable=%s tx_delete=%s "
+        "rx_disable=%s rx_delete=%s",
+        tx_disposition, rx_disposition, tx_before, g_flash.stream_tx,
+        rx_before, g_flash.stream_rx,
+        esp_err_to_name(tx_disable_result), esp_err_to_name(tx_delete_result),
+        esp_err_to_name(rx_disable_result), esp_err_to_name(rx_delete_result));
+    LogFlashHeapPoint("H-after-teardown");
     return g_flash.stream_tx == nullptr && g_flash.stream_rx == nullptr
         ? ESP_OK
         : ESP_ERR_INVALID_STATE;
 }
 
-void AudioStreamingTask(void* param)
+bool SendFlashUplinkPcm(uint32_t generation, const FlashUplink::Block& block)
 {
-    (void)param;
-    // [deadlock-fix] ES8311 warm-up delay moved here from StartAudioStreaming
-    // so the WS client lock is released before we sleep. See comment there.
-    vTaskDelay(pdMS_TO_TICKS(250));
+    esp_websocket_client_handle_t client = nullptr;
+    uint32_t seq = 0;
+    xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+    if (g_uplink.Current(generation) && !g_uplink.Stopped() &&
+        g_uplink.Session() == g_session_generation.load(std::memory_order_acquire) &&
+        !g_teardown_pending.load(std::memory_order_acquire) &&
+        !g_intentional_stop.load(std::memory_order_acquire) &&
+        g_flash.ws_connected && g_flash.ws_client != nullptr) {
+        client = g_flash.ws_client;
+        g_flash.active_ws_sends.fetch_add(1, std::memory_order_relaxed);
+        seq = g_flash.uplink_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+    xSemaphoreGive(g_flash.mutex);
+    FlashWsSendRegistration registration(client);
+    if (client == nullptr) return false;
+    const size_t bytes = block.sample_count * sizeof(int16_t);
+    const int64_t started = esp_timer_get_time();
+#if CONFIG_WQN_FLASH_PROTOCOL_V2
+    // This worker's stack is PSRAM. No per-chunk vector/string allocation.
+    uint8_t frame[sizeof(AudioFrameHeader) + kStreamChunkBytes];
+    EncodeV2AudioFrame(frame, reinterpret_cast<const uint8_t*>(block.samples),
+                       bytes, seq, false);
+    const size_t expected = sizeof(AudioFrameHeader) + bytes;
+    const int sent = esp_websocket_client_send_bin(
+        client, reinterpret_cast<const char*>(frame), expected, pdMS_TO_TICKS(2500));
+#else
+    const std::string b64 = EncodeBase64(
+        reinterpret_cast<const uint8_t*>(block.samples), bytes);
+    const std::string message = R"({"type":"input_audio_buffer.append","audio":")" + b64 + R"("})";
+    const size_t expected = message.size();
+    const int sent = esp_websocket_client_send_text(
+        client, message.c_str(), expected, pdMS_TO_TICKS(2500));
+#endif
+    const int64_t elapsed = (esp_timer_get_time() - started) / 1000;
+    if (sent != static_cast<int>(expected)) {
+        ESP_LOGW(kTag, "Flash uplink failed: gen=%u seq=%u sent=%d expected=%u elapsed_ms=%lld",
+                 generation, seq, sent, static_cast<unsigned>(expected),
+                 static_cast<long long>(elapsed));
+        return false;
+    }
+    if (elapsed >= 100) {
+        ESP_LOGW(kTag, "uplink send recovered after backpressure: seq=%u bytes=%u elapsed_ms=%lld",
+                 seq, static_cast<unsigned>(expected), static_cast<long long>(elapsed));
+    }
+    return true;
+}
 
+void FlashUplinkTask(void*)
+{
+    while (true) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        // Begin publishes this flag last. Load the generation only after it.
+        if (g_uplink.SenderFinished()) continue;
+        const uint32_t generation = g_uplink.Generation();
+        while (g_uplink.Current(generation)) {
+            FlashUplink::Block block;
+            if (g_uplink.Pop(generation, &block)) {
+                if (!SendFlashUplinkPcm(generation, block)) {
+                    if (g_uplink.Current(generation) && !g_uplink.Stopped()) {
+                        g_uplink.Fail(generation, FlashUplink::Failure::kTransport);
+                        RequestFlashTerminalStop(FlashTerminalReason::kTransportError);
+                    }
+                } else {
+                    g_uplink.RecordSent(generation);
+                }
+                continue;
+            }
+            if (g_uplink.SenderCanFinish(generation)) {
+                ESP_LOGI(kTag, "Flash uplink drained: gen=%u accepted=%u sent=%u peak_blocks=%u failure=%u stack_hwm=%u",
+                         generation, g_uplink.Accepted(), g_uplink.Sent(), g_uplink.Peak(),
+                         static_cast<unsigned>(g_uplink.Error()),
+                         static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+                ESP_LOGI(kTag, "Flash uplink heap: gen=%u internal_free=%u internal_largest=%u dma_free=%u dma_largest=%u psram_free=%u psram_largest=%u",
+                         generation,
+                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA)),
+                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)),
+                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
+                g_uplink.SenderDone(generation);
+                // No queue writes after this acknowledgement: Begin may reset it.
+                break;
+            }
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        }
+    }
+}
+
+void CaptureFlashPcmTurn(uint32_t generation)
+{
     uint8_t i2s_buf[kStreamChunkBytes * 2];  // stereo, 2 bytes/sample
-
-    // Audio must use the board's one shared I2C bus. Creating a fallback bus
-    // here races the RTC/NFC/codec owners and can panic with INVALID_STATE.
-    if (wqn::services::GetSharedAudioBus(
-            g_flash_audio_session, &g_flash.stream_i2c_bus) != ESP_OK) {
-        ESP_LOGE(kTag, "shared I2C bus unavailable; refusing private Flash bus");
-        FinishAudioStreamingTask("音频总线初始化失败");
+    if (g_flash.stream_rx == nullptr || g_flash.stream_tx == nullptr) {
+        ESP_LOGW(kTag, "stream hardware missing after preflight");
+        FinishAudioStreamingTask(generation, "音频通道初始化失败");
         return;
     }
 
-    // Init ES8311 ADC
-    if (InitStreamEs8311Adc(g_flash.stream_i2c_bus) != ESP_OK) {
-        ESP_LOGW(kTag, "stream ES8311 ADC init failed");
-        FinishAudioStreamingTask("麦克风初始化失败");
-        return;
-    }
+    ESP_LOGI(kTag,
+             "audio streaming task started: stack=psram dma_free=%u dma_largest=%u internal_free=%u internal_largest=%u stack_hwm=%u",
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
 
-    // Init I2S RX
-    if (InitStreamI2sDuplex(&g_flash.stream_rx) != ESP_OK) {
-        ESP_LOGW(kTag, "stream I2S RX init failed");
-        FinishAudioStreamingTask("音频通道初始化失败");
-        return;
-    }
-
-    ESP_LOGI(kTag, "audio streaming task started");
-
-    // [adc-warmup] Discard the first few chunks after init: the ES8311 ADC
-    // needs ~60ms to stabilize after power-on, and the first samples are zero
-    // (cold-start pcm diag shows max_sample=0 -> empty ASR for the first turn).
+    // The codec was warmed before WebSocket/TLS allocation. Drain the live RX
+    // ring once more here so a long session handshake cannot prepend stale
+    // pre-session samples to the user's turn.
     for (int warmup = 0; warmup < 4; ++warmup) {
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        const bool active = g_flash.capture_started && g_flash.button_pressed && !g_uplink.Stopped();
+        xSemaphoreGive(g_flash.mutex);
+        if (!active) break;
         size_t warmup_bytes = 0;
         wqn::services::ReadAudioChannel(
             g_flash_audio_session, g_flash.stream_rx, i2s_buf,
-            sizeof(i2s_buf), &warmup_bytes, pdMS_TO_TICKS(100));
+            sizeof(i2s_buf), &warmup_bytes, 100);
     }
 
+    const int64_t capture_started_us = esp_timer_get_time();
+    int64_t last_pcm_us = capture_started_us;
+    const uint32_t rx_overflows_before = wqn::services::AudioDuplexRxOverflowCount();
+    uint64_t capture_samples = 0;
     while (true) {
         // Check if capture should stop
         bool should_capture = false;
         xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-        should_capture = g_flash.capture_started;
+        should_capture = g_flash.capture_started && g_flash.button_pressed && g_uplink.Current(generation) &&
+            !g_uplink.Stopped();
         xSemaphoreGive(g_flash.mutex);
         if (!should_capture) {
             break;
         }
 
-        // Read one chunk (stereo 16-bit, 240 frames = 960 bytes per channel)
+        // Read one 360-frame chunk (stereo 16-bit).
         size_t bytes_read = 0;
         // [timeout-fix] 200ms (was 20ms). i2s_channel_read returns immediately
         // when DMA data is ready, so a larger timeout adds zero normal-case
-        // latency - it only bounds the worst case. 20ms was too tight: 960 bytes
+        // latency when data is ready. 20ms was too tight: 960 bytes
         // @ 64 B/ms needs 15ms to fill, and EPD/WS preemption of this priority-10
         // task left no margin -> ~98% false timeouts + fragmented audio. 200ms
-        // covers fill time + scheduling jitter; stop latency stays <200ms.
+        // covers fill time + scheduling jitter. This is the driver's per-wait
+        // budget; a read can contain several waits before stop is observed.
         esp_err_t read_err = wqn::services::ReadAudioChannel(
             g_flash_audio_session, g_flash.stream_rx, i2s_buf,
-            sizeof(i2s_buf), &bytes_read, pdMS_TO_TICKS(200));
-        if (read_err != ESP_OK || bytes_read == 0) {
+            sizeof(i2s_buf), &bytes_read, 200);
+        if (read_err != ESP_OK && read_err != ESP_ERR_TIMEOUT) {
+            ESP_LOGW(kTag, "I2S capture failed: %s", esp_err_to_name(read_err));
+            g_uplink.Fail(generation, FlashUplink::Failure::kInvalidAudio);
+            RequestFlashTerminalStop(FlashTerminalReason::kTransportError);
+            break;
+        }
+        if (bytes_read == 0) {
+            xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+            SetFlashCaptureIndicatorLocked(false);
+            xSemaphoreGive(g_flash.mutex);
+            if (esp_timer_get_time() - last_pcm_us >= 2000000) {
+                g_uplink.Fail(generation, FlashUplink::Failure::kInvalidAudio);
+                RequestFlashTerminalStop(FlashTerminalReason::kCaptureIncomplete);
+                break;
+            }
             if (read_err == ESP_ERR_TIMEOUT) {
                 // [i2s-diag] Timeout = DMA has no data = ADC path not running.
                 // Distinguishes a dead capture path (timeouts, no pcm diag)
@@ -1175,13 +1548,31 @@ void AudioStreamingTask(void* param)
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
+        // The driver may return a valid partial buffer with ESP_ERR_TIMEOUT.
+        // Keep complete stereo frames; malformed data fails the whole turn.
+        if (bytes_read > sizeof(i2s_buf) || bytes_read % (sizeof(int16_t) * 2) != 0) {
+            g_uplink.Fail(generation, FlashUplink::Failure::kInvalidAudio);
+            RequestFlashTerminalStop(FlashTerminalReason::kTransportError);
+            break;
+        }
+        last_pcm_us = esp_timer_get_time();
+        if (wqn::services::AudioDuplexRxOverflowCount() != rx_overflows_before) {
+            g_uplink.Fail(generation, FlashUplink::Failure::kInvalidAudio);
+            RequestFlashTerminalStop(FlashTerminalReason::kCaptureIncomplete);
+            break;
+        }
 
-        // [channel-fix] Convert stereo interleaved to mono by averaging L+R
-        // (matches audio_capture.cpp:476-484). The mic may be routed to either
-        // channel; left-only (old code) read a floating pin -> max_sample=0.
+        // First valid post-warmup PCM is the actual-ready edge. Merely
+        // connecting or setting capture_started never lights the LED.
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        SetFlashCaptureIndicatorLocked(true);
+        xSemaphoreGive(g_flash.mutex);
+
+        // Convert the stereo layout to the measured live L microphone channel.
         // I2S stereo 16-bit layout: [L0 R0 L1 R1 ...] (2 bytes/sample).
         const int stereo_frames = static_cast<int>(bytes_read / 4);
         const int frames = std::min(stereo_frames, kStreamChunkFrames);
+        capture_samples += static_cast<uint64_t>(frames);
         int16_t mono_buf[kStreamChunkFrames];
         const int16_t* stereo_samples = reinterpret_cast<const int16_t*>(i2s_buf);
         // [mic-fix] Mic is on the L channel; R floats (pcm diag confirms
@@ -1191,7 +1582,6 @@ void AudioStreamingTask(void* param)
         for (int i = 0; i < frames; ++i) {
             mono_buf[i] = stereo_samples[i * 2];  // L channel (mic)
         }
-        size_t mono_bytes = static_cast<size_t>(frames) * 2;
 
         // [diag] Log PCM level every ~1 second (66 chunks at 15ms = ~1s).
         // If max_sample is ~0, microphone/ADC isn't working. If >1000, audio
@@ -1213,45 +1603,72 @@ void AudioStreamingTask(void* param)
                      frames, left_peak, right_peak, max_sample);
         }
 
-        // Send via WebSocket if connected.
-        // v2 uses binary frames (24-byte header + PCM); v1 fallback sends
-        // {"type":"input_audio_buffer.append","audio":"<base64>"}.
-        bool ws_ok = false;
-        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-        ws_ok = g_flash.ws_connected && (g_flash.ws_client != nullptr);
-        xSemaphoreGive(g_flash.mutex);
-        if (ws_ok) {
-#if CONFIG_WQN_FLASH_PROTOCOL_V2
-            std::vector<uint8_t> frame;
-            BuildV2AudioFrame(&frame, reinterpret_cast<const uint8_t*>(mono_buf), mono_bytes, ++g_flash.uplink_seq, /*final=*/false);
-            // [timeout-fix] Was 50ms - WiFi jitter fills TCP tx buffer for
-            // >50ms -> send returns 0 -> WS client treats as fatal -> closes
-            // connection (code 1006). 1000ms lets TCP retransmit recover.
-            esp_websocket_client_send_bin(g_flash.ws_client,
-                                         reinterpret_cast<const char*>(frame.data()),
-                                         frame.size(),
-                                         pdMS_TO_TICKS(1000));
-            // [i2s-diag] Confirm uplink audio is actually being sent. Paired
-            // with the I2S timeout log above: if this never prints but timeouts
-            // do, the capture path is dead. If this prints but StepFun still
-            // says "append not called", the proxy/StepFun side is dropping them.
-            static int uplink_append_count = 0;
-            if (++uplink_append_count % 66 == 1) {
-                ESP_LOGI(kTag, "uplink append #%d seq=%u bytes=%u",
-                         uplink_append_count, g_flash.uplink_seq, (unsigned)mono_bytes);
+        // Never wait for TCP/TLS on the capture task. Queue overflow is a
+        // terminal turn failure; dropping a block and committing the rest
+        // would disguise a damaged recording as a successful upload.
+        if (!g_uplink.Push(generation, mono_buf, static_cast<size_t>(frames))) {
+            if (g_uplink.Error() == FlashUplink::Failure::kOverflow) {
+                RequestFlashTerminalStop(FlashTerminalReason::kUplinkOverflow);
+            } else if (g_uplink.Error() != FlashUplink::Failure::kNone ||
+                       (!g_uplink.Stopped() && g_uplink.Current(generation))) {
+                RequestFlashTerminalStop(FlashTerminalReason::kTransportError);
             }
-#else
-            std::string b64 = EncodeBase64(reinterpret_cast<const uint8_t*>(mono_buf), mono_bytes);
-            std::string msg = R"({"type":"input_audio_buffer.append","audio":"}" + b64 + R"("})";
-            esp_websocket_client_send_text(g_flash.ws_client, msg.c_str(), msg.size(), pdMS_TO_TICKS(1000));
-#endif
+            break;
         }
+        xTaskNotifyGive(g_uplink_task);
     }
 
+    ESP_LOGI(kTag,
+             "Flash capture stop: duration_ms=%llu wall_duration_ms=%lld "
+             "mono_samples=%llu stack_hwm=%u gen=%u rx_queue_overflows=%u",
+             static_cast<unsigned long long>(capture_samples * 1000 / kSampleRate),
+             static_cast<long long>((esp_timer_get_time() - capture_started_us) / 1000),
+             static_cast<unsigned long long>(capture_samples),
+             static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)), generation,
+             wqn::services::AudioDuplexRxOverflowCount() - rx_overflows_before);
     ESP_LOGI(kTag, "audio streaming task exiting");
-    // Clear the global handle before self-deletion so StopAudioStreaming can
-    // detect every exit path, including hardware-init failures above.
-    FinishAudioStreamingTask();
+    // Publish capture quiescence on every path, including init failures.
+    FinishAudioStreamingTask(generation);
+}
+
+void AudioStreamingTask(void* param)
+{
+    (void)param;
+    while (true) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        CaptureFlashPcmTurn(g_uplink.Generation());
+    }
+}
+
+esp_err_t EnsureFlashUplinkRuntime()
+{
+    if (g_uplink_storage == nullptr) {
+        g_uplink_storage = static_cast<FlashUplink::Block*>(heap_caps_calloc(
+            1, FlashUplink::kStorageBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (g_uplink_storage == nullptr) return ESP_ERR_NO_MEM;
+        g_uplink.Configure(g_uplink_storage);
+        ESP_LOGI(kTag, "Flash uplink PSRAM queue: bytes=%u capacity_blocks=192 buffered_ms=2880",
+                 static_cast<unsigned>(FlashUplink::kStorageBytes));
+    }
+    if (g_capture_task == nullptr) {
+        StackType_t* stack = EnsurePsramTaskStack(
+            &g_stream_task_stack, kStreamTaskStackBytes, "flash_stream");
+        if (stack == nullptr) return ESP_ERR_NO_MEM;
+        g_capture_task = xTaskCreateStaticPinnedToCore(
+            AudioStreamingTask, "flash_stream", wqn::TaskStackWords(kStreamTaskStackBytes),
+            nullptr, 10, stack, &g_stream_task_tcb, 1);
+        if (g_capture_task == nullptr) return ESP_ERR_NO_MEM;
+    }
+    if (g_uplink_task == nullptr) {
+        StackType_t* stack = EnsurePsramTaskStack(
+            &g_uplink_task_stack, kUplinkTaskStackBytes, "flash_uplink");
+        if (stack == nullptr) return ESP_ERR_NO_MEM;
+        g_uplink_task = xTaskCreateStaticPinnedToCore(
+            FlashUplinkTask, "flash_uplink", wqn::TaskStackWords(kUplinkTaskStackBytes),
+            nullptr, 7, stack, &g_uplink_task_tcb, 1);
+        if (g_uplink_task == nullptr) return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
 }
 
 void StartAudioStreaming()
@@ -1260,38 +1677,49 @@ void StartAudioStreaming()
         return;
     }
     xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-    if (g_flash.stream_task != nullptr) {
+    if (!g_flash.capture_started || !g_flash.button_pressed || g_flash.stream_task != nullptr) {
         xSemaphoreGive(g_flash.mutex);
+        return;
+    }
+    const uint32_t generation =
+        (g_capture_task && g_uplink_task &&
+         !g_teardown_pending.load(std::memory_order_acquire) &&
+         !g_intentional_stop.load(std::memory_order_acquire))
+        ? g_uplink.Begin(g_session_generation.load(std::memory_order_acquire)) : 0;
+    if (generation == 0) {
+        g_flash.capture_started = false;
+        SetFlashCaptureIndicatorLocked(false);
+        SetErrorLocked("上一段录音未结束，请重试");
+        xSemaphoreGive(g_flash.mutex);
+        RequestFlashTerminalStop(FlashTerminalReason::kTransportError);
         return;
     }
     // The codec rail is owned by AudioService and remains warm while running.
     g_flash.stream_audio_powered = true;
-    // [deadlock-fix] The 250ms ES8311 warm-up delay was here, but
-    // StartAudioStreaming() is called from WebsocketEventHandler which
-    // holds the WS client's internal lock. vTaskDelay here blocks the WS
-    // task for 250ms, and the AudioStreamingTask (priority 10) that we
-    // create below preempts and tries esp_websocket_client_send_bin()
-    // which needs that same lock -> 5s timeout deadlock. Move the delay
-    // into AudioStreamingTask so the WS lock is released immediately.
+    // All blocking hardware setup and warm-up completed on the lifecycle task
+    // before WebSocket start. This callback path only starts the PCM worker,
+    // so it never sleeps while the WebSocket client lock is held.
 
     // Capture starts with the speaker path closed. Do not set the drain flag
     // here: on the first turn the playback task may be blocked waiting for its
     // first item, and a stale drain request would discard that response.
     g_flash.playback_abort_requested = true;
     g_flash.amp_idle_armed = false;
-    SetStreamAudioAmp(false);
-
-    const BaseType_t created = xTaskCreatePinnedToCore(
-        &AudioStreamingTask, "flash_stream", 8192, nullptr, 10,
-        &g_flash.stream_task, 1);
-    if (created != pdPASS) {
-        g_flash.stream_task = nullptr;
-        g_flash.capture_started = false;
-        SetErrorLocked("录音任务启动失败");
-        ESP_LOGE(kTag, "audio streaming task create failed");
-        RequestFlashTerminalStop(FlashTerminalReason::kTransportError);
-    }
+    g_flash_indicator_session = g_flash_audio_session;
+    g_flash_indicator_on = false;
+    g_flash_indicator_desired = false;
+    g_flash_indicator_dirty = false;
+    g_flash.capture_base_seq = g_flash.uplink_seq.load(std::memory_order_relaxed);
+#if CONFIG_WQN_FLASH_PROTOCOL_V2
+    EnsureFlashUserHistoryLocked(esp_timer_get_time() / 1000);
+    MarkChanged();
+#endif
+    g_flash.stream_task = g_capture_task; // active marker, not task ownership
+    g_flash.ptt_capture_admitted = true;
     xSemaphoreGive(g_flash.mutex);
+    SetStreamAudioAmp(false);
+    xTaskNotifyGive(g_capture_task);
+    xTaskNotifyGive(g_uplink_task);
 }
 
 void StopAudioStreaming()
@@ -1299,39 +1727,39 @@ void StopAudioStreaming()
     if (g_flash.mutex == nullptr) {
         return;
     }
-    // Signal the task to stop by clearing the flag. Do NOT externally call
-    // vTaskDelete() here — let the task delete itself after it reads the flag
-    // and cleans up. Otherwise we risk a double-cleanup (task deleting itself
-    // while we also try to delete it) and a double-free of hardware resources.
+    // The permanent capture worker acknowledges quiescence after its final
+    // hardware/queue access. No external deletion or TCB/stack reuse.
     xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
     g_flash.capture_started = false;
+    SetFlashCaptureIndicatorLocked(false);
     const TaskHandle_t task = g_flash.stream_task;
     xSemaphoreGive(g_flash.mutex);
     if (task == nullptr) {
         return;
     }
-    // [panic-fix] Wait for the task to self-delete. The task can block in
-    // esp_websocket_client_send_bin (1 s timeout) or i2s_channel_read (200 ms),
-    // so it needs up to ~1.2 s after capture_started is cleared to exit. 3.0 s
-    // covers two send_bin timeouts + jitter. If it still doesn't exit, leave it
-    // alive (see below) - never vTaskDelete (corrupts FreeRTOS lists -> reboot).
+    // I2S reads may contain multiple driver waits. Retain the audio lease if
+    // quiescence is not acknowledged; lifecycle teardown retries safely.
     for (int i = 0; i < 300; ++i) {  // 3.0s (was 2.0s)
         vTaskDelay(pdMS_TO_TICKS(10));
         xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
         const bool stopped = g_flash.stream_task == nullptr;
         xSemaphoreGive(g_flash.mutex);
         if (stopped) {
-            // Task self-deleted successfully
             return;
         }
     }
-    // Task still alive — force cleanup (rare fallback for hung task)
-    ESP_LOGE(kTag, "streaming task did not exit within 3s; leaving alive (will exit on WS destroy)");
-    CleanupStreamHardware();
-    // Do not query or delete `task` here: it may self-delete between the poll
-    // and this point, making even eTaskGetState(task) a stale-handle access.
-    // WebSocket destruction will unblock a still-live sender so it can exit.
+    // Task still alive — keep the task and its WebSocket lifetime registered.
+    ESP_LOGE(kTag, "capture worker did not quiesce within 3s; retaining audio lease");
     (void)task;
+}
+
+bool WaitForFlashUplink(int64_t deadline_us)
+{
+    while (!g_uplink.ProducerFinished() || !g_uplink.SenderFinished()) {
+        if (esp_timer_get_time() >= deadline_us) return false;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    return esp_timer_get_time() <= deadline_us;
 }
 
 // RAII guard so each early-return path automatically frees the cJSON tree.
@@ -1341,7 +1769,7 @@ struct CJsonGuard {
 };
 
 // Convenience: read a string field, return nullptr if absent or wrong type.
-const char* JsonStr(cJSON* obj, const char* key)
+const char* JsonStr(const cJSON* obj, const char* key)
 {
     cJSON* node = cJSON_GetObjectItemCaseSensitive(obj, key);
     return (cJSON_IsString(node) && node->valuestring != nullptr) ? node->valuestring : nullptr;
@@ -1359,6 +1787,15 @@ void ParseAndHandleEvent(const char* data, size_t len)
         return;
     }
 
+    constexpr size_t kMaxJsonNestingDepth = 16;
+    if (!wqn::protocol::JsonInputWithinLimits(
+            data, len, kMaxJsonNestingDepth)) {
+        ESP_LOGW(kTag, "WS event JSON exceeds depth %u or contains NUL, dropping (len=%u)",
+                 static_cast<unsigned>(kMaxJsonNestingDepth),
+                 static_cast<unsigned>(len));
+        return;
+    }
+
     CJsonGuard g{cJSON_ParseWithLength(data, len)};
     if (g.p == nullptr) {
         ESP_LOGW(kTag, "WS event JSON parse failed (len=%u)", static_cast<unsigned>(len));
@@ -1371,8 +1808,6 @@ void ParseAndHandleEvent(const char* data, size_t len)
     }
 #if CONFIG_WQN_FLASH_PROTOCOL_V2
     const char* stage = JsonStr(g.p, "stage");
-#else
-    const char* stage = nullptr;
 #endif
 
     // ============================================================
@@ -1380,41 +1815,52 @@ void ParseAndHandleEvent(const char* data, size_t len)
     // ============================================================
 #if CONFIG_WQN_FLASH_PROTOCOL_V2
     if (std::strcmp(type, "error") == 0) {
-        // [error-fix] Surface StepFun/proxy error messages instead of relying solely
-        // on the subsequent WS close. Event shape per StepFun docs:
-        // {"type":"error","error":{"type":..,"code":..,"message":..}}
-        std::string msg = "服务错误";
-        const cJSON* err_obj = cJSON_GetObjectItem(g.p, "error");
-        if (err_obj != nullptr) {
-            const cJSON* m_item = cJSON_GetObjectItem(err_obj, "message");
-            if (cJSON_IsString(m_item) && m_item->valuestring != nullptr && m_item->valuestring[0] != '\0') {
-                msg = m_item->valuestring;
-            }
-        }
-        ESP_LOGW(kTag, "flash session error event: %s", msg.c_str());
-        // [barge-tolerate] Two StepFun errors are expected timing artifacts of
-        // barge-in / fast PTT, not real failures:
-        //  - "ongoing response already exists": response.create reached StepFun
-        //    before the prior response.cancel was applied (cancel/create race).
-        //  - "no ongoing response to cancel": response.cancel sent when no
-        //    response is currently in-flight.
-        // The Realtime session stays usable after both, so downgrade to a
-        // warning instead of SetErrorLocked (which would flip the session to
-        // kError and block further interaction until a reconnect).
-        if (msg.find("ongoing response already exists") != std::string::npos ||
-            msg.find("no ongoing response to cancel") != std::string::npos) {
+        const char* message = JsonStr(cJSON_GetObjectItemCaseSensitive(g.p, "error"), "message");
+        if (message == nullptr) message = JsonStr(g.p, "message");
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        SetErrorLocked(message ? message : "服务错误");
+        xSemaphoreGive(g_flash.mutex);
+        RequestFlashTerminalStop(FlashTerminalReason::kServerError);
+        return;
+    }
+    if (std::strcmp(type, "playback.reset") == 0 ||
+        std::strcmp(type, "playback.response") == 0) {
+        const cJSON* epoch = cJSON_GetObjectItemCaseSensitive(g.p, "epoch");
+        if (!cJSON_IsNumber(epoch) || epoch->valuedouble < 1 ||
+            epoch->valuedouble > UINT32_MAX || std::floor(epoch->valuedouble) != epoch->valuedouble) {
+            RequestFlashTerminalStop(FlashTerminalReason::kTransportError);
             return;
         }
+        const bool reset = std::strcmp(type, "playback.reset") == 0;
+        if (reset) DrainPlaybackRingbuf();
         xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-        SetErrorLocked(msg);
+        if (reset) {
+            g_flash.playback_epoch = static_cast<uint32_t>(epoch->valuedouble);
+            g_flash.playback_epoch_valid = true;
+            g_flash.downlink_seq_valid = false;
+        }
+        if (g_flash.playback_epoch_valid && g_flash.playback_epoch == static_cast<uint32_t>(epoch->valuedouble)) {
+            g_flash.playback_accepting = !g_flash.capture_started;
+            g_flash.playback_abort_requested = g_flash.capture_started;
+        }
+        MarkChanged();
         xSemaphoreGive(g_flash.mutex);
         return;
     }
-    if (std::strcmp(type, "session.ready") == 0 ||
-        std::strcmp(type, "session.created") == 0 ||
-        std::strcmp(type, "session.updated") == 0) {
+    if (std::strcmp(type, "session.ready") == 0) {
+        const cJSON* negotiated = cJSON_GetObjectItemCaseSensitive(g.p, "wqn");
+        const cJSON* capability = cJSON_GetObjectItemCaseSensitive(
+            negotiated, "playback_epoch");
+        const char* detection = JsonStr(negotiated, "turn_detection");
+        if (!cJSON_IsNumber(capability) || capability->valuedouble != 1 ||
+            detection == nullptr || std::strcmp(detection, "manual") != 0) {
+            xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+            SetErrorLocked("Flash 播放协议不兼容，请更新服务端");
+            xSemaphoreGive(g_flash.mutex);
+            RequestFlashTerminalStop(FlashTerminalReason::kServerError);
+            return;
+        }
         ESP_LOGI(kTag, "session event: %s", type);
-        bool should_auto_record = false;
         xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
         if (g_flash.status == InternalStatus::kConnecting ||
             g_flash.status == InternalStatus::kSessionUpdating) {
@@ -1422,179 +1868,224 @@ void ParseAndHandleEvent(const char* data, size_t len)
             g_flash.pending_text = stage ? stage : "开始对话";
             g_flash.status_since_ms = esp_timer_get_time() / 1000;
             if (g_flash.button_pressed && !g_flash.capture_started) {
-                g_flash.capture_started = true;
-                g_flash.pending_text = "正在录音...";
-                should_auto_record = true;
+                g_flash.ptt_ready_pending = true;
             }
             MarkChanged();
         }
         xSemaphoreGive(g_flash.mutex);
-        if (should_auto_record) {
-            StartAudioStreaming();
-        }
+        if (g_lifecycle_task != nullptr) xTaskNotifyGive(g_lifecycle_task);
         return;
     }
 
-    if (std::strcmp(type, "asr.delta") == 0 ||
-        std::strcmp(type, "conversation.item.input_audio_transcription.delta") == 0) {
-        const char* delta = JsonStr(g.p, "delta");
-        if (delta != nullptr && delta[0] != '\0') {
-            xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-            g_flash.user_transcript += delta;
+    if (std::strcmp(type, "turn.started") == 0) {
+        const cJSON* turn = cJSON_GetObjectItemCaseSensitive(g.p, "turn_id");
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        if (g_flash.awaiting_server_turn && g_flash.response_in_flight && cJSON_IsNumber(turn) &&
+            turn->valuedouble >= 1 && turn->valuedouble <= UINT32_MAX &&
+            std::floor(turn->valuedouble) == turn->valuedouble) {
+            g_flash.server_turn_id = static_cast<uint32_t>(turn->valuedouble);
+            g_flash.awaiting_server_turn = false;
+            g_flash.accept_turn_events = true;
             g_flash.status_since_ms = esp_timer_get_time() / 1000;
             MarkChanged();
-            xSemaphoreGive(g_flash.mutex);
         }
-        return;
-    }
-
-    if (std::strcmp(type, "asr.complete") == 0 ||
-        std::strcmp(type, "conversation.item.input_audio_transcription.completed") == 0) {
-        const char* tr = JsonStr(g.p, "transcript");
-        if (tr != nullptr) {
-            const int64_t now_ms = esp_timer_get_time() / 1000;
-            xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-            g_flash.user_transcript = tr;
-            g_flash.pending_text.clear();
-            if (!g_flash.history_user_committed && tr[0] != '\0') {
-                g_flash.history_user_committed =
-                    wqn::GetAiHistory(wqn::AiHistoryChannel::kFlash)
-                        .AppendUser(tr, now_ms) != wqn::kInvalidChatMessageId;
-            }
-            // ASR establishes the ordering boundary. Any Thinking accumulated
-            // before ASR now appears once, immediately after User. Do not clear
-            // the accumulator; thinking.done/turn.done will replace this row.
-            EnsureFlashThinkingHistoryLocked(now_ms);
-            if (g_flash.turn_done_received) {
-                EnsureFlashThinkingHistoryLocked(now_ms);
-                FinalizeFlashAssistantLocked(now_ms);
-            }
-            g_flash.status_since_ms = now_ms;
-            MarkChanged();
-            xSemaphoreGive(g_flash.mutex);
-            ESP_LOGI(kTag, "transcription: %s", tr);
-        }
-        return;
-    }
-
-    if (std::strcmp(type, "response.thinking.delta") == 0 ||
-        std::strcmp(type, "response.reasoning.delta") == 0 ||
-        std::strcmp(type, "response.reasoning_summary_text.delta") == 0) {
-        const char* delta = JsonStr(g.p, "delta");
-        if (delta != nullptr && delta[0] != '\0') {
-            xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-            const bool first_visible =
-                g_flash.history_user_committed &&
-                g_flash.thinking_message_id == wqn::kInvalidChatMessageId;
-            g_flash.response_started = true;
-            if (!g_flash.thinking_done) {
-                g_flash.thinking_text += delta;
-            }
-            if (first_visible) {
-                // Show the first available prefix once. Later deltas only
-                // accumulate; thinking.done replaces this row with full text.
-                EnsureFlashThinkingHistoryLocked(esp_timer_get_time() / 1000);
-                MarkChanged();
-            }
-            xSemaphoreGive(g_flash.mutex);
-        }
-        return;
-    }
-
-    if (std::strcmp(type, "response.thinking.done") == 0 ||
-        std::strcmp(type, "response.reasoning.done") == 0 ||
-        std::strcmp(type, "response.reasoning_summary_text.done") == 0) {
-        const char* full = JsonStr(g.p, "full_text");
-        if (full == nullptr || full[0] == '\0') full = JsonStr(g.p, "text");
-        if (full == nullptr || full[0] == '\0') full = JsonStr(g.p, "thinking");
-        if (full == nullptr || full[0] == '\0') full = JsonStr(g.p, "content");
-        const int64_t now_ms = esp_timer_get_time() / 1000;
-        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-        if (full != nullptr && full[0] != '\0') {
-            g_flash.thinking_text = full;
-        }
-        g_flash.thinking_done = true;
-        EnsureFlashThinkingHistoryLocked(now_ms);
-        const size_t thinking_chars = g_flash.thinking_text.size();
-        MarkChanged();
-        xSemaphoreGive(g_flash.mutex);
-        ESP_LOGI(kTag, "thinking done: chars=%u",
-                 static_cast<unsigned>(thinking_chars));
-        return;
-    }
-
-    if (std::strcmp(type, "text.delta") == 0 ||
-        std::strcmp(type, "response.audio_transcript.delta") == 0) {
-        const char* delta = JsonStr(g.p, "delta");
-        if (delta != nullptr && delta[0] != '\0') {
-            // [thinking-display] Replace the "思考中..." placeholder with the
-            // final摘要 once the actual reply starts streaming. Snapshot +
-            // clear thinking_text inside the lock; do the AppendThinking
-            // outside the lock (matches the AppendUser/AppendAssistant pattern
-            // - PMR alloc off the streaming critical section).
-            xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-            g_flash.response_started = true;  // [phase-fix] current turn entered generation
-            // [order-fix] Do NOT clear thinking_text or AppendThinking here.
-            // thinking_text is appended as a summary when the transcription
-            // arrives (asr.complete), so it lands after the user message. We
-            // only accumulate assistant_text here.
-            g_flash.assistant_text += delta;
-            g_flash.status_since_ms = esp_timer_get_time() / 1000;
-            MarkChanged();
-            xSemaphoreGive(g_flash.mutex);
-        }
-        return;
-    }
-
-    if (std::strcmp(type, "tool.start") == 0) {
-        const char* name = JsonStr(g.p, "name");
-        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-        g_flash.tool_label = std::string("🔧 ") + (name ? name : "tool") + "…";
-        g_flash.status_since_ms = esp_timer_get_time() / 1000;
-        MarkChanged();
         xSemaphoreGive(g_flash.mutex);
         return;
     }
+    const bool receipt = std::strcmp(type, "tool.receipt") == 0;
+    const cJSON* turn = cJSON_GetObjectItemCaseSensitive(g.p, "turn_id");
+    xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+    const bool current = g_flash.accept_turn_events && cJSON_IsNumber(turn) &&
+        turn->valuedouble == g_flash.server_turn_id;
+    xSemaphoreGive(g_flash.mutex);
+    if (!current && !receipt) return;
+    const int64_t now_ms = esp_timer_get_time() / 1000;
 
-    if (std::strcmp(type, "tool.result") == 0 || std::strcmp(type, "tool.error") == 0) {
-        const char* display = JsonStr(g.p, "display");
-        const char* name = JsonStr(g.p, "name");
-        const bool ok = std::strcmp(type, "tool.result") == 0;
+    if (std::strcmp(type, "response.created") == 0) {
+        const char* id = JsonStr(cJSON_GetObjectItemCaseSensitive(g.p, "response"), "id");
+        if (id == nullptr) return;
         xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-        g_flash.tool_label = std::string(ok ? "✅ " : "❌ ") +
-                             (display && display[0] ? display : (name ? name : "tool"));
-        g_flash.status_since_ms = esp_timer_get_time() / 1000;
-        MarkChanged();
-        xSemaphoreGive(g_flash.mutex);
-        return;
-    }
-
-    if (std::strcmp(type, "state") == 0) {
-        const char* s = JsonStr(g.p, "stage");
-        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-        if (s != nullptr) g_flash.pending_text = s;
-        g_flash.status_since_ms = esp_timer_get_time() / 1000;
-        MarkChanged();
-        xSemaphoreGive(g_flash.mutex);
-        return;
-    }
-
-    if (std::strcmp(type, "turn.done") == 0 || std::strcmp(type, "response.done") == 0) {
-        ESP_LOGI(kTag, "turn done");
-        const int64_t now_ms = esp_timer_get_time() / 1000;
-        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-        g_flash.turn_done_received = true;
-        // Finalize in strict order only after ASR established User. If ASR is
-        // late, keep both accumulators; the ASR branch completes this sequence.
-        if (g_flash.history_user_committed) {
-            EnsureFlashThinkingHistoryLocked(now_ms);
+        if (!g_flash.assistant_response_id.empty() && g_flash.assistant_response_id != id) {
             FinalizeFlashAssistantLocked(now_ms);
+            g_flash.assistant_message_id = wqn::kInvalidChatMessageId;
+            g_flash.assistant_text.clear();
+            g_flash.thinking_message_id = wqn::kInvalidChatMessageId;
+            g_flash.thinking_text.clear();
+            g_flash.thinking_done = false;
         }
-        g_flash.response_in_flight = false;
-        g_flash.response_started = false;
+        g_flash.assistant_response_id = id;
+        g_flash.assistant_text_source.clear();
         g_flash.status_since_ms = now_ms;
         MarkChanged();
         xSemaphoreGive(g_flash.mutex);
+        return;
+    }
+    if (std::strcmp(type, "asr.partial") == 0) {
+        const char* text = JsonStr(g.p, "text");
+        if (text == nullptr) return;
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        // Provider partials may revise words/numbers; they are full snapshots.
+        // A late partial cannot overwrite a completed recognition.
+        if (!g_flash.asr_done) {
+            g_flash.user_transcript = BoundedFlashText(text, 8192);
+            EnsureFlashUserHistoryLocked(now_ms);
+            g_flash.status_since_ms = now_ms;
+            MarkChanged();
+        }
+        xSemaphoreGive(g_flash.mutex);
+        return;
+    }
+    if (std::strcmp(type, "asr.delta") == 0 ||
+        std::strcmp(type, "conversation.item.input_audio_transcription.delta") == 0 ||
+        std::strcmp(type, "asr.complete") == 0 ||
+        std::strcmp(type, "conversation.item.input_audio_transcription.completed") == 0) {
+        const char* delta = JsonStr(g.p, "delta");
+        const char* full = JsonStr(g.p, "transcript");
+        if (full == nullptr) full = JsonStr(g.p, "text");
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        if (delta != nullptr) g_flash.user_transcript = BoundedFlashText(g_flash.user_transcript + delta, 8192);
+        else {
+            if (full != nullptr && full[0] != '\0') g_flash.user_transcript = BoundedFlashText(full, 8192);
+            g_flash.asr_done = true;
+        }
+        EnsureFlashUserHistoryLocked(now_ms);
+        g_flash.status_since_ms = now_ms;
+        MarkChanged();
+        xSemaphoreGive(g_flash.mutex);
+        return;
+    }
+    if (std::strcmp(type, "response.thinking.delta") == 0 ||
+        std::strcmp(type, "response.reasoning.delta") == 0 ||
+        std::strcmp(type, "response.reasoning_summary_text.delta") == 0 ||
+        std::strcmp(type, "response.thinking.done") == 0 ||
+        std::strcmp(type, "response.reasoning.done") == 0 ||
+        std::strcmp(type, "response.reasoning_summary_text.done") == 0) {
+        const char* delta = JsonStr(g.p, "delta");
+        const char* full = JsonStr(g.p, "full_text");
+        if (full == nullptr) full = JsonStr(g.p, "text");
+        if (full == nullptr) full = JsonStr(g.p, "thinking");
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        if (delta != nullptr && !g_flash.thinking_done)
+            g_flash.thinking_text = BoundedFlashText(g_flash.thinking_text + delta, 16384);
+        if (delta == nullptr) {
+            if (full != nullptr) g_flash.thinking_text = BoundedFlashText(full, 16384);
+            g_flash.thinking_done = true;
+        }
+        g_flash.response_started = true;
+        EnsureFlashThinkingHistoryLocked(now_ms);
+        g_flash.status_since_ms = now_ms;
+        MarkChanged();
+        xSemaphoreGive(g_flash.mutex);
+        return;
+    }
+    if (std::strcmp(type, "text.delta") == 0 ||
+        std::strcmp(type, "response.text.delta") == 0 ||
+        std::strcmp(type, "response.audio_transcript.delta") == 0) {
+        const char* delta = JsonStr(g.p, "delta");
+        if (delta == nullptr) return;
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        if (g_flash.assistant_text_source.empty()) g_flash.assistant_text_source = type;
+        if (g_flash.assistant_text_source == type) {
+            g_flash.assistant_text = BoundedFlashText(g_flash.assistant_text + delta, 32768);
+            g_flash.response_started = true;
+            FinalizeFlashAssistantLocked(now_ms);
+            g_flash.status_since_ms = now_ms;
+            MarkChanged();
+        }
+        xSemaphoreGive(g_flash.mutex);
+        return;
+    }
+    if (std::strcmp(type, "text.complete") == 0 || std::strcmp(type, "response.text.done") == 0 ||
+        std::strcmp(type, "response.audio_transcript.done") == 0) {
+        const char* full = JsonStr(g.p, "text");
+        if (full == nullptr) full = JsonStr(g.p, "transcript");
+        if (full == nullptr) return;
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        const bool canonical = std::strcmp(type, "text.complete") == 0;
+        const char* source = std::strcmp(type, "response.audio_transcript.done") == 0
+            ? "response.audio_transcript.delta" : "response.text.delta";
+        if (canonical || g_flash.assistant_text_source.empty() || g_flash.assistant_text_source == source) {
+            if (g_flash.assistant_text_source.empty()) g_flash.assistant_text_source = canonical ? "text.delta" : source;
+            g_flash.assistant_text = BoundedFlashText(full, 32768);
+            g_flash.response_started = true;
+            FinalizeFlashAssistantLocked(now_ms);
+            g_flash.status_since_ms = now_ms;
+            MarkChanged();
+        }
+        xSemaphoreGive(g_flash.mutex);
+        return;
+    }
+    if (std::strcmp(type, "tool.start") == 0 || std::strcmp(type, "tool.result") == 0 ||
+        std::strcmp(type, "tool.error") == 0 || receipt) {
+        const char* call_id = JsonStr(g.p, "call_id");
+        if (call_id == nullptr || call_id[0] == '\0' || std::strlen(call_id) > 256) return;
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        auto card = std::find_if(g_flash.tool_cards.begin(), g_flash.tool_cards.end(),
+            [call_id](const FlashToolCard& item) { return item.call_id == call_id; });
+        auto& history = wqn::GetAiHistory(wqn::AiHistoryChannel::kFlash);
+        if (std::strcmp(type, "tool.start") == 0) {
+            if (card == g_flash.tool_cards.end()) {
+                if (g_flash.tool_cards.size() >= 64) {
+                    const auto old = std::find_if(g_flash.tool_cards.begin(), g_flash.tool_cards.end(),
+                        [](const FlashToolCard& item) { return item.completed; });
+                    if (old != g_flash.tool_cards.end()) g_flash.tool_cards.erase(old);
+                }
+                if (g_flash.tool_cards.size() < 64) {
+                    const char* name = JsonStr(g.p, "name");
+                    const char* args = JsonStr(g.p, "args");
+                    EnsureFlashUserHistoryLocked(now_ms);
+                    const auto id = history.AppendToolStart(BoundedFlashText(name ? name : "工具", 128),
+                        BoundedFlashText(args ? args : "", 8192), now_ms);
+                    g_flash.tool_cards.push_back({call_id, id, now_ms, false});
+                } else {
+                    SetErrorLocked("待确认工具过多，请先检查原记录");
+                    RequestFlashTerminalStop(FlashTerminalReason::kServerError);
+                }
+            }
+        } else if (card != g_flash.tool_cards.end() && !card->completed) {
+            const char* display = JsonStr(g.p, "display");
+            const cJSON* error = cJSON_GetObjectItemCaseSensitive(g.p, "error");
+            const char* detail = JsonStr(error, "message");
+            std::string result = display ? display : "";
+            if (detail != nullptr && result.find(detail) == std::string::npos) result += std::string("；") + detail;
+            const cJSON* ok_value = cJSON_GetObjectItemCaseSensitive(g.p, "ok");
+            const bool ok = cJSON_IsTrue(ok_value);
+            history.CompleteTool(card->message_id, BoundedFlashText(result, 4096), ok,
+                static_cast<int32_t>(std::min<int64_t>(INT32_MAX, now_ms - card->started_ms)), now_ms);
+            card->completed = true;
+        }
+        if (!receipt) g_flash.status_since_ms = now_ms;
+        MarkChanged();
+        xSemaphoreGive(g_flash.mutex);
+        return;
+    }
+    if (std::strcmp(type, "state") == 0) {
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        if (stage != nullptr && std::strcmp(stage, "tool.waiting") == 0) g_flash.pending_text = "正在执行工具…";
+        g_flash.status_since_ms = now_ms;
+        MarkChanged();
+        xSemaphoreGive(g_flash.mutex);
+        return;
+    }
+    if (std::strcmp(type, "turn.done") == 0 || std::strcmp(type, "response.done") == 0) {
+        const char* status = JsonStr(g.p, "status");
+        if (status == nullptr) status = JsonStr(cJSON_GetObjectItemCaseSensitive(g.p, "response"), "status");
+        const bool complete = status != nullptr && std::strcmp(status, "completed") == 0;
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        g_flash.turn_done_received = true;
+        g_flash.asr_done = true;
+        EnsureFlashUserHistoryLocked(now_ms);
+        EnsureFlashThinkingHistoryLocked(now_ms);
+        FinalizeFlashAssistantLocked(now_ms);
+        g_flash.response_in_flight = false;
+        g_flash.response_started = false;
+        g_flash.pending_text.clear();
+        if (!complete) SetErrorLocked(status != nullptr && std::strcmp(status, "cancelled") == 0
+            ? "本轮已取消，已有写入请查看工具回执" : "本轮响应未完成，请查看已有内容和工具回执");
+        g_flash.status_since_ms = now_ms;
+        MarkChanged();
+        xSemaphoreGive(g_flash.mutex);
+        if (!complete) RequestFlashTerminalStop(FlashTerminalReason::kServerError);
         return;
     }
 #endif  // CONFIG_WQN_FLASH_PROTOCOL_V2
@@ -1696,7 +2187,6 @@ void WebsocketEventHandler(void* handler_args, esp_event_base_t, int32_t event_i
 
     switch (static_cast<esp_websocket_event_id_t>(event_id)) {
         case WEBSOCKET_EVENT_CONNECTED: {
-            ESP_LOGI(kTag, "WebSocket connected");
             xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
             g_flash.ws_connected = true;
             g_flash.status = InternalStatus::kSessionUpdating;
@@ -1705,8 +2195,27 @@ void WebsocketEventHandler(void* handler_args, esp_event_base_t, int32_t event_i
             g_flash.uplink_seq = 0;
             MarkChanged();
             esp_websocket_client_handle_t client = g_flash.ws_client;
+            if (client != nullptr) {
+                g_flash.active_ws_sends.fetch_add(1, std::memory_order_relaxed);
+            }
             xSemaphoreGive(g_flash.mutex);
+            FlashWsSendRegistration send_registration(client);
             if (client == nullptr) break;
+
+            // PCM frames arrive every 15 ms and are smaller than one TCP MSS.
+            // Disable Nagle on the device-facing socket so a delayed ACK does
+            // not let four small TLS records fill lwIP's 5,760-byte send
+            // window before the fifth append. The relay already applies the
+            // same policy to its upstream realtime socket.
+            const esp_err_t nodelay_result =
+                esp_websocket_client_set_tcp_nodelay(client, true);
+            ESP_LOGI(kTag,
+                     "WebSocket connected: tcp_nodelay=%s dma_free=%u dma_largest=%u internal_free=%u internal_largest=%u",
+                     esp_err_to_name(nodelay_result),
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA)),
+                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)),
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
 
 #if CONFIG_WQN_FLASH_PROTOCOL_V2
             // [api-fix] session.update aligned to StepFun official Realtime API
@@ -1725,7 +2234,7 @@ void WebsocketEventHandler(void* handler_args, esp_event_base_t, int32_t event_i
             // 5x continuous). Hypothesis: default max_response_output_tokens
             // is small -> StepFun segments TTS into many small chunks, each
             // with a generation pause. Setting 4096 enables whole-response TTS.
-            std::string session_update = std::string(R"({"type":"session.update","session":)") +
+            std::string session_update = std::string(R"({"type":"session.update","wqn":{"playback_epoch":1},"session":)") +
                 R"({"modalities":["text","audio"],)" +
                 R"("instructions":")" + std::string(kDefaultInstructions) +
                 R"(","voice":")" + kDefaultVoice +
@@ -1758,62 +2267,29 @@ void WebsocketEventHandler(void* handler_args, esp_event_base_t, int32_t event_i
             break;
         }
 
-        case WEBSOCKET_EVENT_DATA:
-            if (event->data_ptr != nullptr && event->data_len > 0) {
+        case WEBSOCKET_EVENT_DATA: {
+            if (event->op_code > 2 || event->data_len < 0 ||
+                event->payload_offset < 0 || event->payload_len < 0 ||
+                g_teardown_pending.load(std::memory_order_acquire)) break;
+            const auto result = g_flash.ws_assembly.Feed(
+                event->op_code, event->fin, event->payload_offset,
+                event->payload_len, event->data_ptr, static_cast<size_t>(event->data_len));
+            if (result == wqn::FlashFrameAssembly::Result::kInvalid) {
+                RequestFlashTerminalStop(FlashTerminalReason::kTransportError);
+            } else if (result == wqn::FlashFrameAssembly::Result::kComplete) {
+                const auto& bytes = g_flash.ws_assembly.bytes();
 #if CONFIG_WQN_FLASH_PROTOCOL_V2
-                // v2: text frames = control JSON, binary frames = audio.
-                if (event->op_code == 0x02) {
-                    HandleV2DownlinkAudio(reinterpret_cast<const uint8_t*>(event->data_ptr),
-                                          static_cast<size_t>(event->data_len),
-                                          static_cast<uint64_t>(event->payload_offset),
-                                          static_cast<uint64_t>(event->payload_len));
-                    break;
-                }
-                if (event->op_code != 0x01 && event->op_code != 0x00) {
-                    break;
-                }
-#else
-                if (event->op_code != 0x01 && event->op_code != 0x00) {
-                    break;
-                }
+                if (g_flash.ws_assembly.opcode() == 2) {
+                    HandleV2DownlinkAudio(reinterpret_cast<const uint8_t*>(bytes.data()),
+                                          bytes.size(), 0, bytes.size());
+                } else
 #endif
-                // [frag-fix] Handle WebSocket frame fragmentation. When the
-                // payload exceeds buffer_size, esp_websocket_client delivers
-                // it across multiple WEBSOCKET_EVENT_DATA callbacks with
-                // payload_offset tracking progress through the full frame.
-                if (event->payload_offset == 0 &&
-                    event->data_len == event->payload_len) {
-                    // Complete frame in a single callback (fast path)
-                    ParseAndHandleEvent(static_cast<const char*>(event->data_ptr),
-                                        static_cast<size_t>(event->data_len));
-                } else {
-                    // Fragmented frame — accumulate into reassembly buffer
-                    if (event->payload_offset == 0) {
-                        // [oom-guard] Cap control-frame reassembly at 128 KB.
-                        constexpr size_t kMaxWsFrameBytes = 128 * 1024;
-                        if (event->payload_len > kMaxWsFrameBytes) {
-                            ESP_LOGW(kTag, "WS control frame payload_len=%llu exceeds cap, dropping",
-                                     static_cast<unsigned long long>(event->payload_len));
-                            break;
-                        }
-                        g_flash.ws_reassembly_buf.clear();
-                        g_flash.ws_reassembly_buf.reserve(
-                            static_cast<size_t>(event->payload_len));
-                    }
-                    g_flash.ws_reassembly_buf.append(
-                        static_cast<const char*>(event->data_ptr),
-                        static_cast<size_t>(event->data_len));
-                    // All fragments received — parse complete frame
-                    if (event->payload_len > 0 &&
-                        event->payload_offset + event->data_len >=
-                        event->payload_len) {
-                        ParseAndHandleEvent(g_flash.ws_reassembly_buf.data(),
-                                            g_flash.ws_reassembly_buf.size());
-                        g_flash.ws_reassembly_buf.clear();
-                    }
+                if (g_flash.ws_assembly.opcode() == 1) {
+                    ParseAndHandleEvent(bytes.data(), bytes.size());
                 }
             }
             break;
+        }
 
         case WEBSOCKET_EVENT_ERROR: {
             ESP_LOGW(kTag, "WebSocket error");
@@ -1850,79 +2326,46 @@ void WebsocketEventHandler(void* handler_args, esp_event_base_t, int32_t event_i
 // in the session.update.  We decode, mix mono → stereo, and write to the
 // already-running I2S TX channel from the streaming task.
 //
-// TODO(opus): StepAudio Realtime ships Opus-encoded audio. The proxy is
-// expected to do the decode and forward PCM frames; if a future deployment
-// forwards raw Opus we'll need to plug in libopus here.
+// The negotiated provider output is pcm16/24k/mono; no Opus decoder is involved.
 // ============================================================================
 #if CONFIG_WQN_FLASH_PROTOCOL_V2
 void HandleV2DownlinkAudio(const uint8_t* data, size_t len,
                            uint64_t payload_offset, uint64_t payload_len)
 {
-    if (data == nullptr || len == 0) {
+    if (data == nullptr || payload_offset != 0 || len != payload_len ||
+        len < sizeof(AudioFrameHeader) || len > 64 * 1024) {
+        RequestFlashTerminalStop(FlashTerminalReason::kTransportError);
         return;
     }
-    if (payload_offset == 0) {
-        // [oom-guard] Cap the reassembly buffer at 64 KB. TTS audio chunks are
-        // typically 2-6 KB; a malicious or buggy proxy claiming a huge
-        // payload_len would otherwise exhaust PSRAM.
-        constexpr size_t kMaxAudioFrameBytes = 64 * 1024;
-        if (payload_len > kMaxAudioFrameBytes) {
-            ESP_LOGW(kTag, "audio frame payload_len=%llu exceeds cap %u, dropping",
-                     static_cast<unsigned long long>(payload_len),
-                     static_cast<unsigned>(kMaxAudioFrameBytes));
-            g_flash.audio_reassembly_buf.clear();  // [oom-guard] drop stale buf so later fragments don't pollute
-            return;
-        }
-        g_flash.audio_reassembly_buf.clear();
-        g_flash.audio_reassembly_buf.reserve(static_cast<size_t>(payload_len));
-    }
-    g_flash.audio_reassembly_buf.append(reinterpret_cast<const char*>(data), len);
-    if (g_flash.audio_reassembly_buf.size() < payload_len) {
-        return;  // wait for full frame
-    }
-    if (g_flash.audio_reassembly_buf.size() < sizeof(AudioFrameHeader)) {
-        return;  // corrupt or malformed
-    }
-    const uint8_t* p = reinterpret_cast<const uint8_t*>(g_flash.audio_reassembly_buf.data());
     AudioFrameHeader hdr{};
-    std::memcpy(&hdr.magic,       p + 0,  4);
-    std::memcpy(&hdr.version,     p + 4,  2);
-    std::memcpy(&hdr.flags,       p + 6,  2);
-    std::memcpy(&hdr.seq,         p + 8,  4);
-    std::memcpy(&hdr.sample_rate, p + 12, 4);
-    std::memcpy(&hdr.channels,    p + 16, 4);
-    std::memcpy(&hdr.reserved,    p + 20, 4);
-
-    if (hdr.magic != kAudioFrameMagic || hdr.version != kFrameVersion) {
-        g_flash.audio_reassembly_buf.clear();
+    std::memcpy(&hdr, data, sizeof(hdr));
+    const size_t pcm_bytes = len - sizeof(hdr);
+    if (hdr.magic != kAudioFrameMagic || hdr.version != kFrameVersion ||
+        hdr.sample_rate != kSampleRate || hdr.channels != 1 ||
+        hdr.flags != kFlagStream || pcm_bytes == 0 || (pcm_bytes & 1) != 0) {
+        RequestFlashTerminalStop(FlashTerminalReason::kTransportError);
         return;
     }
-
-    const size_t pcm_bytes = g_flash.audio_reassembly_buf.size() - sizeof(AudioFrameHeader);
-    const size_t safe_bytes = pcm_bytes & ~static_cast<size_t>(1);  // align to int16
-    if (safe_bytes < 2) {
-        ESP_LOGD(kTag, "audio frame seq=%u has %u PCM bytes (< 1 sample), skipping",
-                 static_cast<unsigned>(hdr.seq), static_cast<unsigned>(safe_bytes));
-        g_flash.audio_reassembly_buf.clear();
+    xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+    if (!g_flash.playback_epoch_valid || hdr.reserved != g_flash.playback_epoch ||
+        !g_flash.playback_accepting || g_flash.capture_started) {
+        xSemaphoreGive(g_flash.mutex);
+        return;  // cancelled/retired media must not reactivate the speaker
+    }
+    const bool contiguous = !g_flash.downlink_seq_valid ||
+        hdr.seq == g_flash.downlink_seq + 1;
+    g_flash.downlink_seq = hdr.seq;
+    g_flash.downlink_seq_valid = true;
+    const uint32_t generation = g_flash.playback_generation.load(std::memory_order_acquire);
+    g_flash.status_since_ms = esp_timer_get_time() / 1000;
+    xSemaphoreGive(g_flash.mutex);
+    if (!contiguous) {
+        RequestFlashTerminalStop(FlashTerminalReason::kPlaybackIncomplete);
         return;
     }
-
-    // [playback-fix] Enqueue the post-header PCM bytes into the playback
-    // ringbuffer instead of writing to I2S from the WS event task. The
-    // dedicated FlashPlaybackTask drains it and writes to stream_tx.
-    EnqueuePlaybackPcm(reinterpret_cast<const uint8_t*>(
-                           g_flash.audio_reassembly_buf.data() + sizeof(AudioFrameHeader)),
-                       safe_bytes);
-    // [tts-diag] Confirm TTS audio frames reach the device. If this prints but
-    // no sound, the ES8311 DAC path is the culprit (see dac-fix on 0x37); if it
-    // never prints, the proxy isn't forwarding response.audio.delta as binary.
-    static int downlink_frame_count = 0;
-    if (++downlink_frame_count % 50 == 1) {
-        ESP_LOGI(kTag, "downlink audio frame #%d seq=%u pcm_bytes=%u",
-                 downlink_frame_count, (unsigned)hdr.seq, (unsigned)safe_bytes);
-    }
-    g_flash.audio_reassembly_buf.clear();
+    EnqueuePlaybackPcm(data + sizeof(hdr), pcm_bytes, generation);
 }
+
 #endif  // CONFIG_WQN_FLASH_PROTOCOL_V2
 
 }  // namespace
@@ -1943,22 +2386,25 @@ esp_err_t InitFlashSession()
     g_flash.status = InternalStatus::kIdle;
     g_flash.status_since_ms = esp_timer_get_time() / 1000;
     xSemaphoreGive(g_flash.mutex);
-    // [playback-fix] Ringbuffer + playback task are allocated once, up front,
-    // so the WS event path can never hit a null ringbuffer in steady state.
-    return EnsurePlaybackRingbuf();
+    // Flash's DMA/I2S reservation must precede dynamic playback/WebSocket task
+    // allocation. StartFlashSessionNow creates the playback path after audio
+    // hardware warm-up and before WebSocket start.
+    return ESP_OK;
 }
 
 esp_err_t StartFlashSession()
 {
+    LogFlashHeapPoint("A-before-flash-session-request");
     if (g_flash.mutex == nullptr) {
         const esp_err_t init_result = InitFlashSession();
         if (init_result != ESP_OK) {
             return init_result;
         }
     }
-    ESP_RETURN_ON_ERROR(
-        EnsurePlaybackRingbuf(), kTag, "prepare Flash playback buffer");
-
+    if (g_teardown_pending.load(std::memory_order_acquire)) {
+        ESP_LOGI(kTag, "Flash start deferred while prior teardown is pending");
+        return ESP_ERR_INVALID_STATE;
+    }
     xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
     if (g_flash.ws_client != nullptr) {
         xSemaphoreGive(g_flash.mutex);
@@ -1969,75 +2415,188 @@ esp_err_t StartFlashSession()
         xSemaphoreGive(g_flash.mutex);
         return ESP_ERR_INVALID_STATE;
     }
-
-    // A dormant one-shot player may still own I2S_NUM_0. Release it before
-    // claiming the single AudioService activity slot. Capture and another
-    // Flash session remain explicit conflicts.
-    const esp_err_t playback_stop_result = wqn::StopAudioPlayback();
-    if (playback_stop_result != ESP_OK) {
-        xSemaphoreGive(g_flash.mutex);
-        return playback_stop_result;
-    }
-    const esp_err_t audio_result = wqn::services::BeginAudioActivity(
-        wqn::services::AudioActivity::kFlash, &g_flash_audio_session);
-    if (audio_result != ESP_OK) {
-        xSemaphoreGive(g_flash.mutex);
-        return audio_result;
+    uint32_t generation =
+        g_session_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (generation == 0) {
+        generation = 1;
+        g_session_generation.store(generation, std::memory_order_release);
     }
     g_flash.status = InternalStatus::kConnecting;
     g_flash.pending_text = "正在连接...";
     g_flash.error_message.clear();
-    g_flash.user_transcript.clear();
-    g_flash.assistant_text.clear();
-    g_flash.thinking_text.clear();
+    // A cold/automatic first capture must not inherit the prior session IDs.
+    g_flash.tool_cards.clear();
+    ResetFlashTurnAssemblyLocked();
     g_flash.response_in_flight = false;
     g_flash.response_started = false;
     g_flash.status_since_ms = esp_timer_get_time() / 1000;
     MarkChanged();
+    g_start_generation.store(generation, std::memory_order_relaxed);
+    g_start_pending.store(true, std::memory_order_release);
     xSemaphoreGive(g_flash.mutex);
+    xTaskNotifyGive(g_lifecycle_task);
+    return ESP_OK;
+}
 
-    esp_err_t result = services::StartConnectivity();
-    if (result != ESP_OK) {
-        result = services::WaitForConnectivity(kWifiReadyWait);
-        if (result != ESP_OK) {
-            xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-            SetErrorLocked("WiFi 未就绪");
-            ESP_ERROR_CHECK_WITHOUT_ABORT(
-                services::EndAudioActivity(&g_flash_audio_session));
-            xSemaphoreGive(g_flash.mutex);
-            return result;
-        }
-    } else if (!services::IsConnectivityOnline()) {
-        result = services::WaitForConnectivity(kWifiReadyWait);
-        if (result != ESP_OK) {
-            xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-            SetErrorLocked("WiFi 未连接");
-            ESP_ERROR_CHECK_WITHOUT_ABORT(
-                services::EndAudioActivity(&g_flash_audio_session));
-            xSemaphoreGive(g_flash.mutex);
-            return result;
-        }
+esp_err_t StartFlashSessionNow(uint32_t generation)
+{
+    if (generation == 0 ||
+        generation != g_session_generation.load(std::memory_order_acquire)) {
+        return ESP_ERR_INVALID_STATE;
     }
-
     std::string access_token;
-    esp_err_t tok_err = wqn::LoadAccessToken(&access_token);
+    esp_err_t tok_err = wqn::LoadAccessTokenFromStorageService(&access_token);
     if (tok_err != ESP_OK || access_token.empty()) {
         xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
         SetErrorLocked("未登录，请先完成账号配对");
-        ESP_ERROR_CHECK_WITHOUT_ABORT(
-            services::EndAudioActivity(&g_flash_audio_session));
+        g_flash_connectivity_demand.Reset();
         xSemaphoreGive(g_flash.mutex);
         return ESP_ERR_INVALID_STATE;
     }
 
+    services::ConnectivityDemand connectivity_demand =
+        services::AcquireConnectivityDemand(
+            services::ConnectivityDemandReason::kAiInteractive,
+            "flash-session",
+            __FILE__,
+            __LINE__);
+    if (!connectivity_demand) {
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        SetErrorLocked("网络任务繁忙，请稍后重试");
+        xSemaphoreGive(g_flash.mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+    services::ConnectivityDemandTicket ticket = connectivity_demand.ticket();
+    xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+    const bool admit_connect =
+        generation == g_session_generation.load(std::memory_order_acquire) &&
+        g_flash.status == InternalStatus::kConnecting &&
+        !g_teardown_pending.load(std::memory_order_acquire);
+    if (admit_connect) {
+        g_flash_connectivity_demand = std::move(connectivity_demand);
+        ticket = g_flash_connectivity_demand.ticket();
+    }
+    xSemaphoreGive(g_flash.mutex);
+    if (!admit_connect) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    LogFlashHeapPoint("B-after-wifi-demand-acquire");
+
+    const services::ConnectivityWaitResult wait_result =
+        services::WaitForConnectivity(ticket, kWifiReadyWait);
+    if (wait_result != services::ConnectivityWaitResult::kOnline) {
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        if (generation == g_session_generation.load(std::memory_order_acquire) &&
+            !g_teardown_pending.load(std::memory_order_acquire)) {
+            switch (wait_result) {
+                case services::ConnectivityWaitResult::kNeedsProvisioning:
+                    SetErrorLocked("未配置 WiFi，请先在设置中配网");
+                    break;
+                case services::ConnectivityWaitResult::kAuthFailed:
+                    SetErrorLocked("WiFi 密码错误，请重新配网");
+                    break;
+                case services::ConnectivityWaitResult::kTimedOut:
+                    SetErrorLocked("WiFi 连接超时，请稍后重试");
+                    break;
+                case services::ConnectivityWaitResult::kCancelled:
+                    break;
+                default:
+                    SetErrorLocked("WiFi 暂时不可用，请稍后重试");
+                    break;
+            }
+        }
+        g_flash_connectivity_demand.Reset();
+        xSemaphoreGive(g_flash.mutex);
+        ESP_LOGW(
+            kTag,
+            "Flash WiFi wait failed: result=%s generation=%lu",
+            services::ConnectivityWaitResultName(wait_result),
+            static_cast<unsigned long>(generation));
+        return services::ConnectivityWaitResultToEspErr(wait_result);
+    }
+
+    xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+    const bool still_current =
+        generation == g_session_generation.load(std::memory_order_acquire) &&
+        g_flash.status == InternalStatus::kConnecting &&
+        g_flash_connectivity_demand.ticket().id == ticket.id &&
+        !g_teardown_pending.load(std::memory_order_acquire);
+    xSemaphoreGive(g_flash.mutex);
+    if (!still_current) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    // Network association happens before I2S ownership. This keeps an absent
+    // AP from pinning AudioActivity for the entire connection budget and the
+    // lifecycle task, not the UI task, owns every blocking step.
+    const esp_err_t audio_result = wqn::services::BeginAudioActivity(
+        wqn::services::AudioActivity::kFlash, &g_flash_audio_session);
+    if (audio_result != ESP_OK) {
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        SetErrorLocked("音频资源繁忙");
+        g_flash_connectivity_demand.Reset();
+        xSemaphoreGive(g_flash.mutex);
+        return audio_result;
+    }
+
+    auto fail_after_audio_begin = [&](const char* message,
+                                      esp_err_t cause) -> esp_err_t {
+        SetStreamAudioAmp(false);
+        esp_err_t cleanup_result = TearDownStreamChannels();
+        g_flash.stream_i2c_bus = nullptr;
+        g_flash.stream_audio_powered = false;
+        if (cleanup_result == ESP_OK) {
+            cleanup_result =
+                services::EndAudioActivity(&g_flash_audio_session);
+        }
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        SetErrorLocked(message);
+        g_flash_connectivity_demand.Reset();
+        xSemaphoreGive(g_flash.mutex);
+        if (cleanup_result != ESP_OK) {
+            ESP_LOGE(kTag,
+                     "Flash start rollback incomplete: cause=%s cleanup=%s",
+                     esp_err_to_name(cause),
+                     esp_err_to_name(cleanup_result));
+            return cleanup_result;
+        }
+        return cause;
+    };
+
+    if (g_teardown_pending.load(std::memory_order_acquire) ||
+        generation != g_session_generation.load(std::memory_order_acquire)) {
+        return fail_after_audio_begin(
+            "Flash 启动已取消", ESP_ERR_INVALID_STATE);
+    }
+
+    // Reserve every DMA/I2S/codec resource before WebSocket/TLS can consume
+    // or fragment internal memory. This also guarantees MCLK is running before
+    // the ES8311 register program selects the external clock domain.
+    esp_err_t result = PrepareStreamHardware();
+    if (result != ESP_OK) {
+        return fail_after_audio_begin("音频硬件初始化失败", result);
+    }
+    result = EnsureFlashUplinkRuntime();
+    if (result != ESP_OK) {
+        return fail_after_audio_begin("音频发送任务初始化失败", result);
+    }
+    result = EnsurePlaybackRingbuf();
+    if (result != ESP_OK) {
+        return fail_after_audio_begin("音频播放任务初始化失败", result);
+    }
+    if (g_teardown_pending.load(std::memory_order_acquire) ||
+        generation != g_session_generation.load(std::memory_order_acquire)) {
+        return fail_after_audio_begin(
+            "Flash 启动已取消", ESP_ERR_INVALID_STATE);
+    }
+
     esp_websocket_client_config_t cfg = {};
 #if CONFIG_WQN_FLASH_PROTOCOL_V2
-    // [port-fix] ESP-IDF's host+path mode sometimes ignores cfg.port and
-    // defaults to 80, causing "connecting to host ...:80" + HTTP 301
-    // redirect instead of a WS upgrade on 443. Use the full URI form
-    // (wss://host/path) which makes esp_websocket_client respect 443
-    // implicitly from the "wss://" scheme.
-    cfg.uri = "wss://" WQN_API_BASE_HOST WQN_FLASH_WS_PATH;
+    const std::string ws_url = wqn::BuildVoiceWebSocketUrl();
+    if (ws_url.empty()) {
+        return fail_after_audio_begin("语音服务地址配置无效", ESP_ERR_INVALID_ARG);
+    }
+    cfg.uri = ws_url.c_str();
     cfg.subprotocol = kWsSubprotocol;
 #else
     cfg.uri = kWsUri;
@@ -2063,12 +2622,8 @@ esp_err_t StartFlashSession()
 
     g_flash.ws_client = esp_websocket_client_init(&cfg);
     if (g_flash.ws_client == nullptr) {
-        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-        SetErrorLocked("WS 客户端初始化失败");
-        ESP_ERROR_CHECK_WITHOUT_ABORT(
-            services::EndAudioActivity(&g_flash_audio_session));
-        xSemaphoreGive(g_flash.mutex);
-        return ESP_ERR_NO_MEM;
+        return fail_after_audio_begin(
+            "WS 客户端初始化失败", ESP_ERR_NO_MEM);
     }
 
     std::string bearer = "Bearer " + access_token;
@@ -2079,10 +2634,6 @@ esp_err_t StartFlashSession()
     esp_websocket_client_append_header(g_flash.ws_client, "X-WQN-Client-Version",
                                        WQN_FIRMWARE_NAME "@" WQN_FIRMWARE_VERSION);
     esp_websocket_client_append_header(g_flash.ws_client, "X-WQN-Protocol", WQN_FLASH_WS_SUBPROTOCOL);
-#else
-    // Legacy v1 StepFun-shaped deployment still gates the WS upgrade behind a
-    // shared secret (nginx `if ($http_x_ws_secret != ...) return 401;`).
-    esp_websocket_client_append_header(g_flash.ws_client, "X-WS-Secret", "WQN_Flash_Secret_2026");
 #endif
 
     esp_err_t reg_err = esp_websocket_register_events(
@@ -2090,46 +2641,57 @@ esp_err_t StartFlashSession()
     if (reg_err != ESP_OK) {
         esp_websocket_client_destroy(g_flash.ws_client);
         g_flash.ws_client = nullptr;
-        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-        SetErrorLocked("WS 事件注册失败");
-        ESP_ERROR_CHECK_WITHOUT_ABORT(
-            services::EndAudioActivity(&g_flash_audio_session));
-        xSemaphoreGive(g_flash.mutex);
-        return reg_err;
+        return fail_after_audio_begin("WS 事件注册失败", reg_err);
     }
 
     result = esp_websocket_client_start(g_flash.ws_client);
     if (result != ESP_OK) {
         esp_websocket_client_destroy(g_flash.ws_client);
         g_flash.ws_client = nullptr;
-        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-        SetErrorLocked("WS 连接失败");
-        ESP_ERROR_CHECK_WITHOUT_ABORT(
-            services::EndAudioActivity(&g_flash_audio_session));
-        xSemaphoreGive(g_flash.mutex);
-        return result;
+        return fail_after_audio_begin("WS 连接失败", result);
     }
 
     return ESP_OK;
 }
 
-esp_err_t StopFlashSession()
+esp_err_t StopFlashSessionNow()
 {
     if (g_flash.mutex == nullptr) {
         return ESP_OK;
     }
-    g_intentional_stop.store(true, std::memory_order_release);
 
     // Signal streaming task to stop (outside mutex so task can read it)
+    bool had_stream_task = false;
     {
         xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
         g_flash.capture_started = false;
+        SetFlashCaptureIndicatorLocked(false);
+        g_uplink.Cancel(g_uplink.Generation());
         g_flash.button_pressed = false;
-        bool had_stream_task = (g_flash.stream_task != nullptr);
-        xSemaphoreGive(g_flash.mutex);
-        if (had_stream_task) {
-            StopAudioStreaming();
+        g_flash.ptt_admitted = false;
+        g_flash.ptt_capture_admitted = false;
+        g_flash.finalizing = false;
+        g_flash.ptt_press_pending = false;
+        g_flash.ptt_release_pending = false;
+        g_flash.ptt_ready_pending = false;
+        g_flash.playback_abort_pending = false;
+        g_flash.accept_turn_events = false;
+        g_flash.awaiting_server_turn = false;
+        for (const auto& card : g_flash.tool_cards) {
+            if (!card.completed) wqn::GetAiHistory(wqn::AiHistoryChannel::kFlash).CompleteTool(
+                card.message_id, "结果暂未确认，请检查原记录", false,
+                static_cast<int32_t>(std::min<int64_t>(INT32_MAX, esp_timer_get_time() / 1000 - card.started_ms)),
+                esp_timer_get_time() / 1000);
         }
+        had_stream_task = (g_flash.stream_task != nullptr);
+        xSemaphoreGive(g_flash.mutex);
+    }
+    ApplyFlashIndicator();
+    if (g_uplink_task != nullptr) xTaskNotifyGive(g_uplink_task);
+    if (had_stream_task) StopAudioStreaming();
+    if (!WaitForFlashUplink(esp_timer_get_time() + kUplinkDrainBudgetUs)) {
+        ESP_LOGE(kTag, "Flash workers did not quiesce; retain client and audio lease");
+        return ESP_ERR_TIMEOUT;
     }
 
     // [playback-fix] Drop any PCM already enqueued for the playback task so
@@ -2142,10 +2704,11 @@ esp_err_t StopFlashSession()
     {
         xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
         if (g_flash.ws_client != nullptr) {
-            client_to_destroy = g_flash.ws_client;
+            g_flash.ws_client_to_destroy = g_flash.ws_client;
             g_flash.ws_client = nullptr;
             g_flash.ws_connected = false;
         }
+        client_to_destroy = g_flash.ws_client_to_destroy;
         g_flash.status = InternalStatus::kIdle;
         g_flash.pending_text.clear();
         g_flash.tool_label.clear();
@@ -2155,18 +2718,47 @@ esp_err_t StopFlashSession()
         xSemaphoreGive(g_flash.mutex);
     }
 
-    // Now destroy the client (no mutex held, so WebSocket event handler can complete)
+    // Every sender registers while holding g_flash.mutex before it snapshots
+    // the handle. With the global handle now null, no new sender can enter;
+    // wait for existing API calls to return before freeing the client.
     if (client_to_destroy != nullptr) {
-        esp_websocket_client_stop(client_to_destroy);
-        esp_websocket_client_destroy(client_to_destroy);
+        for (int i = 0; i < 600; ++i) {  // longest send timeout is 5 s
+            if (g_flash.active_ws_sends.load(std::memory_order_acquire) == 0) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        const uint32_t active_sends =
+            g_flash.active_ws_sends.load(std::memory_order_acquire);
+        if (active_sends != 0) {
+            ESP_LOGE(kTag, "WS senders did not drain before teardown: active=%u",
+                     static_cast<unsigned>(active_sends));
+            return ESP_ERR_TIMEOUT;
+        }
+        ESP_ERROR_CHECK_WITHOUT_ABORT(
+            esp_websocket_client_stop(client_to_destroy));
+        ESP_RETURN_ON_ERROR(
+            esp_websocket_client_destroy(client_to_destroy), kTag,
+            "destroy Flash WebSocket client");
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        if (g_flash.ws_client_to_destroy == client_to_destroy) {
+            g_flash.ws_client_to_destroy = nullptr;
+        }
+        xSemaphoreGive(g_flash.mutex);
     }
 
-    // [i2s-handoff] WS destroy unblocks any AudioStreamingTask stuck in
-    // esp_websocket_client_send_bin (the only thing StopAudioStreaming's 3 s
-    // wait couldn't break). Wait briefly for it to self-exit, then tear down
-    // the duplex I2S channels so STD/Pro can claim I2S_NUM_0. TearDownStream
-    // Channels also stops FlashPlaybackTask and verifies stream_task is gone
-    // before deleting stream_rx (UAF-safe).
+    // The receiver owns both strings while its task is alive. Sender
+    // quiescence alone does not protect a DATA callback's borrowed PCM pointer.
+    // Only clear/shrink after stop/destroy has joined that receiver.
+    {
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        g_flash.ws_assembly.Release();
+        xSemaphoreGive(g_flash.mutex);
+    }
+
+    // Tear down only after the capture worker has published quiescence so
+    // STD/Pro can claim I2S_NUM_0. TearDownStreamChannels verifies capture idle before
+    // deleting stream_rx.
     {
         xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
         TaskHandle_t stuck = g_flash.stream_task;
@@ -2180,7 +2772,6 @@ esp_err_t StopFlashSession()
     }
     esp_err_t teardown_result = TearDownStreamChannels();
 
-    xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
     if (teardown_result == ESP_OK) {
         teardown_result =
             services::EndAudioActivity(&g_flash_audio_session);
@@ -2191,45 +2782,56 @@ esp_err_t StopFlashSession()
     } else {
         ESP_LOGE(kTag, "Flash audio teardown incomplete; retaining session lease");
     }
+    xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+    if (teardown_result == ESP_OK) {
+        g_flash_connectivity_demand.Reset();
+    }
     xSemaphoreGive(g_flash.mutex);
 
     ESP_LOGI(kTag, "flash session stopped");
-    g_intentional_stop.store(false, std::memory_order_release);
     return teardown_result;
 }
 
-FlashStatus GetFlashStatus()
+esp_err_t StopFlashSession()
 {
     if (g_flash.mutex == nullptr) {
-        return FlashStatus::kIdle;
+        return ESP_OK;
     }
+    if (g_lifecycle_task == nullptr) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    bool expected = false;
+    if (!g_teardown_pending.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel,
+            std::memory_order_acquire)) {
+        return ESP_OK;
+    }
+    g_start_pending.store(false, std::memory_order_release);
     xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-    InternalStatus s = g_flash.status;
+    // Cancels a lifecycle-task WiFi wait without blocking the UI task. The
+    // radio remains alive for the bounded idle tail while teardown completes.
+    g_flash.capture_started = false;
+    g_flash.button_pressed = false;
+    g_flash.ptt_admitted = false;
+    g_flash.ptt_capture_admitted = false;
+    g_flash.finalizing = false;
+    g_flash.ptt_press_pending = false;
+    g_flash.ptt_release_pending = false;
+    g_flash.ptt_ready_pending = false;
+    g_flash.playback_abort_pending = false;
+    SetFlashCaptureIndicatorLocked(false);
+    g_uplink.Cancel(g_uplink.Generation());
+    g_flash_connectivity_demand.Reset();
     xSemaphoreGive(g_flash.mutex);
-
-    switch (s) {
-        case InternalStatus::kIdle:
-            return FlashStatus::kIdle;
-        case InternalStatus::kConnecting:
-        case InternalStatus::kSessionUpdating:
-            return FlashStatus::kConnecting;
-        case InternalStatus::kStreaming:
-            return FlashStatus::kStreaming;
-        case InternalStatus::kError:
-            return FlashStatus::kError;
-    }
-    return FlashStatus::kIdle;
-}
-
-bool IsFlashConnected()
-{
-    if (g_flash.mutex == nullptr) {
-        return false;
-    }
-    xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-    const bool connected = g_flash.ws_connected;
-    xSemaphoreGive(g_flash.mutex);
-    return connected;
+    if (g_uplink_task != nullptr) xTaskNotifyGive(g_uplink_task);
+    g_intentional_stop.store(true, std::memory_order_release);
+    g_terminal_generation.store(
+        g_session_generation.load(std::memory_order_acquire),
+        std::memory_order_relaxed);
+    g_terminal_reason.store(
+        FlashTerminalReason::kIntentional, std::memory_order_release);
+    xTaskNotifyGive(g_lifecycle_task);
+    return ESP_OK;
 }
 
 bool CopyFlashStateToUi(FlashUiState* state)
@@ -2266,58 +2868,39 @@ bool CopyFlashStateToUi(FlashUiState* state)
     state->tool_label = g_flash.tool_label;
     state->error_message = g_flash.error_message;
     state->status_since_ms = g_flash.status_since_ms;
+    state->turn_epoch = g_flash.turn_epoch;
+    state->history_after_revision = g_flash.history_after_revision;
     // [phase-fix] Snapshot actual turn state. InternalStatus::kStreaming alone
     // only says the WebSocket session is connected.
     state->connected = g_flash.ws_connected;
-    state->capture_started = g_flash.capture_started;
+    state->capture_started = g_flash.capture_started && g_flash.ptt_capture_admitted;
+    state->capture_preparing = g_flash.capture_started && !g_flash.ptt_capture_admitted && g_flash.button_pressed;
+    state->finalizing = g_flash.finalizing;
     state->response_in_flight = g_flash.response_in_flight;
     state->response_started = g_flash.response_started;
     state->playback_active =
-        g_flash.playback_write_active ||
+        g_flash.playback_write_active || g_flash.amp_idle_armed ||
         g_flash.playback_queued_bytes.load(std::memory_order_acquire) > 0;
     g_flash.changed = false;
     xSemaphoreGive(g_flash.mutex);
     return true;
 }
 
-bool IsFlashTranscribing()
-{
-    if (g_flash.mutex == nullptr) {
-        return false;
-    }
-    xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-    const bool transcribing = g_flash.capture_started && g_flash.ws_connected;
-    xSemaphoreGive(g_flash.mutex);
-    return transcribing;
-}
-
-bool IsFlashSessionActive()
-{
-    if (g_flash.mutex == nullptr) {
-        return false;
-    }
-    xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-    const bool active =
-        g_flash.ws_client != nullptr || g_flash.status == InternalStatus::kConnecting ||
-        g_flash.status == InternalStatus::kSessionUpdating ||
-        g_flash.status == InternalStatus::kStreaming || g_flash.capture_started ||
-        g_flash.response_in_flight || g_flash.playback_write_active ||
-        g_flash.playback_queued_bytes.load(std::memory_order_acquire) > 0;
-    xSemaphoreGive(g_flash.mutex);
-    return active;
-}
-
 void PollFlashAmpIdle()
 {
-    CheckAmpIdleTail();
+    // Maintenance is serviced by the lifecycle owner, independently of UI polls.
 }
 
-void OnFlashButtonPressed()
+void FlashButtonPressedNow()
 {
     if (g_flash.mutex == nullptr) {
-        InitFlashSession();
+        if (InitFlashSession() != ESP_OK) return;
     }
     xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+    if (!g_flash.ptt_admitted || !g_flash.button_pressed) {
+        xSemaphoreGive(g_flash.mutex);
+        return;
+    }
 
     if (g_flash.status == InternalStatus::kIdle || g_flash.status == InternalStatus::kError) {
         // [error-recovery-fix] When in kError, the old WS client is still
@@ -2326,63 +2909,99 @@ void OnFlashButtonPressed()
         // permanently locking the device in kError. Force-stop the old session
         // first so StartFlashSession creates a fresh client.
         if (g_flash.status == InternalStatus::kError) {
+            g_restart_after_teardown.store(true, std::memory_order_release);
             xSemaphoreGive(g_flash.mutex);
             StopFlashSession();
-            xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+            return;
         }
         xSemaphoreGive(g_flash.mutex);
         StartFlashSession();
         xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
     }
 
+    if (!g_flash.ptt_admitted || !g_flash.button_pressed) {
+        xSemaphoreGive(g_flash.mutex);
+        return;
+    }
+
+    if (g_teardown_pending.load(std::memory_order_acquire) ||
+        g_intentional_stop.load(std::memory_order_acquire)) {
+        g_flash.pending_text = "正在结束，请稍后重试";
+        MarkChanged();
+        xSemaphoreGive(g_flash.mutex);
+        return;
+    }
+    if (g_flash.capture_started || g_flash.stream_task != nullptr) {
+        xSemaphoreGive(g_flash.mutex);
+        return;
+    }
+    if (!g_uplink.SenderFinished()) {
+        g_flash.pending_text = "正在上传，请稍后重试";
+        MarkChanged();
+        xSemaphoreGive(g_flash.mutex);
+        return;
+    }
     g_flash.button_pressed = true;
 
     // [barge-in-fix] User pressed PTT while the server is mid-playback.
     // Clear the local playback buffer immediately (no audio tail) AND tell
-    // the proxy to cancel any in-flight response generation. This is the
-    // device half of the CLEAR_PLAYER double-action; the proxy then sends
-    // response.cancelled / conversation.item.truncate to StepFun Realtime.
+    // the proxy to cancel any in-flight response generation. The proxy fences
+    // response.cancel against its terminal ACK; local media also has an epoch.
     bool need_barge_in = false;
-    if (g_flash.ws_connected && g_flash.response_in_flight) {
-        // [inflight-fix] Only cancel when a response is actually in-flight
-        // (tracked via response_in_flight: set on turn-end, cleared on
-        // response.done/error). The old check (playback_queued || tool_label)
-        // fired even after response.done -> "no ongoing response to cancel".
+#if CONFIG_WQN_FLASH_PROTOCOL_V2
+    // The relay can still pace old media when this device has no queued PCM.
+    // Its cancel path retires media even when provider generation is idle.
+    need_barge_in = g_flash.ws_connected;
+#else
+    if (g_flash.ws_connected && (g_flash.response_in_flight || g_flash.response_started ||
+        g_flash.playback_write_active || g_flash.playback_queued_bytes.load(std::memory_order_acquire) != 0)) {
+        // Generation completion does not imply relay queue/DMA completion.
+        // The relay retires media even if no provider response remains busy.
         need_barge_in = true;
     }
+#endif
 
     if (g_flash.ws_connected &&
-        (g_flash.status == InternalStatus::kStreaming || g_flash.status == InternalStatus::kSessionUpdating)) {
+        g_flash.status == InternalStatus::kStreaming) {
         // [turn-lifecycle] This function is only reached after the 200ms hold
         // threshold, so it is a real PTT turn (short/double taps never get here).
         ResetFlashTurnAssemblyLocked();
+        g_flash.response_in_flight = false;
+        g_flash.response_started = false;
         g_flash.capture_started = true;
-        g_flash.capture_base_seq = g_flash.uplink_seq;  // [barge-fix] detect empty capture on release
+        g_flash.capture_base_seq = g_flash.uplink_seq.load(std::memory_order_relaxed);
         g_flash.pending_text = "正在录音...";
         g_flash.status_since_ms = esp_timer_get_time() / 1000;
         MarkChanged();
         xSemaphoreGive(g_flash.mutex);
 
+        DrainPlaybackRingbuf();
+        if (!WaitForPlaybackReset()) {
+            RequestFlashTerminalStop(FlashTerminalReason::kPlaybackIncomplete);
+            return;
+        }
         if (need_barge_in) {
-            // Local side: drop everything still waiting in the ringbuffer so
-            // the speaker goes silent the instant the user lets go of PTT.
-            DrainPlaybackRingbuf();
-            SetStreamAudioAmp(false);
-            // [inflight-fix] Flush I2S TX DMA: disable+enable clears any residual
-            // TTS samples the DMA already fetched (DrainPlaybackRingbuf only
-            // clears the ringbuffer, not the DMA buffer). Mirrors xiaozhi
-            // ResetDecoder clearing audio_playback_queue.
-            if (g_flash.stream_tx != nullptr) {
-                wqn::services::ResetAudioTxChannel(
-                    g_flash_audio_session, g_flash.stream_tx,
-                    kStreamTxDmaBytes);
-            }
             // Remote side: ask the proxy to cancel the in-progress response.
-            const char* cancel = "{\"type\":\"response.cancel\"}";
-            esp_websocket_client_send_text(g_flash.ws_client, cancel,
-                                           std::strlen(cancel),
-                                           pdMS_TO_TICKS(1000));
-            ESP_LOGI(kTag, "barge-in: cancelled in-flight response");
+            esp_websocket_client_handle_t cancel_client = nullptr;
+            xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+            if (g_flash.ws_client != nullptr) {
+                cancel_client = g_flash.ws_client;
+                g_flash.active_ws_sends.fetch_add(
+                    1, std::memory_order_relaxed);
+            }
+            xSemaphoreGive(g_flash.mutex);
+            FlashWsSendRegistration send_registration(cancel_client);
+            if (cancel_client != nullptr) {
+                const char* cancel = "{\"type\":\"response.cancel\"}";
+                const int sent = esp_websocket_client_send_text(
+                    cancel_client, cancel, std::strlen(cancel),
+                    pdMS_TO_TICKS(1000));
+                if (sent != static_cast<int>(std::strlen(cancel))) {
+                    RequestFlashTerminalStop(FlashTerminalReason::kTransportError);
+                    return;
+                }
+                ESP_LOGI(kTag, "PTT: prior relay response/media retired");
+            }
         }
 
         StartAudioStreaming();
@@ -2399,27 +3018,55 @@ void OnFlashButtonPressed()
     }
 }
 
-void OnFlashButtonReleased(bool submit)
+void FlashButtonReleasedNow(bool submit)
 {
     if (g_flash.mutex == nullptr) {
         return;
     }
+    const int64_t drain_deadline = esp_timer_get_time() + kUplinkDrainBudgetUs;
     xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
     // Always stop streaming if it was started, regardless of WS connection state.
     // If WS disconnected mid-recording, we still need to release the I2S hardware.
-    bool was_capturing = g_flash.capture_started;
+    // The producer may already have acknowledged release on its higher
+    // priority task. Live capture state is not the admission fact for FINAL.
+    const bool was_capturing = g_flash.ptt_capture_admitted;
+    g_flash.ptt_capture_admitted = false;
+    g_flash.finalizing = was_capturing;
+    const bool cancel_pending_connect =
+        !was_capturing && !g_flash.ws_connected &&
+        g_flash.status == InternalStatus::kConnecting;
     g_flash.capture_started = false;
+    SetFlashCaptureIndicatorLocked(false);
+    const uint32_t uplink_generation = g_uplink.Generation();
+    if (!submit) g_uplink.Cancel(uplink_generation);
     g_flash.button_pressed = false;
     g_flash.status_since_ms = esp_timer_get_time() / 1000;
     MarkChanged();
     if (was_capturing) {
         g_flash.pending_text = g_flash.ws_connected ? "正在处理..." : "录音中断";
     }
-    bool ws_connected = g_flash.ws_connected;
     xSemaphoreGive(g_flash.mutex);
+    if (g_uplink_task != nullptr) xTaskNotifyGive(g_uplink_task);
+
+    if (cancel_pending_connect) {
+        ESP_LOGI(kTag, "Flash PTT released before online; cancelling connect");
+        ESP_ERROR_CHECK_WITHOUT_ABORT(StopFlashSession());
+        return;
+    }
 
     if (was_capturing) {
         StopAudioStreaming();
+    }
+    const bool drained = !was_capturing || WaitForFlashUplink(drain_deadline);
+    if (!drained) {
+        g_uplink.Fail(uplink_generation, FlashUplink::Failure::kTransport);
+        if (g_uplink_task != nullptr) xTaskNotifyGive(g_uplink_task);
+        RequestFlashTerminalStop(FlashTerminalReason::kTransportError);
+    }
+    if (!submit && was_capturing) {
+        // Disconnect clears all uncommitted upstream audio. Never append the
+        // abandoned turn to a later recording on the same connection.
+        RequestFlashTerminalStop(FlashTerminalReason::kTransportError);
     }
 
     // Force the PA off when capture ends. Mark any playback write racing with
@@ -2447,12 +3094,21 @@ void OnFlashButtonReleased(bool submit)
     // release, then send.
     bool should_send = false;
     esp_websocket_client_handle_t client = nullptr;
+#if CONFIG_WQN_FLASH_PROTOCOL_V2
     uint32_t seq = 0;
+#endif
 
     xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-    const bool captured_audio = (g_flash.uplink_seq != g_flash.capture_base_seq);
+    g_flash.finalizing = false;
+    const bool captured_audio = g_uplink.Accepted() != 0 &&
+        g_flash.uplink_seq.load(std::memory_order_relaxed) != g_flash.capture_base_seq;
     const bool prev_in_flight = g_flash.response_in_flight;
-    if (submit && ws_connected && g_flash.ws_client != nullptr && was_capturing && captured_audio && !prev_in_flight) {
+    if (submit && drained && g_flash.ws_connected && g_flash.ws_client != nullptr &&
+        was_capturing && captured_audio && !prev_in_flight &&
+        !g_teardown_pending.load(std::memory_order_acquire) &&
+        !g_intentional_stop.load(std::memory_order_acquire) &&
+        g_uplink.Session() == g_session_generation.load(std::memory_order_acquire) &&
+        g_uplink.ClaimFinal(uplink_generation)) {
         // [barge-fix] Only send the final end-of-turn frame if real audio was
         // captured (uplink_seq advanced past capture_base_seq). A fast barge-in
         // tap leaves uplink_seq unchanged; sending an empty final frame would
@@ -2465,61 +3121,171 @@ void OnFlashButtonReleased(bool submit)
         // re-press after the prior response finishes).
         should_send = true;
         client = g_flash.ws_client;
-        ++g_flash.uplink_seq;
-        seq = g_flash.uplink_seq;
+        g_flash.active_ws_sends.fetch_add(1, std::memory_order_relaxed);
+        const uint32_t final_seq =
+            g_flash.uplink_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+#if CONFIG_WQN_FLASH_PROTOCOL_V2
+        seq = final_seq;
+#else
+        (void)final_seq;
+#endif
+        g_flash.awaiting_server_turn = true;
         g_flash.response_in_flight = true;  // in-flight until response.done/error
         g_flash.response_started = false;   // [phase-fix] no delta for this turn yet
-    } else if (was_capturing && captured_audio && prev_in_flight) {
-        ESP_LOGW(kTag, "skip turn-end: prior response still in-flight");
+        g_flash.status_since_ms = esp_timer_get_time() / 1000;
+        MarkChanged();
+    } else if (was_capturing && g_uplink.Accepted() != 0) {
+        // Any uncommitted PCM requires a fresh connection before reuse.
+        g_uplink.Cancel(uplink_generation);
+        RequestFlashTerminalStop(FlashTerminalReason::kTransportError);
+        ESP_LOGW(kTag, "skip turn-end: undrained, failed, cancelled or prior response in-flight");
+    } else if (was_capturing) {
+        g_flash.pending_text = "未收到麦克风数据，本轮未提交";
+#if CONFIG_WQN_FLASH_PROTOCOL_V2
+        g_flash.asr_done = true;
+        EnsureFlashUserHistoryLocked(esp_timer_get_time() / 1000);
+        wqn::GetAiHistory(wqn::AiHistoryChannel::kFlash).AppendAssistant(
+            g_flash.pending_text, esp_timer_get_time() / 1000);
+#endif
+        MarkChanged();
     }
     xSemaphoreGive(g_flash.mutex);
 
+    FlashWsSendRegistration send_registration(should_send ? client : nullptr);
     if (should_send) {
+        bool final_sent = false;
 #if CONFIG_WQN_FLASH_PROTOCOL_V2
         std::vector<uint8_t> end;
         BuildV2AudioFrame(&end, nullptr, 0, seq, /*final=*/true);
-        esp_websocket_client_send_bin(client,
-                                      reinterpret_cast<const char*>(end.data()),
-                                      end.size(), pdMS_TO_TICKS(1000));
+        final_sent = esp_websocket_client_send_bin(
+            client, reinterpret_cast<const char*>(end.data()), end.size(),
+            pdMS_TO_TICKS(1000)) == static_cast<int>(end.size());
 #else
         std::string commit = R"({"type":"input_audio_buffer.commit"})";
-        esp_websocket_client_send_text(client, commit.c_str(), commit.size(), pdMS_TO_TICKS(1000));
+        const bool committed = esp_websocket_client_send_text(
+            client, commit.c_str(), commit.size(), pdMS_TO_TICKS(1000)) ==
+            static_cast<int>(commit.size());
         std::string resp_create = R"({"type":"response.create"})";
-        esp_websocket_client_send_text(client, resp_create.c_str(), resp_create.size(), pdMS_TO_TICKS(1000));
+        final_sent = committed && esp_websocket_client_send_text(
+            client, resp_create.c_str(), resp_create.size(), pdMS_TO_TICKS(1000)) ==
+            static_cast<int>(resp_create.size());
 #endif
+        g_uplink.FinalDone(uplink_generation, final_sent);
+        ESP_LOGI(kTag, "Flash FINAL transport: gen=%u accepted=%u sent=%u complete=%u",
+                 uplink_generation, g_uplink.Accepted(), g_uplink.Sent(),
+                 static_cast<unsigned>(final_sent));
+        if (!final_sent) {
+            // Delivery may have succeeded remotely. Do not retry FINAL or
+            // replay this utterance; close and let the user resolve the result.
+            RequestFlashTerminalStop(FlashTerminalReason::kFinalUnconfirmed);
+        }
     }
 }
 
-void AbortFlashPlayback()
+void AbortFlashPlaybackNow()
 {
     if (g_flash.mutex == nullptr) {
         return;
     }
-    // [barge-in] Local silence: drain queued PCM + flush I2S TX DMA + amp off.
-    // Mirrors the local half of OnFlashButtonPressed's barge-in (without
-    // starting a new turn). FlashPlaybackTask keeps running (idle, blocked on
-    // its ringbuf receive); it is NOT stopped here - that is session-level, in
-    // TearDownStreamChannels.
     DrainPlaybackRingbuf();
-    SetStreamAudioAmp(false);
-    if (g_flash.stream_tx != nullptr) {
-        wqn::services::ResetAudioTxChannel(
-            g_flash_audio_session, g_flash.stream_tx, kStreamTxDmaBytes);
-    }
     // Remote: ask the proxy to cancel the in-flight response so the server
     // stops sending more TTS audio. Without this, audio.delta frames already
     // in flight would refill the ringbuf and playback would resume.
     xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
-    const bool cancel = g_flash.ws_connected && g_flash.response_in_flight;
+    const bool cancel = g_flash.ws_connected;
     esp_websocket_client_handle_t client = g_flash.ws_client;
+    if (cancel && client != nullptr) {
+        g_flash.active_ws_sends.fetch_add(1, std::memory_order_relaxed);
+    }
     xSemaphoreGive(g_flash.mutex);
+    FlashWsSendRegistration send_registration(
+        cancel && client != nullptr ? client : nullptr);
     if (cancel && client != nullptr) {
         const char* msg = "{\"type\":\"response.cancel\"}";
-        esp_websocket_client_send_text(client, msg, std::strlen(msg), pdMS_TO_TICKS(1000));
+        if (esp_websocket_client_send_text(client, msg, std::strlen(msg), pdMS_TO_TICKS(1000)) !=
+            static_cast<int>(std::strlen(msg))) {
+            RequestFlashTerminalStop(FlashTerminalReason::kTransportError);
+            return;
+        }
         ESP_LOGI(kTag, "flash playback aborted (response.cancel sent)");
     } else {
         ESP_LOGI(kTag, "flash playback aborted (local only)");
     }
+}
+
+void ProcessFlashControlCommands()
+{
+    xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+    const bool begin = g_flash.ptt_press_pending || g_flash.ptt_ready_pending;
+    const bool end = g_flash.ptt_release_pending;
+    const bool submit = g_flash.ptt_release_submit;
+    const bool abort = g_flash.playback_abort_pending;
+    g_flash.ptt_press_pending = false;
+    g_flash.ptt_ready_pending = false;
+    g_flash.ptt_release_pending = false;
+    g_flash.playback_abort_pending = false;
+    xSemaphoreGive(g_flash.mutex);
+    if (abort) AbortFlashPlaybackNow();
+    if (begin && !g_teardown_pending.load(std::memory_order_acquire)) FlashButtonPressedNow();
+    if (end && !g_teardown_pending.load(std::memory_order_acquire)) FlashButtonReleasedNow(submit);
+    if (end) {
+        xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+        g_flash.ptt_admitted = false;
+        xSemaphoreGive(g_flash.mutex);
+    }
+}
+
+void OnFlashButtonPressed()
+{
+    if (g_flash.mutex == nullptr && InitFlashSession() != ESP_OK) return;
+    xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+    if (g_flash.ptt_admitted || g_teardown_pending.load(std::memory_order_acquire)) {
+        g_flash.pending_text = "正在结束，请稍后重试";
+        MarkChanged();
+    } else {
+        g_flash.ptt_admitted = true;
+        g_flash.button_pressed = true;
+        g_flash.ptt_press_pending = true;
+    }
+    xSemaphoreGive(g_flash.mutex);
+    xTaskNotifyGive(g_lifecycle_task);
+}
+
+void OnFlashButtonReleased(bool submit)
+{
+    if (g_flash.mutex == nullptr) return;
+    xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+    if (!g_flash.ptt_admitted || !g_flash.button_pressed) {
+        xSemaphoreGive(g_flash.mutex);
+        return;
+    }
+    // The producer observes release before the owner next runs, including
+    // during a slow network send. Keep capture_started for FINAL accounting.
+    g_flash.button_pressed = false;
+    g_flash.ptt_release_submit = submit;
+    g_flash.ptt_release_pending = true;
+    g_flash.finalizing = g_flash.ptt_capture_admitted;
+    MarkChanged();
+    SetFlashCaptureIndicatorLocked(false);
+    const bool cancel_connect = !g_flash.ws_connected &&
+        (g_flash.status == InternalStatus::kConnecting || g_flash.status == InternalStatus::kSessionUpdating);
+    xSemaphoreGive(g_flash.mutex);
+    if (cancel_connect) StopFlashSession();
+    xTaskNotifyGive(g_lifecycle_task);
+}
+
+void AbortFlashPlayback()
+{
+    if (g_flash.mutex == nullptr) return;
+    DrainPlaybackRingbuf();
+    xSemaphoreTake(g_flash.mutex, portMAX_DELAY);
+    g_flash.playback_abort_pending = true;
+    g_flash.response_in_flight = false;
+    g_flash.response_started = false;
+    g_flash.accept_turn_events = false;
+    g_flash.awaiting_server_turn = false;
+    xSemaphoreGive(g_flash.mutex);
+    xTaskNotifyGive(g_lifecycle_task);
 }
 
 }  // namespace wqn
@@ -2530,10 +3296,7 @@ namespace wqn {
 esp_err_t InitFlashSession() { return ESP_OK; }
 esp_err_t StartFlashSession() { return ESP_ERR_NOT_SUPPORTED; }
 esp_err_t StopFlashSession() { return ESP_ERR_NOT_SUPPORTED; }
-FlashStatus GetFlashStatus() { return FlashStatus::kIdle; }
-bool IsFlashConnected() { return false; }
 bool CopyFlashStateToUi(FlashUiState*) { return false; }
-bool IsFlashTranscribing() { return false; }
 void PollFlashAmpIdle() {}
 void OnFlashButtonPressed() {}
 void OnFlashButtonReleased(bool) {}

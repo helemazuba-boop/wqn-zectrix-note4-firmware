@@ -10,17 +10,25 @@
 #include <dirent.h>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
 
 #include "cJSON.h"
+#include "device_protocol/json_depth_guard.h"
+#include "pack_jsonl_reader.h"
 #include "device_protocol/problem_study.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_spiffs.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "mbedtls/sha256.h"
 #include "runtime/sleep_coordinator.h"
+#include "runtime/storage_temp_file_lease.h"
+#include "runtime/pack_stream_path_lease.h"
 #include "services/storage_service.h"
 
 namespace {
@@ -52,6 +60,11 @@ constexpr size_t kMaxPartTextBytes = 16384;
 constexpr size_t kMaxPartLabelBytes = 80;
 constexpr size_t kMaxPartTypeBytes = 32;
 constexpr size_t kMaxPartAnswerBytes = 4096;
+// Contract bounds on a part's optional MCQ options (packChoice: id <= 10
+// chars, text <= 500 chars), at 4 bytes per character.
+constexpr size_t kMaxPartChoices = 10;
+constexpr size_t kMaxChoiceIdBytes = 40;
+constexpr size_t kMaxChoiceTextBytes = 2048;
 constexpr size_t kPackIdStemChars = 6;
 constexpr size_t kPackHashStemChars = 12;
 // SPIFFS counts the leading slash in its object name and reserves one byte for
@@ -61,12 +74,70 @@ constexpr size_t kMaxPackObjectNameBytes =
 static_assert(
     kMaxPackObjectNameBytes <= CONFIG_SPIFFS_OBJ_NAME_LEN - 1,
     "problem pack filename exceeds SPIFFS object-name budget");
-// Maximum contract line, its optional LF, and the terminating NUL for fgets.
-constexpr size_t kLineBufferSize = kMaxLineBytes + 2;
+// Maximum contract line, optional LF/CRLF, and the terminating NUL for fgets.
+constexpr size_t kLineBufferSize = kMaxLineBytes + 3;
+
+// [pack-io] The default stdio buffer is 128 B (newlib __BUFSIZ__) and SPIFFS
+// reports st_blksize = 0, so every fgets refill costs one VFS read: a 381 KB
+// pack measures ~2,978 reads. A 32 KiB PSRAM buffer cuts that to ~12 while
+// the SPIFFS per-page transfer cost stays the same. Lifetime invariant: the
+// buffer must outlive fclose -- newlib never frees a caller-supplied setvbuf
+// buffer (__SMBF is only set by __smakebuf_r), so any new path that returns
+// without fclose turns a FILE leak into a use-after-free of this PSRAM block.
+constexpr size_t kPackReadBufferBytes = 32 * 1024;
+
+class PackReadBuffer {
+public:
+    explicit PackReadBuffer(FILE* file)
+    {
+        if (file == nullptr) {
+            return;
+        }
+        data_ = static_cast<char*>(heap_caps_malloc(
+            kPackReadBufferBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (data_ == nullptr) {
+            return;  // Degrade to the default buffer; behaviour unchanged.
+        }
+        if (std::setvbuf(file, data_, _IOFBF, kPackReadBufferBytes) != 0) {
+            heap_caps_free(data_);
+            data_ = nullptr;
+        }
+    }
+    ~PackReadBuffer()
+    {
+        if (data_ != nullptr) {
+            heap_caps_free(data_);
+        }
+    }
+    PackReadBuffer(const PackReadBuffer&) = delete;
+    PackReadBuffer& operator=(const PackReadBuffer&) = delete;
+
+private:
+    char* data_ = nullptr;
+};
+
+// [watchdog] The SHA and JSONL scan loops can run for seconds without
+// blocking; the 10 s task watchdog only checks IDLE0/IDLE1 starvation and
+// no task in this path subscribes to TWDT, so yielding is the only lever.
+// 100 ms slices leave ~1000 yield points inside the 10 s window.
+constexpr int64_t kPackYieldSliceUs = 100 * 1000;
+
+void MaybeYieldPackRebuild(int64_t& last_yield_us)
+{
+    const int64_t now_us = esp_timer_get_time();
+    if (now_us - last_yield_us < kPackYieldSliceUs) {
+        return;
+    }
+    vTaskDelay(1);
+    last_yield_us = esp_timer_get_time();
+}
 
 class JsonDocument {
 public:
-    explicit JsonDocument(const char* payload) : root_(cJSON_Parse(payload)) {}
+    explicit JsonDocument(std::string_view payload)
+        : root_(wqn::protocol::JsonInputWithinLimits(payload.data(), payload.size())
+                    ? cJSON_ParseWithLength(payload.data(), payload.size())
+                    : nullptr) {}
     ~JsonDocument() { cJSON_Delete(root_); }
 
     cJSON* root() const { return root_; }
@@ -122,29 +193,11 @@ void ReleaseProblemPackIndexAllocations(wqn::ProblemPackIndex* index)
 // that is NOT at EOF means the line overflowed the bounded buffer.
 esp_err_t ReadBoundedProblemPackLine(FILE* file, std::vector<char>* buffer, std::string* line)
 {
-    if (file == nullptr || buffer == nullptr || line == nullptr ||
-        buffer->size() != kLineBufferSize) {
+    if (buffer == nullptr || buffer->size() != kLineBufferSize) {
         return ESP_ERR_INVALID_ARG;
     }
-    line->clear();
-    if (std::fgets(buffer->data(), buffer->size(), file) == nullptr) {
-        return std::feof(file) ? ESP_ERR_NOT_FOUND : ESP_FAIL;
-    }
-    const size_t length = std::strlen(buffer->data());
-    const bool has_newline = length > 0 && (*buffer)[length - 1] == '\n';
-    if (!has_newline && std::feof(file) == 0) {
-        // fgets stopped because the buffer filled before any newline: overlong.
-        return ESP_ERR_INVALID_SIZE;
-    }
-    size_t content_length = has_newline ? length - 1 : length;
-    if (content_length > 0 && (*buffer)[content_length - 1] == '\r') {
-        --content_length;
-    }
-    if (content_length > kMaxLineBytes) {
-        return ESP_ERR_INVALID_SIZE;
-    }
-    line->assign(buffer->data(), content_length);
-    return ESP_OK;
+    return wqn::ReadBoundedPackTextLine(
+        file, buffer, line, kMaxLineBytes, true);
 }
 
 esp_err_t ReadWholeFile(const char* path, std::string* out)
@@ -185,15 +238,18 @@ bool VerifyFileSha256(const std::string& path, const std::string& expected)
     if (file == nullptr) {
         return false;
     }
+    PackReadBuffer read_buffer(file);
     mbedtls_sha256_context ctx;
     mbedtls_sha256_init(&ctx);
     mbedtls_sha256_starts(&ctx, 0);
     std::array<unsigned char, 1024> buffer = {};
+    int64_t last_yield_us = esp_timer_get_time();
     while (true) {
         const size_t read = std::fread(buffer.data(), 1, buffer.size(), file);
         if (read > 0) {
             mbedtls_sha256_update(&ctx, buffer.data(), read);
         }
+        MaybeYieldPackRebuild(last_yield_us);
         if (read < buffer.size()) {
             if (std::ferror(file)) {
                 std::fclose(file);
@@ -243,6 +299,43 @@ void CopyTitleUtf8Safe(char* dst, size_t dst_size, const std::string& src)
     }
     std::memcpy(dst, src.data(), n);
     dst[n] = '\0';
+}
+
+// Parses a part's optional `choices` array (contract packChoice). Absent or
+// null means "no options" and is valid; a present array must be 1..10
+// well-formed objects, otherwise the row is rejected like any other field.
+bool ParsePartChoices(cJSON* part_object, std::vector<wqn::WqnProblemPackChoice>* choices)
+{
+    if (choices == nullptr) {
+        return false;
+    }
+    choices->clear();
+    cJSON* items = cJSON_GetObjectItemCaseSensitive(part_object, "choices");
+    if (items == nullptr || cJSON_IsNull(items)) {
+        return true;
+    }
+    if (!cJSON_IsArray(items)) {
+        return false;
+    }
+    const int count = cJSON_GetArraySize(items);
+    if (count < 1 || static_cast<size_t>(count) > kMaxPartChoices) {
+        return false;
+    }
+    cJSON* item = nullptr;
+    cJSON_ArrayForEach(item, items) {
+        if (!cJSON_IsObject(item)) {
+            return false;
+        }
+        wqn::WqnProblemPackChoice choice;
+        choice.id = GetOptionalString(item, "id");
+        choice.text = GetOptionalString(item, "text");
+        if (choice.id.empty() || choice.id.size() > kMaxChoiceIdBytes ||
+            choice.text.size() > kMaxChoiceTextBytes) {
+            return false;
+        }
+        choices->push_back(std::move(choice));
+    }
+    return true;
 }
 
 bool IsImageIdArrayValid(cJSON* array, size_t* count)
@@ -347,7 +440,7 @@ esp_err_t ParseProblemManifestPayload(
     const std::string& payload, wqn::WqnProblemPackManifest* manifest)
 {
     *manifest = {};
-    JsonDocument document(payload.c_str());
+    JsonDocument document(payload);
     cJSON* data = document.ok()
         ? cJSON_GetObjectItemCaseSensitive(document.root(), "data")
         : nullptr;
@@ -444,13 +537,18 @@ void PruneUnreferencedProblemPackFiles(const wqn::WqnProblemPackManifest& curren
     std::vector<std::string> retained_stems;
     AddManifestSetStems(current, &retained_stems);
 
-    if (FileExists(kManifestBackupPath)) {
-        wqn::WqnProblemPackManifest backup;
+    {
         std::string backup_payload;
-        // Best-effort: keep files referenced by a readable backup so a rollback
-        // still has its packs. A corrupt backup simply prunes more aggressively.
-        if (ReadWholeFile(kManifestBackupPath, &backup_payload) == ESP_OK &&
-            ParseProblemManifestPayload(backup_payload, &backup) == ESP_OK) {
+        const esp_err_t backup_result = ReadWholeFile(kManifestBackupPath, &backup_payload);
+        // A failed read/parse cannot establish which rollback files are stale.
+        // Bypass backup references only for a confirmed ENOENT, not a stat failure.
+        if (backup_result != ESP_ERR_NOT_FOUND) {
+            wqn::WqnProblemPackManifest backup;
+            if (backup_result != ESP_OK ||
+                ParseProblemManifestPayload(backup_payload, &backup) != ESP_OK) {
+                ESP_LOGW(kTag, "problem pack backup manifest unreadable or invalid; skip pruning");
+                return;
+            }
             AddManifestSetStems(backup, &retained_stems);
         }
     }
@@ -487,6 +585,11 @@ void PruneUnreferencedProblemPackFiles(const wqn::WqnProblemPackManifest& curren
 
 esp_err_t ResetProblemPackStorageCacheRaw(void*)
 {
+    // Streams keep FILEs open across owner transactions, so a reset must
+    // defer before touching manifests or temporary files owned by a stream.
+    if (wqn::runtime::HasActivePackStreamPath()) {
+        return ESP_ERR_INVALID_STATE;
+    }
     const char* manifest_paths[] = {
         kManifestPath,
         kManifestTempPath,
@@ -525,7 +628,8 @@ esp_err_t ResetProblemPackStorageCacheRaw(void*)
 esp_err_t ScanProblemPackFile(
     const wqn::WqnProblemPackManifestSet& set,
     uint32_t set_order,
-    wqn::ProblemPackIndex* index)
+    wqn::ProblemPackIndex* index,
+    int64_t* parse_us)
 {
     if (index == nullptr) {
         return ESP_ERR_INVALID_ARG;
@@ -535,6 +639,7 @@ esp_err_t ScanProblemPackFile(
     if (file == nullptr) {
         return ESP_ERR_NOT_FOUND;
     }
+    PackReadBuffer read_buffer(file);
     const size_t initial_entry_count = index->entries.size();
     struct EntryRollback {
         wqn::ProblemPackIndex* index;
@@ -557,7 +662,7 @@ esp_err_t ScanProblemPackFile(
         std::fclose(file);
         return result;
     }
-    JsonDocument metadata(line.c_str());
+    JsonDocument metadata(line);
     uint64_t metadata_schema = 0;
     uint64_t metadata_revision = 0;
     uint64_t metadata_count = 0;
@@ -586,6 +691,7 @@ esp_err_t ScanProblemPackFile(
 
     const std::string pack_stem = wqn::SafeProblemPackStem(set);
     uint32_t scanned_entries = 0;
+    int64_t last_yield_us = esp_timer_get_time();
     while (true) {
         const long offset = std::ftell(file);
         result = ReadBoundedProblemPackLine(file, &line_buffer, &line);
@@ -598,7 +704,11 @@ esp_err_t ScanProblemPackFile(
             return result == ESP_OK ? ESP_ERR_INVALID_SIZE : result;
         }
         wqn::WqnProblemEntry entry;
+        const int64_t parse_started_us = esp_timer_get_time();
         result = wqn::ParseProblemRecordLine(line.c_str(), &entry, /*include_content=*/false);
+        if (parse_us != nullptr) {
+            *parse_us += esp_timer_get_time() - parse_started_us;
+        }
         if (result != ESP_OK) {
             std::fclose(file);
             return result;
@@ -615,6 +725,7 @@ esp_err_t ScanProblemPackFile(
             static_cast<uint8_t>(entry.solution_image_ids.size());
         indexed.status = static_cast<uint8_t>(entry.status);
         index->entries.push_back(indexed);
+        MaybeYieldPackRebuild(last_yield_us);
         ++scanned_entries;
         if (index->entries.size() > kMaxIndexEntries || scanned_entries > set.entry_count) {
             std::fclose(file);
@@ -655,8 +766,8 @@ esp_err_t ResetProblemPackStorageCache()
     if (!storage_lease) {
         return ESP_ERR_INVALID_STATE;
     }
-    const esp_err_t result = services::ExecuteStorageTransaction(
-        ResetProblemPackStorageCacheRaw, nullptr);
+    const esp_err_t result = services::ExecuteStorageTransactionNamed(
+        ResetProblemPackStorageCacheRaw, nullptr, "pp-cache-reset");
     if (result == ESP_OK) {
         ESP_LOGW(kTag, "cleared incompatible problem pack cache; cloud content is recoverable");
     }
@@ -672,108 +783,62 @@ esp_err_t LoadProblemPackManifest(WqnProblemPackManifest* manifest)
     return ParseStoredProblemManifest(manifest);
 }
 
-esp_err_t MergeProblemPackManifestDelta(
-    const WqnProblemPackManifest& delta,
-    WqnProblemPackManifest* merged)
-{
-    if (merged == nullptr || delta.cursor > protocol::v3::kMaxSafeJsonInteger) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    WqnProblemPackManifest current;
-    const esp_err_t load_result = LoadProblemPackManifest(&current);
-    if (load_result != ESP_OK && load_result != ESP_ERR_NOT_FOUND) {
-        return load_result;
-    }
-    if (load_result == ESP_ERR_NOT_FOUND) {
-        current = {};
-    }
-    // No monotonic guard on the cursor: it is a set-list offset (the sync
-    // relists from 0 every cycle), not a change feed, so it legitimately moves
-    // backwards between syncs and shrinks when sets are deleted.
-
-    for (const WqnProblemPackManifestSet& change : delta.problem_sets) {
-        auto existing = std::find_if(
-            current.problem_sets.begin(),
-            current.problem_sets.end(),
-            [&](const WqnProblemPackManifestSet& item) {
-                return item.problem_set_id == change.problem_set_id;
-            });
-        if (change.deleted) {
-            if (existing != current.problem_sets.end()) {
-                current.problem_sets.erase(existing);
-            }
-            continue;
-        }
-        if (change.problem_set_id.size() != 36 ||
-            (change.has_pack && change.pack_id.size() != 36)) {
-            return ESP_ERR_INVALID_RESPONSE;
-        }
-        if (existing == current.problem_sets.end()) {
-            current.problem_sets.push_back(change);
-        } else {
-            *existing = change;
-        }
-    }
-    if (current.problem_sets.size() > kMaxStoredSets) {
-        return ESP_ERR_INVALID_SIZE;
-    }
-    std::sort(
-        current.problem_sets.begin(),
-        current.problem_sets.end(),
-        [](const WqnProblemPackManifestSet& left, const WqnProblemPackManifestSet& right) {
-            return left.problem_set_id < right.problem_set_id;
-        });
-    current.cursor = delta.cursor;
-    current.has_more = delta.has_more;
-    *merged = std::move(current);
-    return ESP_OK;
-}
-
 esp_err_t SaveProblemPackManifestRaw(const WqnProblemPackManifest& manifest)
 {
     cJSON* root = cJSON_CreateObject();
-    cJSON* data = cJSON_CreateObject();
-    cJSON* sets = cJSON_CreateArray();
-    if (root == nullptr || data == nullptr || sets == nullptr) {
-        cJSON_Delete(root);
-        cJSON_Delete(data);
-        cJSON_Delete(sets);
+    if (root == nullptr) {
         return ESP_ERR_NO_MEM;
     }
-    cJSON_AddBoolToObject(root, "success", true);
-    cJSON_AddItemToObject(root, "data", data);
-    cJSON_AddNumberToObject(data, "cursor", static_cast<double>(manifest.cursor));
-    cJSON_AddBoolToObject(data, "has_more", manifest.has_more);
-    cJSON_AddItemToObject(data, "problem_sets", sets);
+    if (!cJSON_AddBoolToObject(root, "success", true)) {
+        cJSON_Delete(root);
+        return ESP_ERR_NO_MEM;
+    }
+    cJSON* data = cJSON_AddObjectToObject(root, "data");
+    if (data == nullptr ||
+        !cJSON_AddNumberToObject(data, "cursor", static_cast<double>(manifest.cursor)) ||
+        !cJSON_AddBoolToObject(data, "has_more", manifest.has_more)) {
+        cJSON_Delete(root);
+        return ESP_ERR_NO_MEM;
+    }
+    cJSON* sets = cJSON_AddArrayToObject(data, "problem_sets");
+    if (sets == nullptr) {
+        cJSON_Delete(root);
+        return ESP_ERR_NO_MEM;
+    }
 
     for (const WqnProblemPackManifestSet& item : manifest.problem_sets) {
         cJSON* set = cJSON_CreateObject();
-        if (set == nullptr) {
+        if (!cJSON_AddItemToArray(sets, set)) {
+            cJSON_Delete(set);
             cJSON_Delete(root);
             return ESP_ERR_NO_MEM;
         }
-        cJSON_AddItemToArray(sets, set);
-        cJSON_AddStringToObject(set, "problem_set_id", item.problem_set_id.c_str());
-        cJSON_AddStringToObject(set, "name", item.name.c_str());
-        cJSON_AddBoolToObject(set, "is_smart", item.is_smart);
-        cJSON_AddBoolToObject(set, "has_pack", item.has_pack);
+        if (!cJSON_AddStringToObject(set, "problem_set_id", item.problem_set_id.c_str()) ||
+            !cJSON_AddStringToObject(set, "name", item.name.c_str()) ||
+            !cJSON_AddBoolToObject(set, "is_smart", item.is_smart) ||
+            !cJSON_AddBoolToObject(set, "has_pack", item.has_pack)) {
+            cJSON_Delete(root);
+            return ESP_ERR_NO_MEM;
+        }
         if (!item.has_pack) {
-            cJSON_AddNullToObject(set, "pack");
+            if (!cJSON_AddNullToObject(set, "pack")) {
+                cJSON_Delete(root);
+                return ESP_ERR_NO_MEM;
+            }
             continue;
         }
-        cJSON* pack = cJSON_CreateObject();
-        if (pack == nullptr) {
+        cJSON* pack = cJSON_AddObjectToObject(set, "pack");
+        if (pack == nullptr ||
+            !cJSON_AddStringToObject(pack, "pack_id", item.pack_id.c_str()) ||
+            !cJSON_AddNumberToObject(pack, "pack_revision", static_cast<double>(item.pack_revision)) ||
+            !cJSON_AddNumberToObject(pack, "schema_version", item.schema_version) ||
+            !cJSON_AddNumberToObject(pack, "entry_count", item.entry_count) ||
+            !cJSON_AddNumberToObject(pack, "byte_size", item.byte_size) ||
+            !cJSON_AddStringToObject(pack, "sha256", item.sha256.c_str()) ||
+            !cJSON_AddStringToObject(pack, "download_url", item.download_url.c_str())) {
             cJSON_Delete(root);
             return ESP_ERR_NO_MEM;
         }
-        cJSON_AddItemToObject(set, "pack", pack);
-        cJSON_AddStringToObject(pack, "pack_id", item.pack_id.c_str());
-        cJSON_AddNumberToObject(pack, "pack_revision", static_cast<double>(item.pack_revision));
-        cJSON_AddNumberToObject(pack, "schema_version", item.schema_version);
-        cJSON_AddNumberToObject(pack, "entry_count", item.entry_count);
-        cJSON_AddNumberToObject(pack, "byte_size", item.byte_size);
-        cJSON_AddStringToObject(pack, "sha256", item.sha256.c_str());
-        cJSON_AddStringToObject(pack, "download_url", item.download_url.c_str());
     }
 
     char* rendered = cJSON_PrintUnformatted(root);
@@ -838,9 +903,9 @@ esp_err_t SaveProblemPackManifest(const WqnProblemPackManifest& manifest)
     if (!storage_lease) {
         return ESP_ERR_INVALID_STATE;
     }
-    return services::ExecuteStorageTransaction(
+    return services::ExecuteStorageTransactionNamed(
         SaveProblemPackManifestTransaction,
-        const_cast<WqnProblemPackManifest*>(&manifest));
+        const_cast<WqnProblemPackManifest*>(&manifest), "pp-manifest-save");
 }
 
 esp_err_t ParseProblemRecordLine(const char* line, WqnProblemEntry* entry, bool include_content)
@@ -887,6 +952,38 @@ esp_err_t ParseProblemRecordLine(const char* line, WqnProblemEntry* entry, bool 
     cJSON_ArrayForEach(image_id, solution_image_ids) {
         entry->solution_image_ids.emplace_back(image_id->valuestring);
     }
+    const auto parse_gray4_ids = [](cJSON* root, const char* key,
+                                     size_t expected,
+                                     std::vector<std::string>* out) -> bool {
+        cJSON* array = cJSON_GetObjectItemCaseSensitive(root, key);
+        if (array == nullptr || cJSON_IsNull(array)) {
+            out->resize(expected);
+            return true;
+        }
+        if (!cJSON_IsArray(array) ||
+            cJSON_GetArraySize(array) != static_cast<int>(expected)) {
+            return false;
+        }
+        cJSON* item = nullptr;
+        cJSON_ArrayForEach(item, array) {
+            if (cJSON_IsNull(item)) {
+                out->emplace_back();
+            } else if (cJSON_IsString(item) && item->valuestring != nullptr &&
+                       std::strlen(item->valuestring) == 64) {
+                out->emplace_back(item->valuestring);
+            } else {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!parse_gray4_ids(document.root(), "gray4_image_ids",
+                         image_count, &entry->gray4_image_ids) ||
+        !parse_gray4_ids(document.root(), "solution_gray4_image_ids",
+                         solution_image_count,
+                         &entry->solution_gray4_image_ids)) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
 
     // parts must be a well-formed 1..10 array even on index scans; the
     // per-part text is only materialised (and field-validated) on a body
@@ -924,7 +1021,8 @@ esp_err_t ParseProblemRecordLine(const char* line, WqnProblemEntry* entry, bool 
             part.label.size() > kMaxPartLabelBytes ||
             part.type.empty() || part.type.size() > kMaxPartTypeBytes ||
             part.content_text.size() > kMaxPartTextBytes ||
-            part.answer_text.size() > kMaxPartAnswerBytes) {
+            part.answer_text.size() > kMaxPartAnswerBytes ||
+            !ParsePartChoices(part_object, &part.choices)) {
             return ESP_ERR_INVALID_RESPONSE;
         }
         part.index = static_cast<int>(part_index);
@@ -939,6 +1037,10 @@ esp_err_t LoadProblemPackIndex(ProblemPackIndex* index)
     if (index == nullptr) {
         return ESP_ERR_INVALID_ARG;
     }
+    // [timing] The SHA verify and the JSONL scan each walk the whole pack and
+    // scale with its size, so the watchdog budget of a bigger pack has to be
+    // extrapolated from measured phases rather than guessed.
+    const int64_t index_started_us = esp_timer_get_time();
     // SHA verification and JSONL scanning are CPU-bound; scope max frequency
     // to this rebuild instead of disabling dynamic frequency scaling globally.
     auto cpu_lease = runtime::CpuPerformanceLease::TryAcquire();
@@ -1004,8 +1106,12 @@ esp_err_t LoadProblemPackIndex(ProblemPackIndex* index)
         return ESP_OK;
     }
     index->entries.reserve(expected_entries);
+    index->problem_order.reserve(expected_entries);
     index->sets.reserve(manifest.problem_sets.size());
 
+    int64_t sha_us_total = 0;
+    int64_t scan_us_total = 0;
+    int64_t parse_us_total = 0;
     for (const WqnProblemPackManifestSet& item : manifest.problem_sets) {
         const uint32_t set_order = static_cast<uint32_t>(index->sets.size());
         ProblemPackSet set;
@@ -1024,11 +1130,17 @@ esp_err_t LoadProblemPackIndex(ProblemPackIndex* index)
             if (stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
                 index->pack_bytes += static_cast<size_t>(st.st_size);
             }
-            if (!VerifyFileSha256(path, item.sha256)) {
+            const int64_t sha_started_us = esp_timer_get_time();
+            const bool sha_ok = VerifyFileSha256(path, item.sha256);
+            sha_us_total += esp_timer_get_time() - sha_started_us;
+            if (!sha_ok) {
                 index->pack_error = true;
                 index->status_message = "错题校验失败";
             } else {
-                const esp_err_t scan_result = ScanProblemPackFile(item, set_order, index);
+                const int64_t scan_started_us = esp_timer_get_time();
+                const esp_err_t scan_result =
+                    ScanProblemPackFile(item, set_order, index, &parse_us_total);
+                scan_us_total += esp_timer_get_time() - scan_started_us;
                 if (scan_result != ESP_OK) {
                     index->pack_error = true;
                     index->status_message = "错题读取失败";
@@ -1061,12 +1173,16 @@ esp_err_t LoadProblemPackIndex(ProblemPackIndex* index)
 
     ESP_LOGI(
         kTag,
-        "problem pack index: sets=%u problems=%u pack_bytes=%u free_internal=%u free_psram=%u",
+        "problem pack index: sets=%u problems=%u pack_bytes=%u free_internal=%u free_psram=%u total_ms=%lld sha_ms=%lld scan_ms=%lld parse_ms=%lld",
         static_cast<unsigned>(index->set_count),
         static_cast<unsigned>(index->entries.size()),
         static_cast<unsigned>(index->pack_bytes),
         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+        static_cast<long long>((esp_timer_get_time() - index_started_us) / 1000),
+        static_cast<long long>(sha_us_total / 1000),
+        static_cast<long long>(scan_us_total / 1000),
+        static_cast<long long>(parse_us_total / 1000));
     return ESP_OK;
 }
 
@@ -1086,16 +1202,19 @@ struct ProblemPackStreamContext {
     const uint8_t* chunk = nullptr;
     size_t chunk_size = 0;
     ProblemPackStreamOperation operation = ProblemPackStreamOperation::kBegin;
+    std::string temp_path;
+    std::string final_path;
 };
 
 esp_err_t ProblemPackStreamTransaction(void* opaque)
 {
     auto* context = static_cast<ProblemPackStreamContext*>(opaque);
-    if (context == nullptr || context->set == nullptr) {
+    if (context == nullptr || context->set == nullptr ||
+        context->temp_path.empty() || context->final_path.empty()) {
         return ESP_ERR_INVALID_ARG;
     }
-    const std::string temp_path = TempPackPathForSet(*context->set);
-    const std::string final_path = PackPathForSet(*context->set);
+    const std::string& temp_path = context->temp_path;
+    const std::string& final_path = context->final_path;
     switch (context->operation) {
         case ProblemPackStreamOperation::kBegin:
             std::remove(temp_path.c_str());
@@ -1142,13 +1261,13 @@ esp_err_t ProblemPackStreamTransaction(void* opaque)
             }
             context->sha_started = false;
             constexpr char kHex[] = "0123456789abcdef";
-            std::string actual_sha;
-            actual_sha.reserve(64);
-            for (const unsigned char byte : digest) {
-                actual_sha.push_back(kHex[byte >> 4]);
-                actual_sha.push_back(kHex[byte & 0x0f]);
+            std::array<char, 64> actual_sha = {};
+            for (size_t i = 0; i < digest.size(); ++i) {
+                actual_sha[i * 2] = kHex[digest[i] >> 4];
+                actual_sha[i * 2 + 1] = kHex[digest[i] & 0x0f];
             }
-            if (actual_sha != context->set->sha256) {
+            if (context->set->sha256.size() != actual_sha.size() ||
+                std::memcmp(actual_sha.data(), context->set->sha256.data(), actual_sha.size()) != 0) {
                 std::fclose(context->file);
                 context->file = nullptr;
                 std::remove(temp_path.c_str());
@@ -1193,7 +1312,7 @@ esp_err_t AppendProblemPackStream(void* opaque, const uint8_t* bytes, size_t siz
     context->operation = ProblemPackStreamOperation::kAppend;
     context->chunk = bytes;
     context->chunk_size = size;
-    return services::ExecuteStorageTransaction(ProblemPackStreamTransaction, context);
+    return services::ExecuteStorageTransactionNamed(ProblemPackStreamTransaction, context, "pp-stream");
 }
 
 esp_err_t DownloadProblemPackToStorage(
@@ -1216,25 +1335,35 @@ esp_err_t DownloadProblemPackToStorage(
     if (!storage_lease) {
         return ESP_ERR_INVALID_STATE;
     }
+    runtime::StorageTempFileLease temp_file_lease;
     ProblemPackStreamContext context;
     context.set = &set;
+    // Prepare immutable paths before opening the FILE. Append/Commit/Abort
+    // must not rebuild them while memory pressure may require cleanup.
+    context.temp_path = TempPackPathForSet(set);
+    context.final_path = PackPathForSet(set);
+    // Declared after context: unregister before its path buffers are freed.
+    runtime::PackStreamPathLease path_lease(context.temp_path.c_str());
+    if (!path_lease) {
+        return ESP_ERR_INVALID_STATE;
+    }
     mbedtls_sha256_init(&context.sha);
     context.operation = ProblemPackStreamOperation::kBegin;
-    esp_err_t result = services::ExecuteStorageTransaction(
-        ProblemPackStreamTransaction, &context);
+    esp_err_t result = services::ExecuteStorageTransactionNamed(
+        ProblemPackStreamTransaction, &context, "pp-stream");
     if (result == ESP_OK) {
         result = DownloadProblemPackStream(
             token, metadata, set, AppendProblemPackStream, &context);
     }
     if (result == ESP_OK) {
         context.operation = ProblemPackStreamOperation::kCommit;
-        result = services::ExecuteStorageTransaction(
-            ProblemPackStreamTransaction, &context);
+        result = services::ExecuteStorageTransactionNamed(
+            ProblemPackStreamTransaction, &context, "pp-stream");
     }
     if (result != ESP_OK) {
         context.operation = ProblemPackStreamOperation::kAbort;
         ESP_ERROR_CHECK_WITHOUT_ABORT(
-            services::ExecuteStorageTransaction(ProblemPackStreamTransaction, &context));
+            services::ExecuteStorageTransactionNamed(ProblemPackStreamTransaction, &context, "pp-stream"));
     }
     mbedtls_sha256_free(&context.sha);
     return result;

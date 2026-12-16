@@ -5,6 +5,8 @@
 #include <limits>
 
 #include "cJSON.h"
+#include "device_protocol/json_depth_guard.h"
+#include "device_protocol/json_build_helpers.h"
 #include "esp_check.h"
 
 namespace {
@@ -15,7 +17,10 @@ using namespace wqn::protocol::problem_study_v1;
 class JsonDocument {
 public:
     explicit JsonDocument(cJSON* root) : root_(root) {}
-    explicit JsonDocument(const std::string& body) : root_(cJSON_Parse(body.c_str())) {}
+    explicit JsonDocument(const std::string& body)
+        : root_(JsonInputWithinLimits(body.data(), body.size())
+                    ? cJSON_Parse(body.c_str())
+                    : nullptr) {}
     ~JsonDocument() { cJSON_Delete(root_); }
     cJSON* root() const { return root_; }
 
@@ -132,19 +137,22 @@ esp_err_t AddMetadata(cJSON* root, const v3::RequestMetadata& metadata)
         metadata.firmware_version.empty() || metadata.firmware_version.size() > 64) {
         return ESP_ERR_INVALID_ARG;
     }
-    cJSON* capabilities = cJSON_CreateArray();
+    if (cJSON_AddStringToObject(root, "request_id", metadata.request_id.c_str()) == nullptr) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (cJSON_AddStringToObject(root, "boot_id", metadata.boot_id.c_str()) == nullptr) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (cJSON_AddStringToObject(
+        root, "firmware_version", metadata.firmware_version.c_str()) == nullptr) {
+        return ESP_ERR_NO_MEM;
+    }
+    cJSON* capabilities = cJSON_AddArrayToObject(root, "capabilities");
     if (capabilities == nullptr) return ESP_ERR_NO_MEM;
-    cJSON_AddStringToObject(root, "request_id", metadata.request_id.c_str());
-    cJSON_AddStringToObject(root, "boot_id", metadata.boot_id.c_str());
-    cJSON_AddStringToObject(
-        root, "firmware_version", metadata.firmware_version.c_str());
-    cJSON_AddItemToObject(root, "capabilities", capabilities);
     const char* values[] = {
         "display.epd", "sync.v3", "problem.study.v1"};
     for (const char* value : values) {
-        cJSON* item = cJSON_CreateString(value);
-        if (item == nullptr) return ESP_ERR_NO_MEM;
-        cJSON_AddItemToArray(capabilities, item);
+        if (!AppendJsonString(capabilities, value)) return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
 }
@@ -205,16 +213,6 @@ const char* ReviewActionName(ReviewAction action)
     return "";
 }
 
-const char* ProblemStatusName(ProblemStatus status)
-{
-    switch (status) {
-        case ProblemStatus::kWrong: return "wrong";
-        case ProblemStatus::kNeedsReview: return "needs_review";
-        case ProblemStatus::kMastered: return "mastered";
-    }
-    return "";
-}
-
 bool ParseProblemStatus(const std::string& value, ProblemStatus* status)
 {
     if (status == nullptr) return false;
@@ -229,17 +227,28 @@ esp_err_t BuildManifestRequest(
     const v3::RequestMetadata& metadata,
     uint64_t cursor,
     int limit,
-    std::string* body)
+    std::string* body,
+    const std::string& snapshot_id)
 {
-    if (body == nullptr || cursor > v3::kMaxSafeJsonInteger || limit < 1 || limit > 100) {
+    if (body == nullptr || cursor > v3::kMaxSafeJsonInteger || limit < 1 || limit > 100 ||
+        (!snapshot_id.empty() && !IsSha256(snapshot_id))) {
         return ESP_ERR_INVALID_ARG;
     }
     JsonDocument document(cJSON_CreateObject());
     if (document.root() == nullptr) return ESP_ERR_NO_MEM;
     ESP_RETURN_ON_ERROR(AddMetadata(document.root(), metadata), "problem_study", "metadata");
     const std::string cursor_text = std::to_string(cursor);
-    cJSON_AddStringToObject(document.root(), "cursor", cursor_text.c_str());
-    cJSON_AddNumberToObject(document.root(), "limit", limit);
+    if (cJSON_AddStringToObject(document.root(), "cursor", cursor_text.c_str()) == nullptr) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (cJSON_AddNumberToObject(document.root(), "limit", limit) == nullptr) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (!snapshot_id.empty()) {
+        if (cJSON_AddStringToObject(document.root(), "snapshot_id", snapshot_id.c_str()) == nullptr) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
     return Render(document.root(), body);
 }
 
@@ -254,10 +263,16 @@ esp_err_t BuildObservationRequest(
     JsonDocument document(cJSON_CreateObject());
     if (document.root() == nullptr) return ESP_ERR_NO_MEM;
     ESP_RETURN_ON_ERROR(AddMetadata(document.root(), request.metadata), "problem_study", "metadata");
-    cJSON_AddStringToObject(document.root(), "problem_id", request.problem_id.c_str());
-    cJSON_AddStringToObject(
-        document.root(), "action", ReviewActionName(request.action));
-    cJSON_AddStringToObject(document.root(), "occurred_at", request.occurred_at.c_str());
+    if (cJSON_AddStringToObject(document.root(), "problem_id", request.problem_id.c_str()) == nullptr) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (cJSON_AddStringToObject(
+        document.root(), "action", ReviewActionName(request.action)) == nullptr) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (cJSON_AddStringToObject(document.root(), "occurred_at", request.occurred_at.c_str()) == nullptr) {
+        return ESP_ERR_NO_MEM;
+    }
     return Render(document.root(), body);
 }
 
@@ -281,6 +296,14 @@ esp_err_t ParseManifestResponse(
         return ESP_ERR_INVALID_RESPONSE;
     }
     data->has_more = cJSON_IsTrue(has_more);
+    cJSON* revision = cJSON_GetObjectItemCaseSensitive(payload, "revision");
+    if (revision != nullptr && !U64Field(payload, "revision", &data->revision)) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    data->snapshot_id = StringField(payload, "snapshot_id");
+    if (!data->snapshot_id.empty() && !IsSha256(data->snapshot_id)) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
     cJSON* sets = cJSON_GetObjectItemCaseSensitive(payload, "problem_sets");
     const int count = cJSON_GetArraySize(sets);
     if (!cJSON_IsArray(sets) || count < 0 ||

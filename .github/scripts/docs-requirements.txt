@@ -1,0 +1,4 @@
+defusedxml==0.7.1
+markdown-it-py==3.0.0
+Pillow==12.2.0
+tinycss2==1.4.0

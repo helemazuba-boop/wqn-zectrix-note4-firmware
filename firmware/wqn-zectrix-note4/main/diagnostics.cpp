@@ -12,10 +12,15 @@
 #include "esp_mac.h"
 #include "esp_psram.h"
 #include "esp_system.h"
+#include "runtime/fault_diagnostics.h"
 
 namespace {
 
 constexpr char kTag[] = "wqn_diag";
+
+}  // namespace
+
+namespace wqn {
 
 const char* ResetReasonToString(esp_reset_reason_t reason)
 {
@@ -54,10 +59,6 @@ const char* ResetReasonToString(esp_reset_reason_t reason)
             return "unknown";
     }
 }
-
-}  // namespace
-
-namespace wqn {
 
 bool ReadPlatformDiagnosticsSnapshot(PlatformDiagnosticsSnapshot* snapshot)
 {
@@ -126,6 +127,7 @@ void PrintBootDiagnostics()
     }
 
     ESP_LOGI(kTag, "reset_reason=%s", ResetReasonToString(esp_reset_reason()));
+    runtime::DumpFaultDiagnosticsToLog();
 }
 
 }  // namespace wqn

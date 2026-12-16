@@ -9,6 +9,8 @@
 #include "device_protocol/note_study.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
+#include "outbox_suspend_reason.h"
+#include "runtime/session_codec_storage.h"
 
 namespace wqn {
 
@@ -23,6 +25,9 @@ struct NoteStorePsramAllocator {
     NoteStorePsramAllocator(const NoteStorePsramAllocator<U>&) noexcept {}
     T* allocate(std::size_t count)
     {
+        if (count == 0) {
+            return nullptr;
+        }
         void* memory = heap_caps_malloc(count * sizeof(T), MALLOC_CAP_SPIRAM);
         if (memory == nullptr) abort();
         return static_cast<T*>(memory);
@@ -86,6 +91,22 @@ struct PersistedNoteSession {
     StoredNoteSessionData remote;
 };
 
+// Legacy container codec/oracle. Its vectors/strings retain their allocation
+// policy, including abort on PSRAM exhaustion. Maintenance uses the bounded
+// scratch API below. Pure: no storage I/O, overlays or backup repair; output
+// is unchanged on failure.
+// INVALID_STATE holds future/reserved/noncanonical data; decoding alone grants
+// no pack/scope/actor/replay/receipt validity or repair authority.
+esp_err_t DecodeRetainedNoteSessionBytes(const uint8_t* bytes, size_t size,
+    PersistedNoteSession* output);
+// No allocations. Large caller-provided scratch is discardable and may be
+// modified on failure; only ESP_OK grants decoded/canonical bytes, not repair.
+struct BoundedNoteSession;
+esp_err_t DecodeBoundedRetainedNoteSessionBytes(const uint8_t* bytes, size_t size,
+    BoundedNoteSession* scratch);
+size_t RetainedNoteSessionMaxBytes();
+const char* RetainedNoteSessionPath(bool backup);
+
 esp_err_t CompactNoteSessionData(
     const protocol::note_study_v1::SessionData& source,
     StoredNoteSessionData* destination);
@@ -109,6 +130,12 @@ struct DurableNoteObservation {
 
 struct NoteOutboxSnapshot {
     size_t pending_count = 0;
+    // Records parked by SuspendPendingNoteObservation: excluded from the
+    // upload queue but still resident on device awaiting intervention.
+    size_t suspended_count = 0;
+    // Pending successors held because an earlier record in their session is
+    // suspended. Other sessions remain eligible for upload.
+    size_t blocked_count = 0;
     size_t capacity = 0;
 };
 
@@ -132,7 +159,12 @@ esp_err_t AcknowledgeNoteObservation(const std::string& request_id);
 // removes it from the upload queue so a terminal server error cannot wedge the
 // durable head.
 esp_err_t QuarantinePendingNoteObservation(const std::string& request_id);
+// Parks one observation whose server-side disposition forbids unilateral
+// deletion. The head is durably marked and skipped by
+// PeekPendingNoteObservation so the queue keeps advancing, but the payload
+// stays recoverable on device pending human intervention.
+esp_err_t SuspendPendingNoteObservation(
+    const std::string& request_id,
+    OutboxSuspendReason reason);
 esp_err_t ReadNoteOutboxSnapshot(NoteOutboxSnapshot* snapshot);
-esp_err_t PrepareNoteObservationOutboxForSleep(int64_t deadline_us);
-
 }  // namespace wqn

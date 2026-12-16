@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-ESP-IDF firmware for the **WQN ZecTrix Note4** — an ESP32-S3, 400×300 e-paper study
+ESP-IDF firmware for the **WQN Note4** — an ESP32-S3, 400×300 e-paper study
 terminal built on the `zectrix-s3-epaper-4.2` board. The device connects to the WQN
 cloud over WiFi, caches due problems / todos / word decks locally, renders them to
 e-paper, and uploads review results. Provider secrets (Supabase, ASR/LLM providers,
@@ -14,22 +14,23 @@ talks to the **WQN ESP32 API** using a device-pairing token.
 All firmware source lives under `firmware/wqn-zectrix-note4/`. The repo root also holds
 `README.md` (Chinese, project overview + dev order), `LICENSE` (GPL-3.0), and
 gitignored local dirs `analysis/` (official-firmware reverse engineering), `docs/`
-(local spec/handoff notes), and `.claude/` / `.opencode/` / `.vscode/` (tool state).
+(local spec/handoff notes, classified in `firmware/wqn-zectrix-note4/DOCUMENTATION.md`), and `.claude/` /
+`.opencode/` / `.vscode/` (tool state).
 The detailed English firmware README is `firmware/wqn-zectrix-note4/README.md`;
-`firmware/wqn-zectrix-note4/BUILD_HERE.md` is the build/flash playbook. Inline code
+`firmware/wqn-zectrix-note4/docs/development/BUILD_HERE.md` is the build/flash playbook. Inline code
 comments are mixed Chinese/English; identifiers are English.
 
-> Environment note: the tracked READMEs and `BUILD_HERE.md` were written for the
-> maintainer's Windows workspace and reference `D:\projects\wqn-zectrix-note4-firmware`
-> plus `D:\Program\Espressif\frameworks\esp-idf-v5.5.4`. This checkout lives at
-> `/home/unknow/projects/firmware` (WSL). The `idf.py` commands below are
+> Environment note: the tracked READMEs and `docs/development/BUILD_HERE.md` were written for the
+> maintainer's Windows workspace and reference `<repo-root>`
+> plus `<esp-idf-dir>`. This checkout lives at
+> `<repo-root>` (WSL). The `idf.py` commands below are
 > environment-agnostic once the ESP-IDF env is activated; adjust the `cd` and IDF
 > activation path to wherever ESP-IDF lives in the current environment.
 
 ## Build, flash, monitor
 
 ESP-IDF **v5.5.x** is required. **Always build into the `build-ai-local-s3` directory**
-— it is the only build dir kept on purpose (see `BUILD_HERE.md`).
+— it is the only build dir kept on purpose (see `docs/development/BUILD_HERE.md`).
 
 ```sh
 cd firmware/wqn-zectrix-note4
@@ -54,9 +55,9 @@ deploy.bat
 
 - **Dev port is `COM7`.** `COM5` is the official-firmware checkpoint; the portable
   flasher refuses `COM5`. Do not flash `COM5`.
-- `deploy.bat` ends by running `listen_usb.py` (writes serial output to `wqn.log`)
+- `deploy.bat` ends by opening `scripts\monitor_serial.bat` (no-reset serial monitor)
   because **`idf.py monitor` is broken over the chip's Native USB-Serial-JTAG
-  interface**. Use `listen_usb.py` / `scripts\monitor.bat` for live logs.
+  interface**. Use `scripts\monitor_serial.bat` / `scripts\monitor.bat` for live logs.
 - Granular helpers live in `firmware/wqn-zectrix-note4/scripts/` (`flash-fix.bat`,
   `erase_reflash.bat`, `monitor.bat`, `read_flash.bat`, …). **Do not drop new `.bat`
   files in the repo root** — only `deploy.bat` belongs there.
@@ -74,8 +75,20 @@ Feature toggles live in `idf.py menuconfig` under **WQN firmware** (defined in
 - `CONFIG_WQN_DEEP_SLEEP_ENABLE` — deep sleep after UI idle (wake: GPIO 0/18/5).
 - `CONFIG_WQN_AI_ENABLE` — AI modules (SSE streaming + Flash realtime voice); provider
   secrets still server-side.
+- `CONFIG_WQN_AGENT_ENABLE` — the AI page's Agent tier (OpenCode gateway). Default y,
+  depends on `CONFIG_WQN_AI_ENABLE`. When off, `opencode_session.cpp` /
+  `opencode_client.cpp` compile to refusing stubs and `NextAiTier` drops `kAgent`
+  from the tier ring, so the tier is unreachable rather than present and broken.
+  A *new* Kconfig symbol only reaches `sdkconfig.h` after a reconfigure — IDF does
+  not define a disabled bool symbol at all, so `#if CONFIG_WQN_AGENT_ENABLE`
+  silently evaluates to 0 until then.
 - `CONFIG_WQN_AI_AUDIO_SELFTEST_ENABLE` — capture a short mic sample at boot, print
   RMS/peak, never upload.
+- `CONFIG_WQN_DEV_MENU_ENABLE` — a settings row that opens the second-level read-only
+  dev list (Dev info / sync diagnostics / error log / raw battery / storage detail /
+  sleep diagnostics); structure fixed by
+  `firmware/wqn-zectrix-note4/docs/development/DEV_DIAGNOSTICS.md`. Default n; error capture
+  (`wqn::RecordError`) is always compiled regardless of this flag.
 
 Defaults are **layered**: the root `CMakeLists.txt` appends both `sdkconfig.defaults`
 **and** `sdkconfig.ai-local.defaults` to `SDKCONFIG_DEFAULTS`. The `ai-local` profile
@@ -108,7 +121,7 @@ enter sleep itself.
 
 The enforced dependency direction is features → service interfaces → services →
 runtime primitives → Note4 HAL/ESP-IDF. See
-`firmware/wqn-zectrix-note4/ARCHITECTURE.md` for the full ownership map. Every build
+`firmware/wqn-zectrix-note4/docs/architecture/ARCHITECTURE.md` for the full ownership map. Every build
 runs `cmake/verify_architecture.cmake` and rejects driver/HAL access from features,
 second hardware owners, or a second deep-sleep call site.
 
@@ -136,6 +149,16 @@ connectivity and sync snapshots and must not include ESP-IDF driver headers.
 **Transport and media** — control plane uses `/api/esp32/v3/*` and protocol header 3.
 AI SSE and `wqn-flash-v2` retain their existing wire layouts but use the common
 authentication/session/cancel lifecycle. Firmware never connects to Supabase directly.
+
+**Agent tier** — the AI page's third tier (`AiTier::kAgent`) replaced the retired
+**Pro** tier, which was only an `X-WQN-Ai-Tier: pro` header over the STD endpoint.
+Agent talks to `/api/esp32/agent/*`, which proxies a self-hosted OpenCode server
+bound to the user's account; the wire vocabulary is frozen in
+`firmware/wqn-zectrix-note4/contracts/agent-gateway-v0/`. `CONFIG_WQN_AGENT_ENABLE`
+(default y) gates it — when off, the two OpenCode translation units compile to
+refusing stubs and `NextAiTier` drops `kAgent` from the tier ring. The stream is
+terminated by `agent.status {status:"idle"}`; ending any other way is
+`stream_incomplete`, not success.
 
 ### Key runtime concepts
 
@@ -198,7 +221,7 @@ pins live only in their owning services. The load-bearing rules:
   sub-module over growing `device_ui.cpp` inline. `ui_layout.h` tokens replace
   scattered magic numbers.
 - **One build dir** (`build-ai-local-s3`). If you genuinely need another, name it
-  `build-<purpose>-<date>` and document it in `BUILD_HERE.md`. Scripts go in `scripts/`,
+  `build-<purpose>-<date>` and document it in `docs/development/BUILD_HERE.md`. Scripts go in `scripts/`,
   not the repo root.
 - **No secrets in firmware**: no Supabase service-role keys, no provider (ASR/LLM/
   DashScope) keys, no committed WiFi passwords or tokens. `sdkconfig` (which may hold

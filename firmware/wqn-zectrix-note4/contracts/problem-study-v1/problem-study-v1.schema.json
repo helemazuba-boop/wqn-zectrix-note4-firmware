@@ -56,6 +56,15 @@
         "essay"
       ]
     },
+    "packChoice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "text"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 10 },
+        "text": { "type": "string", "maxLength": 500 }
+      }
+    },
     "packPart": {
       "type": "object",
       "additionalProperties": false,
@@ -73,7 +82,13 @@
         "type": { "$ref": "#/$defs/partType" },
         "full_marks": { "type": "integer", "minimum": 0, "maximum": 200 },
         "content_text": { "type": "string" },
-        "answer_text": { "type": "string" }
+        "answer_text": { "type": "string" },
+        "choices": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "items": { "$ref": "#/$defs/packChoice" }
+        }
       }
     },
     "packRow": {
@@ -108,10 +123,24 @@
           "maxItems": 8,
           "items": { "$ref": "#/$defs/sha256" }
         },
+        "gray4_image_ids": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "anyOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }]
+          }
+        },
         "solution_image_ids": {
           "type": "array",
           "maxItems": 8,
           "items": { "$ref": "#/$defs/sha256" }
+        },
+        "solution_gray4_image_ids": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "anyOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }]
+          }
         }
       }
     },
@@ -165,12 +194,39 @@
       }
     },
     "manifestRequest": {
-      "allOf": [{ "$ref": "#/$defs/requestMetadata" }],
       "type": "object",
-      "required": ["cursor"],
+      "additionalProperties": false,
+      "required": [
+        "request_id",
+        "boot_id",
+        "firmware_version",
+        "capabilities",
+        "cursor"
+      ],
       "properties": {
-        "cursor": { "$ref": "#/$defs/cursor" },
-        "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+        "request_id": {
+          "$ref": "#/$defs/requestMetadata/properties/request_id"
+        },
+        "boot_id": {
+          "$ref": "#/$defs/requestMetadata/properties/boot_id"
+        },
+        "firmware_version": {
+          "$ref": "#/$defs/requestMetadata/properties/firmware_version"
+        },
+        "capabilities": {
+          "$ref": "#/$defs/requestMetadata/properties/capabilities"
+        },
+        "cursor": {
+          "$ref": "#/$defs/cursor"
+        },
+        "snapshot_id": {
+          "$ref": "#/$defs/sha256"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
       }
     },
     "manifestData": {
@@ -179,6 +235,8 @@
       "required": ["cursor", "has_more", "problem_sets"],
       "properties": {
         "cursor": { "$ref": "#/$defs/cursor" },
+        "revision": { "$ref": "#/$defs/safeCounter" },
+        "snapshot_id": { "$ref": "#/$defs/sha256" },
         "has_more": { "type": "boolean" },
         "problem_sets": {
           "type": "array",
@@ -188,13 +246,39 @@
       }
     },
     "observationRequest": {
-      "allOf": [{ "$ref": "#/$defs/requestMetadata" }],
       "type": "object",
-      "required": ["problem_id", "action", "occurred_at"],
+      "additionalProperties": false,
+      "required": [
+        "request_id",
+        "boot_id",
+        "firmware_version",
+        "capabilities",
+        "problem_id",
+        "action",
+        "occurred_at"
+      ],
       "properties": {
-        "problem_id": { "$ref": "#/$defs/uuid" },
-        "action": { "$ref": "#/$defs/reviewAction" },
-        "occurred_at": { "$ref": "#/$defs/isoDateTime" }
+        "request_id": {
+          "$ref": "#/$defs/requestMetadata/properties/request_id"
+        },
+        "boot_id": {
+          "$ref": "#/$defs/requestMetadata/properties/boot_id"
+        },
+        "firmware_version": {
+          "$ref": "#/$defs/requestMetadata/properties/firmware_version"
+        },
+        "capabilities": {
+          "$ref": "#/$defs/requestMetadata/properties/capabilities"
+        },
+        "problem_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "action": {
+          "$ref": "#/$defs/reviewAction"
+        },
+        "occurred_at": {
+          "$ref": "#/$defs/isoDateTime"
+        }
       }
     },
     "scheduleProjection": {

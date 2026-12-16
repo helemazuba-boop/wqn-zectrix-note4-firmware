@@ -3,25 +3,37 @@
 #if CONFIG_WQN_AI_ENABLE
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include <ctime>
 #include <random>
 #include <string>
 #include <utility>
 
 #include "ai_history.h"
+#include "agent_round_policy.h"
+#include "agent_voice_pipe.h"
 #include "audio_capture.h"
+#include "audio_pcm_dump.h"
+#include "config.h"
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "psram_task_stack.h"
+#include "runtime/memory_diagnostics.h"
 #include "runtime/sleep_coordinator.h"
 #include "services/connectivity_service.h"
+#include "stdpro_ws_transport.h"
+#include "voice_diagnostics.h"
 #include "storage.h"
 #include "wqn_api.h"
+#include "error_recorder.h"
 
 namespace {
 
@@ -30,14 +42,43 @@ constexpr int kMinAudioDurationMs = 1000;
 constexpr size_t kMinAudioSamples =
     static_cast<size_t>(wqn::kAudioCaptureSampleRate) *
     static_cast<size_t>(kMinAudioDurationMs) / 1000U;
-constexpr int kMaxAudioDurationMs = 20000;
+constexpr int kMaxAudioDurationMs = 60000;
 constexpr int kMinAudioPeak = 80;
 constexpr int kMinAudioRms = 8;
-constexpr TickType_t kWifiReadyWait = pdMS_TO_TICKS(15000);
+constexpr TickType_t kWifiReadyWait = pdMS_TO_TICKS(35000);
+// Each history segment stays bounded; longer replies continue in new segments.
+constexpr size_t kMaxStreamingAnswerBytes = wqn::kMaxAgentTextBytes;
 
 SemaphoreHandle_t g_lock = nullptr;
-TaskHandle_t g_submit_task = nullptr;
-TaskHandle_t g_prepare_task = nullptr;
+TaskHandle_t g_ai_worker = nullptr;
+enum class AiWorkerCommand : uint8_t {
+    kNone,
+    kPrepareRecording,
+    kSubmitSession,
+    kSubmitPrompt,
+    kCancelCapture,
+};
+// Single source of truth for the shared worker: kNone means the worker is
+// parked and neither phase is in flight. "Prepare dispatched", "submit
+// dispatched" and "worker busy" are all derived from this one value - do not
+// reintroduce per-phase booleans, they drift from it.
+AiWorkerCommand g_worker_command = AiWorkerCommand::kNone;
+// Dispatch timestamp (ms) of the outstanding command.
+uint32_t g_worker_command_since_ms = 0;
+// Only the worker itself can clear g_worker_command, so a phase that blocks in
+// an unbounded call would wedge both entry points forever with a W line per
+// rejected attempt and no clue as to why. Past this age, report at E level.
+constexpr uint32_t kWorkerStuckReportMs = 60000;
+// [ai-worker-reserve] Retained stack and internal TCB for the AI worker. Field data
+// (wqn-device 2026-08-23): after the
+// first TLS upload the internal largest free block settles at 6.4-6.9 KiB, so
+// transient xTaskCreate calls deterministically fail on later turns. A single
+// once-created worker removes both prepare and submit stacks from that failure
+// surface without reserving a second permanent 6 KiB internal stack. Token
+// reads run on StorageService, so this stack can live in PSRAM safely.
+constexpr uint32_t kAiWorkerStackBytes = 7168;
+StaticTask_t g_ai_worker_tcb = {};
+StackType_t* g_ai_worker_stack = nullptr;
 wqn::AiSessionState g_state;
 std::string g_conversation_id;
 bool g_changed = false;
@@ -45,13 +86,30 @@ bool g_loaded_today = false;
 bool g_prepare_active = false;
 bool g_recording_requested = false;
 uint32_t g_prepare_generation = 0;
-bool g_streaming_active = false;        // true while SubmitTask is parsing SSE events
+uint32_t g_prepare_command_generation = 0;
+bool g_streaming_active = false;        // true while the AI worker is parsing SSE events
 bool g_streaming_force_full_render = false; // when true the next UI tick does a full refresh
 wqn::runtime::SleepLease g_ai_sleep_lease;
-std::string g_pending_tool_label;        // "🔧 create_todo…" or "✅ ..." for status bar
+wqn::services::ConnectivityDemand g_ai_connectivity_demand;
+std::string g_pending_tool_label;        // "create_todo…" or "create_todo done" for status bar
 int64_t g_tool_clear_at_ms = 0;          // scheduled status-bar clear
 
+bool g_turn_ws_capable = false;
+std::string g_current_turn_req_id;
+uint32_t g_current_turn_gen = 0;
+std::string g_prompt_request_id;
+bool g_reply_pending = false;
+std::atomic<bool> g_prompt_cancel_requested{false};
+void AudioCaptureTapHandler(const int16_t* samples, size_t count, void*)
+{
+    // The transport owns admission and the first-block replay, so an early
+    // tap cannot consume the prefix before StartTurn actually commits.
+    wqn::stdpro_ws::PushPcm(samples, count);
+}
+
 struct StdProTurnAssembly {
+    char diagnostic_stage[48] = "none";
+    uint8_t diagnostic_stage_logs = 0;
     uint64_t last_event_id = 0;
     bool user_committed = false;
     bool thinking_seen = false;
@@ -62,12 +120,52 @@ struct StdProTurnAssembly {
     std::string assistant_text;
     bool text_started = false;
     bool assistant_terminal = false;
+    // [tool-order] Text runs already committed as their own history entries by
+    // a tool-boundary seal this turn. Drives the authoritative-text
+    // reconciliation in ResolveSegmentTextLocked.
+    int segments_sealed = 0;
+    uint64_t assistant_bytes = 0;
 };
 StdProTurnAssembly g_turn;
 
+void LogAiMemory(const char* stage, const char* request_id = nullptr)
+{
+    ESP_LOGI(
+        kTag,
+        "memory stage=%s req=%s internal_free=%u internal_largest=%u psram_free=%u psram_largest=%u dma_free=%u dma_largest=%u stack_hwm=%u",
+        stage,
+        wqn::voice_diagnostics::SafeKey(request_id),
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+        static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+        static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)),
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA)),
+        static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)),
+        static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+}
+
+void LogAiTransport(const char* stage, const char* request_id, uint32_t generation,
+                    const char* selected, const char* reason, esp_err_t result,
+                    int64_t elapsed_ms)
+{
+    ESP_LOGI(kTag,
+             "event=ai.transport stage=%s req=%s gen=%lu selected=%s reason=%s err=0x%x elapsed_ms=%lld at_ms=%lld",
+             stage, wqn::voice_diagnostics::SafeKey(request_id),
+             static_cast<unsigned long>(generation), selected, reason,
+             static_cast<unsigned>(result), static_cast<long long>(elapsed_ms),
+             static_cast<long long>(esp_timer_get_time() / 1000));
+}
+
+// [font-fix] The 💭 prefix this used to carry cannot be drawn: U+1F4AD is not in
+// SourceHanSansSC_Regular_slim, and MeasureGlyphWidthInFont returns 0 on a miss
+// while DrawGlyphFromFont skips it -- so the prefix cost 5 bytes per entry in the
+// ring and rendered as nothing. The thinking block already draws its own marker
+// (m01_ai_thinking_marker_12 at page_ai.cpp:367) into the inset it reserves, so
+// the glyph was doing nothing visible. Do not re-add a character here without
+// checking the font's cmap first.
 std::string ThinkingLabel(const std::string& text)
 {
-    return text.empty() ? std::string() : std::string("💭 ") + text;
+    return text;
 }
 
 void ResetTurnAssemblyLocked()
@@ -89,11 +187,25 @@ bool EnsureThinkingHistoryLocked(wqn::AiHistory& history, int64_t now_ms)
                                label, now_ms);
 }
 
+void KeepThinkingTailLocked()
+{
+    auto& text = g_turn.thinking_text;
+    if (text.size() <= wqn::kMaxThinkingBytes) return;
+    size_t start = text.size() - wqn::kMaxThinkingBytes;
+    while (start < text.size() &&
+           (static_cast<unsigned char>(text[start]) & 0xc0U) == 0x80U) ++start;
+    text.erase(0, start);
+}
+
+void AppendAssistantDeltaLocked(wqn::AiHistory& history, const std::string& delta,
+                                 int64_t now_ms);
+
 bool FinalizeThinkingLocked(wqn::AiHistory& history, const std::string& authoritative,
                             int64_t now_ms)
 {
     if (!authoritative.empty()) {
         g_turn.thinking_text = authoritative;
+        KeepThinkingTailLocked();
     }
     return EnsureThinkingHistoryLocked(history, now_ms);
 }
@@ -102,7 +214,15 @@ bool FinalizeAssistantLocked(wqn::AiHistory& history, const std::string& authori
                              int64_t now_ms)
 {
     if (!authoritative.empty()) {
-        g_turn.assistant_text = authoritative;
+        if (authoritative.size() > kMaxStreamingAnswerBytes) {
+            const bool terminal = g_turn.assistant_terminal;
+            g_turn.assistant_text.clear();
+            g_turn.assistant_terminal = false;
+            AppendAssistantDeltaLocked(history, authoritative, now_ms);
+            g_turn.assistant_terminal = terminal;
+        } else {
+            g_turn.assistant_text = authoritative;
+        }
     }
     if (!g_turn.user_committed || g_turn.assistant_text.empty()) {
         return false;
@@ -111,8 +231,96 @@ bool FinalizeAssistantLocked(wqn::AiHistory& history, const std::string& authori
         g_turn.assistant_id = history.AppendAssistant(g_turn.assistant_text, now_ms);
         return g_turn.assistant_id != wqn::kInvalidChatMessageId;
     }
-    return history.ReplaceText(g_turn.assistant_id, wqn::ChatMessageKind::kAssistant,
-                               g_turn.assistant_text, now_ms);
+    if (history.ReplaceText(g_turn.assistant_id, wqn::ChatMessageKind::kAssistant,
+                            g_turn.assistant_text, now_ms)) {
+        return true;
+    }
+    // [evict-recovery] The id is no longer in the ring with the kind we expect. Before item
+    // D1 of doc/1005 this was unreachable for a growing entry, because every
+    // write came with a fresh id from a seal -- so a false return was always a
+    // kind mismatch and correctly a no-op. The mirror changes that: one entry
+    // now grows for the whole streamed answer, and a long conversation can evict
+    // it mid-answer. Left as a silent false return, every subsequent Replace --
+    // including the one kTextEnd makes -- is a no-op and the ENTIRE answer
+    // vanishes from history, which is worse than the bug D1 fixes.
+    //
+    // Re-append, but only for eviction. A kind mismatch is a real logic error
+    // (this id belongs to some other message) and re-appending against it would
+    // duplicate the bubble -- the one symptom this plan exists to remove.
+    //
+    // Contains() answers presence, NOT presence-with-kind. This distinction is
+    // the whole branch: ReplaceText has already established that the entry is
+    // not here as an assistant, so asking "is it here as an assistant?" is
+    // answered "no" for an evicted entry AND for a mismatched one, which makes
+    // the branch unconditional re-append. Presence alone separates them: the
+    // mismatched id is still in the ring under another kind.
+    if (history.Contains(g_turn.assistant_id)) {
+        return false;
+    }
+    ESP_LOGW(kTag, "assistant entry %llu evicted mid-answer; re-appending %u B",
+             static_cast<unsigned long long>(g_turn.assistant_id),
+             static_cast<unsigned>(g_turn.assistant_text.size()));
+    g_turn.assistant_id = history.AppendAssistant(g_turn.assistant_text, now_ms);
+    return g_turn.assistant_id != wqn::kInvalidChatMessageId;
+}
+
+// [tool-order] Commit the open text run as its own assistant history entry so
+// a following tool block lands BELOW the text that preceded it (agent-style
+// interleaving), instead of the whole reply being appended after every tool
+// block at turn end. Also re-arms segment state so post-tool deltas open a
+// fresh entry instead of being dropped by the terminal guard or rewritten
+// into an earlier position via ReplaceText. No-op when nothing is pending:
+// a run already entered history through text.end is only closed out here.
+void SealAssistantSegmentLocked(wqn::AiHistory& history, int64_t now_ms)
+{
+    if (g_turn.user_committed && !g_turn.assistant_text.empty()) {
+        if (!g_turn.assistant_terminal)
+            FinalizeAssistantLocked(history, std::string(), now_ms);
+        ++g_turn.segments_sealed;
+    }
+    g_turn.assistant_id = wqn::kInvalidChatMessageId;
+    g_turn.assistant_text.clear();
+    g_state.assistant_partial.clear();
+    g_turn.assistant_terminal = false;
+    g_turn.text_started = false;
+}
+
+// Continue long answers without growing one history entry or dropping the tail.
+void AppendAssistantDeltaLocked(wqn::AiHistory& history, const std::string& delta,
+                                 int64_t now_ms)
+{
+    size_t offset = 0;
+    while (offset < delta.size()) {
+        const size_t room = kMaxStreamingAnswerBytes - g_turn.assistant_text.size();
+        const std::string_view remaining(delta.data() + offset, delta.size() - offset);
+        const size_t take = wqn::Utf8SafePrefixBytes(remaining, room);
+        if (take == 0) {
+            SealAssistantSegmentLocked(history, now_ms);
+            g_turn.text_started = true;
+            continue;
+        }
+        g_turn.assistant_text.append(delta, offset, take);
+        offset += take;
+    }
+}
+
+// [tool-order] Authoritative-text precedence for text.end / turn.done / final.
+// Turns without a seal keep the legacy order (full_text > text > deltas).
+// After a tool-boundary seal the payload may be cumulative for the whole
+// turn, so adopting it verbatim would duplicate already-sealed entries: when
+// the open segment carries streamed deltas those win; only a run with no
+// streamed content of its own adopts the payload.
+std::string ResolveSegmentTextLocked(const std::string& full, const std::string& text,
+                                     bool aggregate = false)
+{
+    const std::string& streamed = g_turn.assistant_text;
+    if (aggregate && g_turn.segments_sealed != 0 && streamed.empty())
+        return {}; // aggregate text is already present in the sealed entries
+    if (g_turn.segments_sealed == 0 || streamed.empty()) {
+        return !full.empty() ? full : (!text.empty() ? text : streamed);
+    }
+    ESP_LOGD(kTag, "authoritative full_text ignored after segment seal");
+    return streamed;
 }
 
 void MarkChanged()
@@ -120,22 +328,79 @@ void MarkChanged()
     g_changed = true;
 }
 
+// [follow] Each capture/confirmed submit arms a new viewport epoch. The UI
+// skips input/decision phases, follows thinking/tool segments, and parks at
+// each answer's first line until completion or a manual reading gesture.
+//
+// Caller must hold g_lock; the caller's own MarkChanged() covers the state
+// change (the follow flags ride the same snapshot).
+void ArmAiFollowLocked()
+{
+    ++g_state.follow_epoch;
+    const auto history = wqn::GetAiHistorySnapshot(wqn::AiHistoryChannel::kStdPro);
+    g_state.follow_after_revision = history ? history->revision : 0;
+    g_state.follow_active = true;
+    g_state.user_moved = false;
+}
+
 void ReleaseAiSleepLeaseIfIdleLocked()
 {
-    const bool state_active =
-        g_state.status == wqn::AiSessionStatus::kPreparingCapture ||
-        g_state.status == wqn::AiSessionStatus::kListening ||
-        g_state.status == wqn::AiSessionStatus::kWaitingReply ||
-        g_state.status == wqn::AiSessionStatus::kStreaming;
-    if (!g_prepare_active && g_prepare_task == nullptr && g_submit_task == nullptr &&
+    const bool state_active = g_state.status == wqn::AiSessionStatus::kPreparingCapture ||
+                              g_state.status == wqn::AiSessionStatus::kListening ||
+                              g_state.status == wqn::AiSessionStatus::kTranscribing ||
+                              g_state.status == wqn::AiSessionStatus::kWaitingReply ||
+                              g_state.status == wqn::AiSessionStatus::kStreaming;
+    if (!g_prepare_active && g_worker_command == AiWorkerCommand::kNone &&
         !g_streaming_active && !state_active) {
+        g_ai_connectivity_demand.Reset();
         g_ai_sleep_lease.Reset();
     }
 }
 
+bool SubmitDispatchedLocked()
+{
+    return g_worker_command == AiWorkerCommand::kSubmitSession;
+}
+
+uint32_t WorkerCommandAgeMsLocked()
+{
+    if (g_worker_command == AiWorkerCommand::kNone) {
+        return 0;
+    }
+    const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+    return now_ms - g_worker_command_since_ms;
+}
+
+// Called from the entry points that reject while a command is outstanding.
+// Without it a worker blocked inside a phase shows up only as an unexplained
+// run of "record start rejected" / "record stop rejected" W lines.
+void ReportStuckWorkerIfAnyLocked(const char* entry)
+{
+    if (g_state.status == wqn::AiSessionStatus::kAwaitingDecision)
+        return;
+    const uint32_t age_ms = WorkerCommandAgeMsLocked();
+    if (age_ms < kWorkerStuckReportMs) {
+        return;
+    }
+    ESP_LOGW(kTag,
+             "AI worker still busy: entry=%s command=%d age_ms=%lu; "
+             "command remains owned by worker; cancellation may still complete",
+             entry, static_cast<int>(g_worker_command),
+             static_cast<unsigned long>(age_ms));
+    // Long streaming requests can legitimately exceed this diagnostic threshold.
+    // Preserve ownership and report occupancy without claiming an unrecoverable hang.
+    wqn::RecordError(
+        "ai", "worker busy cmd=%d age=%lums", static_cast<int>(g_worker_command),
+        static_cast<unsigned long>(age_ms));
+}
+
 void FinishSubmitTaskLocked()
 {
-    g_submit_task = nullptr;
+    if (g_worker_command == AiWorkerCommand::kSubmitSession ||
+        g_worker_command == AiWorkerCommand::kSubmitPrompt ||
+        g_worker_command == AiWorkerCommand::kCancelCapture) {
+        g_worker_command = AiWorkerCommand::kNone;
+    }
     ReleaseAiSleepLeaseIfIdleLocked();
 }
 
@@ -165,6 +430,8 @@ void SetErrorLocked(const std::string& message)
     g_state.assistant_text = message;
     g_state.status_since_ms = esp_timer_get_time() / 1000;
     g_state.toast_visible = false;
+    g_state.interaction = {};
+    g_reply_pending = false;
     MarkChanged();
     ReleaseAiSleepLeaseIfIdleLocked();
 }
@@ -176,7 +443,7 @@ std::string RenderStreamingStatusLocked()
     const int elapsed_s = g_state.status_since_ms > 0
         ? static_cast<int>((now_ms - g_state.status_since_ms) / 1000)
         : 0;
-    std::string label = "服务器处理中";
+    std::string label = g_state.toast_label.empty() ? "服务器处理中" : g_state.toast_label;
     if (elapsed_s > 0) {
         label += "·";
         label += std::to_string(elapsed_s);
@@ -185,12 +452,12 @@ std::string RenderStreamingStatusLocked()
     if (!g_state.user_partial.empty()) {
         label += " · 听写 ";
         label += std::to_string(g_state.user_partial.size());
-        label += "字";
+        label += " B";
     }
     if (!g_state.assistant_partial.empty()) {
         label += " · 回复 ";
-        label += std::to_string(g_state.assistant_partial.size());
-        label += "字";
+        label += std::to_string(g_turn.assistant_bytes);
+        label += " B";
     }
     return label;
 }
@@ -213,13 +480,23 @@ void SetCancelledBeforeRecordingLocked()
 // v2 SSE consumer
 // ============================================================================
 //
-// SubmitTask drives the SSE stream on its own task stack. Each callback runs on
+// The shared AI worker drives the SSE stream on its own task stack. Each callback runs on
 // that stack, so we take g_lock only briefly and we never call esp_http_client
 // or cJSON inside the lock.
 //
-// Incremental text/tool updates must not rewrite the entire assistant_text;
-// they go to assistant_partial, and the UI tick renders the partial at the
-// configured throttle.
+// Text lives in bounded history segments; the UI consumes snapshots at its
+// configured throttle. assistant_partial only marks that the answer has begun.
+void ReceiveInteractionLocked(const wqn::AiInteraction& interaction, int64_t now_ms)
+{
+    if (g_state.interaction.id != interaction.id) {
+        g_state.interaction = interaction;
+        g_state.interaction.armed_at_ms = now_ms;
+        g_reply_pending = false;
+    }
+    g_state.status = wqn::AiSessionStatus::kAwaitingDecision;
+    g_state.toast_visible = false;
+}
+
 void OnSseEvent(const wqn::WqnAiSseEvent& ev)
 {
     xSemaphoreTake(g_lock, portMAX_DELAY);
@@ -234,7 +511,63 @@ void OnSseEvent(const wqn::WqnAiSseEvent& ev)
         g_turn.last_event_id = ev.event_id;
     }
 
+    const char* server_stage = wqn::voice_diagnostics::SafeKey(ev.stage.c_str(), 47);
+    const bool stage_changed = ev.kind == wqn::WqnAiSseEvent::Kind::kStage &&
+        std::strcmp(g_turn.diagnostic_stage, server_stage) != 0;
+    const bool log_stage = stage_changed && g_turn.diagnostic_stage_logs < 32;
+    if (stage_changed) {
+        std::strncpy(g_turn.diagnostic_stage, server_stage, sizeof(g_turn.diagnostic_stage) - 1);
+        if (log_stage) ++g_turn.diagnostic_stage_logs;
+    }
+    if (log_stage || ev.kind == wqn::WqnAiSseEvent::Kind::kReady ||
+        ev.kind == wqn::WqnAiSseEvent::Kind::kAsrComplete ||
+        ev.kind == wqn::WqnAiSseEvent::Kind::kFinal ||
+        ev.kind == wqn::WqnAiSseEvent::Kind::kError ||
+        ev.kind == wqn::WqnAiSseEvent::Kind::kTurnDone) {
+        ESP_LOGI(kTag,
+                 "event=ai.transport stage=server_event req=%s observed_req=%s turn_gen=%lu kind=%u server_stage=%s error=%s at_ms=%lld",
+                 wqn::voice_diagnostics::SafeKey(g_current_turn_req_id.c_str()),
+                 wqn::voice_diagnostics::SafeKey(ev.request_id.c_str()),
+                 static_cast<unsigned long>(g_current_turn_gen), static_cast<unsigned>(ev.kind),
+                 g_turn.diagnostic_stage, wqn::voice_diagnostics::SafeKey(ev.error_code.c_str()),
+                 static_cast<long long>(now_ms));
+    }
+
+    // [ui-throttle] Streaming deltas land every ~15 ms; the EPD cannot render
+    // that fast and every changed-flag round-trip costs a full state copy on
+    // the UI task. Coalesce delta-only marks to 50 ms; terminal / stage /
+    // tool events always mark immediately so completion never lags. Runs
+    // under g_lock with one producer per turn, so the watermark is stable.
+    //
+    // [D1/D4] Hoisted above the switch because the kTextDelta case needs the
+    // same predicate: item D1 of doc/1005 mirrors the streamed text into
+    // AiHistory, and the mirror has to ride this watermark rather than the SSE
+    // rate. Every ReplaceText bumps the history's revision, which makes
+    // AiHistory::Snapshot() recopy the whole message vector on the next tick --
+    // so an unthrottled mirror would trade one wasted EPD refresh for a full
+    // vector copy per token. Sharing the watermark is what makes the mirror and
+    // the mark advance together: one tick, one write, one mark.
+    static int64_t s_last_delta_mark_ms = -1000;
+    const bool is_streaming_delta =
+        ev.kind == wqn::WqnAiSseEvent::Kind::kTextDelta ||
+        ev.kind == wqn::WqnAiSseEvent::Kind::kAsrDelta ||
+        ev.kind == wqn::WqnAiSseEvent::Kind::kThinkingDelta;
+    const bool delta_watermark_open = now_ms - s_last_delta_mark_ms >= 50;
+
     switch (ev.kind) {
+        case wqn::WqnAiSseEvent::Kind::kInteractionRequest:
+            ReceiveInteractionLocked(ev.interaction, now_ms);
+            break;
+        case wqn::WqnAiSseEvent::Kind::kInteractionClosed:
+            if (g_state.interaction.id == ev.interaction.id) {
+                g_state.interaction = {};
+                g_reply_pending = false;
+                g_state.status = wqn::AiSessionStatus::kStreaming;
+            }
+            break;
+        case wqn::WqnAiSseEvent::Kind::kInteractionWaiting:
+            xSemaphoreGive(g_lock);
+            return;
         case wqn::WqnAiSseEvent::Kind::kUnknown:
             ESP_LOGD(kTag, "ignore unknown SSE event id=%llu",
                      static_cast<unsigned long long>(ev.event_id));
@@ -242,14 +575,16 @@ void OnSseEvent(const wqn::WqnAiSseEvent& ev)
         case wqn::WqnAiSseEvent::Kind::kReady:
             g_state.status = wqn::AiSessionStatus::kStreaming;
             g_state.pending_text = "已连接 · 等待模型…";
-            g_state.toast_label = "● 服务器处理中";
+            g_state.toast_label = "服务器处理中";
             g_state.toast_visible = true;
             g_state.toast_since_ms = now_ms;
-            if (!ev.conversation_id.empty()) g_conversation_id = ev.conversation_id;
+            if (!ev.conversation_id.empty())
+                g_conversation_id = ev.conversation_id;
             g_state.status_since_ms = now_ms;
             break;
         case wqn::WqnAiSseEvent::Kind::kStage:
-            if (!ev.stage.empty()) g_state.pending_text = ev.stage;
+            if (!ev.stage.empty())
+                g_state.pending_text = ev.stage;
             g_state.status_since_ms = now_ms;
             break;
         case wqn::WqnAiSseEvent::Kind::kAsrDelta:
@@ -277,21 +612,27 @@ void OnSseEvent(const wqn::WqnAiSseEvent& ev)
             g_state.status_since_ms = now_ms;
             break;
         case wqn::WqnAiSseEvent::Kind::kThinkingStart:
+            FinalizeThinkingLocked(history, std::string(), now_ms);
+            g_turn.thinking_id = wqn::kInvalidChatMessageId;
+            g_turn.thinking_text.clear();
+            g_turn.thinking_done = false;
             g_turn.thinking_seen = true;
+            g_state.toast_label = "思考中";
             break;
         case wqn::WqnAiSseEvent::Kind::kThinkingDelta:
             if (!g_turn.thinking_done && !ev.delta.empty()) {
                 g_turn.thinking_seen = true;
                 g_turn.thinking_text += ev.delta;
-                if (g_turn.thinking_id == wqn::kInvalidChatMessageId) {
-                    EnsureThinkingHistoryLocked(history, now_ms);  // first visible prefix only
-                    g_streaming_force_full_render = true;
-                }
+                KeepThinkingTailLocked();
+                if (delta_watermark_open || g_turn.thinking_id == wqn::kInvalidChatMessageId)
+                    EnsureThinkingHistoryLocked(history, now_ms);
+                g_state.last_render_ms = now_ms;
             }
             break;
         case wqn::WqnAiSseEvent::Kind::kThinkingDone: {
-            const std::string authoritative = !ev.full_text.empty() ? ev.full_text
-                : (!ev.text.empty() ? ev.text : g_turn.thinking_text);
+            const std::string authoritative =
+                !ev.full_text.empty() ? ev.full_text
+                                      : (!ev.text.empty() ? ev.text : g_turn.thinking_text);
             g_turn.thinking_seen = !authoritative.empty();
             g_turn.thinking_done = true;
             FinalizeThinkingLocked(history, authoritative, now_ms);
@@ -303,19 +644,36 @@ void OnSseEvent(const wqn::WqnAiSseEvent& ev)
                 g_turn.text_started = true;
                 g_state.assistant_partial.clear();
                 g_turn.assistant_text.clear();
+            } else {
+                // [tool-order] Server re-opened the text channel without an
+                // explicit end: seal the open run so the next one lands in
+                // its own entry below.
+                SealAssistantSegmentLocked(history, now_ms);
+                g_turn.text_started = true;
             }
             g_state.last_render_ms = now_ms;
             break;
         case wqn::WqnAiSseEvent::Kind::kTextDelta:
-            if (!g_turn.assistant_terminal) {
-                g_state.assistant_partial += ev.delta;
-                g_turn.assistant_text += ev.delta;
-                g_state.last_render_ms = now_ms;
+            if (ev.delta.empty()) break;
+            if (g_turn.assistant_terminal || !g_turn.text_started) {
+                // [tool-order] Deltas resumed after a terminal/boundary:
+                // open a fresh segment so they land below the sealed run
+                // instead of being dropped or merged into an earlier entry.
+                SealAssistantSegmentLocked(history, now_ms);
+                g_turn.text_started = true;
             }
+            // The UI only needs a body-started marker; text belongs to history.
+            g_turn.assistant_bytes += ev.delta.size();
+            AppendAssistantDeltaLocked(history, ev.delta, now_ms);
+            g_state.assistant_partial = "1";
+            g_state.toast_label = "正在回复";
+            if (delta_watermark_open) {
+                FinalizeAssistantLocked(history, std::string(), now_ms);
+            }
+            g_state.last_render_ms = now_ms;
             break;
         case wqn::WqnAiSseEvent::Kind::kTextEnd: {
-            const std::string final_text = !ev.full_text.empty() ? ev.full_text
-                : (!ev.text.empty() ? ev.text : g_turn.assistant_text);
+            const std::string final_text = ResolveSegmentTextLocked(ev.full_text, ev.text);
             g_state.assistant_text = final_text;
             g_state.assistant_partial.clear();
             g_turn.assistant_terminal = true;
@@ -326,8 +684,17 @@ void OnSseEvent(const wqn::WqnAiSseEvent& ev)
             break;
         }
         case wqn::WqnAiSseEvent::Kind::kToolStart: {
-            std::string label = "🔧 " + (ev.tool_name.empty() ? std::string("tool") : ev.tool_name) + "…";
+            // [tool-order] Seal before appending so pre-tool text stays above
+            // this block.
+            SealAssistantSegmentLocked(history, now_ms);
+            FinalizeThinkingLocked(history, std::string(), now_ms);
+            g_turn.thinking_id = wqn::kInvalidChatMessageId;
+            g_turn.thinking_text.clear();
+            g_turn.thinking_done = false;
+            std::string label =
+                (ev.tool_name.empty() ? std::string("tool") : ev.tool_name) + "…";
             g_pending_tool_label = label;
+            g_state.toast_label = "工具处理中";
             g_tool_clear_at_ms = 0;
             g_state.function_call_summaries.push_back(ev.tool_name.empty() ? "tool" : ev.tool_name);
             g_state.status_detail = label;
@@ -337,7 +704,12 @@ void OnSseEvent(const wqn::WqnAiSseEvent& ev)
         }
         case wqn::WqnAiSseEvent::Kind::kToolResult:
         case wqn::WqnAiSseEvent::Kind::kToolError: {
-            std::string label = ev.tool_ok ? "✅ " : "❌ ";
+            // [tool-order] Pop the placeholder before sealing: sealing may
+            // append a run streamed while the tool executed, and that text
+            // must sit between the placeholder and the result block.
+            history.PopLastIf(wqn::ChatMessageKind::kToolStart);
+            SealAssistantSegmentLocked(history, now_ms);
+            std::string label = ev.tool_ok ? "ok " : "fail ";
             label += ev.tool_display.empty() ? ev.tool_name : ev.tool_display;
             g_pending_tool_label = label;
             g_tool_clear_at_ms = now_ms + 2000;
@@ -348,7 +720,6 @@ void OnSseEvent(const wqn::WqnAiSseEvent& ev)
             }
             g_state.status_detail = label;
             g_state.status_since_ms = now_ms;
-            history.PopLastIf(wqn::ChatMessageKind::kToolStart);
             history.AppendToolResult(ev.tool_name, ev.tool_display,
                                      ev.tool_display, ev.tool_ok,
                                      ev.tool_elapsed_ms, now_ms);
@@ -361,10 +732,15 @@ void OnSseEvent(const wqn::WqnAiSseEvent& ev)
         case wqn::WqnAiSseEvent::Kind::kTurnDone:
             g_turn.assistant_terminal = true;
             FinalizeThinkingLocked(history, std::string(), now_ms);
-            FinalizeAssistantLocked(history, g_turn.assistant_text, now_ms);
+            FinalizeAssistantLocked(
+                history, ResolveSegmentTextLocked(std::string(), std::string()), now_ms);
             g_streaming_force_full_render = true;
             break;
         case wqn::WqnAiSseEvent::Kind::kError: {
+            FinalizeThinkingLocked(history, std::string(), now_ms);
+            FinalizeAssistantLocked(history, std::string(), now_ms);
+            g_state.interaction = {};
+            g_reply_pending = false;
             const std::string msg = ev.error_message.empty() ? ev.error_code : ev.error_message;
             g_state.status = wqn::AiSessionStatus::kError;
             g_state.pending_text.clear();
@@ -375,12 +751,18 @@ void OnSseEvent(const wqn::WqnAiSseEvent& ev)
             break;
         }
         case wqn::WqnAiSseEvent::Kind::kFinal: {
-            const std::string final_text = !ev.full_text.empty() ? ev.full_text
-                : (!g_turn.assistant_text.empty() ? g_turn.assistant_text : g_state.assistant_text);
-            g_turn.assistant_terminal = true;
             FinalizeThinkingLocked(history, std::string(), now_ms);
-            FinalizeAssistantLocked(history, final_text, now_ms);
-            g_state.assistant_text = final_text;
+            g_state.interaction = {};
+            g_reply_pending = false;
+            const std::string final_text = ResolveSegmentTextLocked(ev.full_text, ev.text, true);
+            if (final_text.empty()) {
+                // Nothing streamed or authoritative for the open run; keep the
+                // last known reply text instead of blanking the session.
+            } else {
+                g_turn.assistant_terminal = true;
+                FinalizeAssistantLocked(history, final_text, now_ms);
+                g_state.assistant_text = final_text;
+            }
             g_state.assistant_partial.clear();
             g_state.user_partial.clear();
             g_state.pending_text.clear();
@@ -389,14 +771,25 @@ void OnSseEvent(const wqn::WqnAiSseEvent& ev)
             if (!ev.conversation_id.empty()) g_conversation_id = ev.conversation_id;
             g_state.conversation_id = g_conversation_id;
             g_state.page = 0;
-            g_state.scroll_offset_lines = 0;
+            // The UI parks at the actual answer top using the rendered layout.
+            // Its epoch-checked owner preserves disabled/manual following.
             g_streaming_force_full_render = true;
             g_streaming_active = false;
             g_state.status_since_ms = now_ms;
             break;
         }
     }
-    MarkChanged();
+    // [ui-throttle] Streaming deltas land every ~15 ms; the EPD cannot render
+    // that fast and every changed-flag round-trip costs a full state copy on
+    // the UI task. Coalesce delta-only marks to 50 ms; terminal / stage /
+    // tool events always mark immediately so completion never lags. Runs
+    // under g_lock with one producer per turn, so the watermark is stable.
+    if (!is_streaming_delta || delta_watermark_open) {
+        if (is_streaming_delta) {
+            s_last_delta_mark_ms = now_ms;
+        }
+        MarkChanged();
+    }
     xSemaphoreGive(g_lock);
 }
 
@@ -407,8 +800,9 @@ void TrampolineSseEvent(const wqn::WqnAiSseEvent& ev, void* /*user*/)
 }
 
 // Request-id used by the SSE idempotency header. Same shape as the v1
-// `request_id` (16 hex chars) so server-side logs read consistently.
-std::string GenerateRequestId()
+// `request_id` (16 hex chars) so server-side logs read consistently. The
+// public wrapper lives below; the Agent voice pipe shares this generator.
+std::string GenerateAiRequestId()
 {
     static std::mt19937 rng{static_cast<unsigned>(esp_timer_get_time())};
     char buf[20];
@@ -426,15 +820,19 @@ void FinishPrepareTaskLocked(uint32_t generation)
     if (generation == g_prepare_generation) {
         g_prepare_active = false;
     }
-    if (g_prepare_task == xTaskGetCurrentTaskHandle() || generation == g_prepare_generation) {
-        g_prepare_task = nullptr;
+    if (g_worker_command == AiWorkerCommand::kPrepareRecording) {
+        g_worker_command = AiWorkerCommand::kNone;
     }
+    // Peak-stack evidence for the prepare chain. The worker reuses one stack
+    // for both phases and is never recreated, so this reads the merged-phase
+    // high-water mark, not just this turn's.
+    LogAiMemory("prepare-end");
     ReleaseAiSleepLeaseIfIdleLocked();
 }
 
 bool HasEffectiveSpeech(const wqn::AudioCaptureChunk& audio)
 {
-    return audio.duration_ms >= kMinAudioDurationMs && audio.samples.size() >= kMinAudioSamples &&
+    return audio.duration_ms >= kMinAudioDurationMs && audio.sample_count >= kMinAudioSamples &&
            audio.peak >= kMinAudioPeak &&
            audio.rms >= kMinAudioRms;
 }
@@ -468,136 +866,13 @@ std::string MessageForAiRequestFailure(const wqn::WqnAiChatResponse& response, e
     if (response.error_code == "disabled") {
         return "AI 服务未启用";
     }
+    if (response.error_code == "network_lost") {
+        return "网络已断开，请重试";
+    }
     if (!response.error_message.empty()) {
         return std::string("AI 请求失败: ") + response.error_message;
     }
     return std::string("AI 请求失败: ") + esp_err_to_name(result);
-}
-
-std::string BuildAiActionSummary(const std::vector<wqn::WqnAiAction>& actions)
-{
-    std::string summary;
-    for (const auto& action : actions) {
-        if (action.type == "todo_created") {
-            const std::string title = action.title.empty() ? "Todo" : action.title;
-            if (!summary.empty()) {
-                summary += "\n";
-            }
-            summary += "已添加 Todo：" + title;
-            continue;
-        }
-        if (action.type == "todo_status_updated" &&
-            (action.status == "pending" || action.status == "cancelled")) {
-            const std::string title = action.title.empty() ? "Todo" : action.title;
-            if (!summary.empty()) {
-                summary += "\n";
-            }
-            summary += action.status == "pending" ? "已恢复 Todo：" : "已取消 Todo：";
-            summary += title;
-            continue;
-        }
-        if (action.type == "todo_status_updated" && action.status == "completed") {
-            const std::string title = action.title.empty() ? "Todo" : action.title;
-            if (!summary.empty()) {
-                summary += "\n";
-            }
-            summary += "已完成 Todo：" + title;
-            continue;
-        }
-        if (action.type == "word_review_recorded") {
-            const std::string word = action.word.empty() ? action.title : action.word;
-            if (!summary.empty()) {
-                summary += "\n";
-            }
-            summary += "已记录单词：";
-            summary += word.empty() ? "Word" : word;
-            continue;
-        }
-        if (action.type == "word_added_to_mistakes") {
-            const std::string word = action.word.empty() ? action.title : action.word;
-            if (!summary.empty()) {
-                summary += "\n";
-            }
-            summary += "已加入错词本：";
-            summary += word.empty() ? "Word" : word;
-            continue;
-        }
-        if (action.type == "word_deck_created") {
-            const std::string title = action.title.empty() ? "Word Deck" : action.title;
-            if (!summary.empty()) {
-                summary += "\n";
-            }
-            summary += "已创建词库：" + title;
-            continue;
-        }
-        if (action.type == "word_added_to_deck") {
-            const std::string word = action.word.empty() ? action.title : action.word;
-            if (!summary.empty()) {
-                summary += "\n";
-            }
-            summary += "已加入词库：";
-            summary += word.empty() ? "Word" : word;
-            continue;
-        }
-        if (action.type != "notebook_note_created") {
-            continue;
-        }
-
-        std::string line = "已记录";
-        if (!action.title.empty()) {
-            line += "：";
-            line += action.title;
-        }
-        if (!summary.empty()) {
-            summary += "\n";
-        }
-        summary += line;
-    }
-    return summary;
-}
-
-std::string BuildStatusDetail(const wqn::WqnAiChatResponse& response)
-{
-    std::string detail;
-    if (!response.asr.text.empty()) {
-        detail = "识别完成";
-        if (response.asr.elapsed_ms > 0) {
-            detail += " ";
-            detail += std::to_string(response.asr.elapsed_ms);
-            detail += "ms";
-        }
-    }
-    if (response.latency_ms > 0) {
-        if (!detail.empty()) {
-            detail += " · ";
-        }
-        detail += "总耗时 ";
-        detail += std::to_string(response.latency_ms);
-        detail += "ms";
-    }
-    if (!response.status_trace.empty()) {
-        const auto& last = response.status_trace.back();
-        if (!last.stage.empty()) {
-            if (!detail.empty()) {
-                detail += " · ";
-            }
-            detail += last.stage;
-            if (!last.status.empty()) {
-                detail += ":";
-                detail += last.status;
-            }
-        }
-    }
-    return detail;
-}
-
-void SaveTodaySessionLocked(const wqn::WqnAiChatResponse& /*response*/)
-{
-    // v2: PSRAM-only persistence per the plan. The session lives in wqn::AiHistory
-    // and is intentionally lost on reboot. We do NOT touch NVS from here; the
-    // historical SaveAiSessionForDay() call was the source of
-    // ESP_ERR_NVS_NOT_ENOUGH_SPACE on full NVS, so we skip it.
-    ESP_LOGD(kTag, "SaveTodaySessionLocked: no-op, history lives in PSRAM");
 }
 
 void LoadTodaySessionLocked()
@@ -619,237 +894,180 @@ void LoadTodaySessionLocked()
              wqn::GetAiHistory(wqn::AiHistoryChannel::kStdPro).size());
 }
 
-void SubmitTask(void*)
+// ASR is deliberately separate from execution. No transcript reaches chat
+// history until ConfirmAiPrompt accepts a later, independent button gesture.
+void OnStdTranscribeEvent(const wqn::WqnAiSseEvent& ev, void*)
 {
+    xSemaphoreTake(g_lock, portMAX_DELAY);
+    if (g_state.status == wqn::AiSessionStatus::kTranscribing) {
+        if (ev.kind == wqn::WqnAiSseEvent::Kind::kAsrDelta) {
+            g_state.user_partial += ev.delta;
+            if (g_state.user_partial.size() > 4096)
+                g_state.user_partial.resize(wqn::Utf8SafePrefixBytes(g_state.user_partial, 4096));
+            MarkChanged();
+        } else if (ev.kind == wqn::WqnAiSseEvent::Kind::kAsrComplete) {
+            g_state.user_partial = ev.text;
+            MarkChanged();
+        }
+    }
+    xSemaphoreGive(g_lock);
+}
+
+void TranscribeInput()
+{
+    const int64_t started_us = esp_timer_get_time();
+    LogAiMemory("transcribe-start", g_current_turn_req_id.c_str());
     wqn::AudioCaptureChunk audio;
     esp_err_t result = wqn::StopAudioCapture(&audio);
-
+    if (result == ESP_OK) {
+        wqn::DumpCapturedPcmForAnalysis(audio.samples, audio.sample_count,
+                                        wqn::kAudioCaptureSampleRate);
+        audio.duration_ms = std::min(audio.duration_ms, kMaxAudioDurationMs);
+    }
+    std::string transcript;
+    if (result == ESP_OK && !HasEffectiveSpeech(audio))
+        result = ESP_ERR_INVALID_SIZE;
+    if (result == ESP_OK) {
+        result = wqn::AgentVoiceTurnFinalize(audio.duration_ms, 120000, &transcript);
+        if (result == ESP_ERR_INVALID_STATE) {
+            wqn::WqnAiStreamRequest request;
+            result = wqn::LoadAccessTokenFromStorageService(&request.token);
+            if (result == ESP_OK) {
+                request.transcribe_only = true;
+                request.pcm_data = audio.samples;
+                request.pcm_sample_count = audio.sample_count;
+                request.duration_ms = audio.duration_ms;
+                request.request_id = g_current_turn_req_id;
+                request.timeout_ms = 120000;
+                request.callback = &OnStdTranscribeEvent;
+                request.cancelled = &wqn::AgentVoiceCancelRequested;
+                wqn::WqnAiChatResponse response;
+                result = wqn::UploadAiAudioChatStream(request, &response);
+                // Stream completion alone is not ASR success: an error frame
+                // can close an otherwise valid SSE/HTTP exchange.
+                if (result == ESP_OK && !response.error_code.empty()) result = ESP_FAIL;
+                transcript = response.transcript;
+            }
+        }
+    } else
+        wqn::AgentVoiceTurnAbort();
+    wqn::ReleaseAudioCapturePower();
+    LogAiTransport("transcribe_return", g_current_turn_req_id.c_str(), g_current_turn_gen,
+                   g_turn_ws_capable ? "ws" : "http", "asr_only", result,
+                   (esp_timer_get_time() - started_us) / 1000);
     xSemaphoreTake(g_lock, portMAX_DELAY);
-    if (result != ESP_OK) {
-        wqn::ReleaseAudioCapturePower();
-        SetErrorLocked("录音停止失败");
-        FinishSubmitTaskLocked();
-        xSemaphoreGive(g_lock);
-        vTaskDelete(nullptr);
-        return;
+    g_turn_ws_capable = false;
+    if (wqn::AgentVoiceCancelRequested()) {
+        wqn::AgentVoiceClearCancel();
+        g_state.status = wqn::AiSessionStatus::kIdle;
+        g_state.pending_input.clear();
+    } else if (result == ESP_OK && !transcript.empty() && transcript.size() <= 4096) {
+        g_state.pending_input = transcript;
+        g_state.input_armed_at_ms = esp_timer_get_time() / 1000;
+        g_state.status = wqn::AiSessionStatus::kAwaitingConfirmation;
+        g_state.toast_visible = false;
+    } else {
+        const char* failure = "转写失败，请重新输入";
+        if (result == ESP_ERR_INVALID_SIZE) {
+            failure = "录音过短或未检测到语音";
+        } else if (transcript.size() > 4096) {
+            failure = "输入过长，请缩短后重说";
+        } else if (!wqn::services::IsConnectivityOnline()) {
+            failure = "网络已断开，请重试";
+        }
+        SetErrorLocked(failure);
     }
-
-    ESP_LOGI(kTag,
-             "audio captured: duration_ms=%d mono_samples=%u peak=%d rms=%d",
-             audio.duration_ms,
-             static_cast<unsigned>(audio.samples.size()),
-             static_cast<int>(audio.peak),
-             audio.rms);
-
-    if (audio.duration_ms < kMinAudioDurationMs || audio.samples.size() < kMinAudioSamples) {
-        wqn::ReleaseAudioCapturePower();
-        SetErrorLocked("录音太短");
-        FinishSubmitTaskLocked();
-        xSemaphoreGive(g_lock);
-        vTaskDelete(nullptr);
-        return;
-    }
-
-    if (!HasEffectiveSpeech(audio)) {
-        wqn::ReleaseAudioCapturePower();
-        SetErrorLocked("未检测到有效语音");
-        FinishSubmitTaskLocked();
-        xSemaphoreGive(g_lock);
-        vTaskDelete(nullptr);
-        return;
-    }
-
-    if (audio.duration_ms > kMaxAudioDurationMs) {
-        audio.duration_ms = kMaxAudioDurationMs;
-    }
-    SetStateLocked(wqn::AiSessionStatus::kWaitingReply, "正在上传语音...", "", "");
-    g_state.toast_label = "● 上传…";
-    g_state.toast_visible = true;
-    g_state.toast_since_ms = esp_timer_get_time() / 1000;
-    g_state.toast_recording_ms = 0;
+    g_state.user_partial.clear();
+    g_state.toast_visible = false;
+    ESP_LOGI(kTag, "STD transcription settled: status=%d pending_bytes=%u result=%s cancelled=%d",
+             static_cast<int>(g_state.status), static_cast<unsigned>(g_state.pending_input.size()),
+             esp_err_to_name(result), g_state.status == wqn::AiSessionStatus::kIdle ? 1 : 0);
     MarkChanged();
-    const std::string tier_str = g_state.tier == wqn::AiTier::kPro ? "pro" : "std";
-    const wqn::ThinkingLevel thinking_level = g_state.thinking_level;
-    const std::string conversation_id = g_conversation_id;
+    FinishSubmitTaskLocked();
+    xSemaphoreGive(g_lock);
+}
+
+void PumpInteractionReply(void* context)
+{
+    const auto* token = static_cast<const std::string*>(context);
+    std::string id, answer;
+    xSemaphoreTake(g_lock, portMAX_DELAY);
+    if (g_reply_pending) {
+        id = g_state.interaction.id;
+        answer = g_state.interaction.reply_value;
+        g_reply_pending = false;
+    }
+    xSemaphoreGive(g_lock);
+    if (id.empty())
+        return;
+    std::string error;
+    const esp_err_t result = wqn::PostAiInteractionReply(*token, id, answer, &error);
+    xSemaphoreTake(g_lock, portMAX_DELAY);
+    if (g_state.interaction.id == id) {
+        if (result == ESP_OK) {
+            g_state.interaction = {};
+            g_state.status = wqn::AiSessionStatus::kStreaming;
+        } else {
+            g_state.interaction.sending = false;
+            g_state.interaction.error = error.empty() ? "回答发送失败，请重试原选项" : error;
+        }
+        MarkChanged();
+    }
+    xSemaphoreGive(g_lock);
+}
+
+void SubmitPrompt()
+{
+    wqn::WqnAiStreamRequest request;
+    xSemaphoreTake(g_lock, portMAX_DELAY);
+    request.confirmed_text = g_state.user_text;
+    g_current_turn_req_id = g_prompt_request_id;
+    g_current_turn_gen = 0;
+    request.conversation_id = g_conversation_id;
+    request.request_id = g_prompt_request_id;
+    request.enable_thinking = g_state.thinking_level != wqn::ThinkingLevel::kOff;
+    request.reasoning_effort = g_state.thinking_level == wqn::ThinkingLevel::kHigh  ? "high"
+                               : g_state.thinking_level == wqn::ThinkingLevel::kMed ? "medium"
+                                                                                    : "low";
     g_streaming_active = true;
     g_streaming_force_full_render = false;
     ResetTurnAssemblyLocked();
-    g_pending_tool_label.clear();
-    g_tool_clear_at_ms = 0;
-    g_state.assistant_partial.clear();
-    g_state.user_partial.clear();
-    g_state.function_call_summaries.clear();
-    g_state.status_detail.clear();
+    g_turn.user_committed = wqn::GetAiHistory(wqn::AiHistoryChannel::kStdPro)
+                                .AppendUser(request.confirmed_text, esp_timer_get_time() / 1000) !=
+                            wqn::kInvalidChatMessageId;
+    request.callback = &TrampolineSseEvent;
+    request.pump = &PumpInteractionReply;
+    request.pump_ctx = &request.token;
+    request.cancelled = [] { return g_prompt_cancel_requested.load(std::memory_order_acquire); };
     xSemaphoreGive(g_lock);
-
-    std::string token;
-    result = wqn::LoadAccessToken(&token);
-    if (result != ESP_OK || !wqn::IsValidAccessToken(token)) {
-        wqn::ReleaseAudioCapturePower();
-        xSemaphoreTake(g_lock, portMAX_DELAY);
-        g_streaming_active = false;
-        SetErrorLocked("设备未配对");
-        FinishSubmitTaskLocked();
-        xSemaphoreGive(g_lock);
-        vTaskDelete(nullptr);
-        return;
+    esp_err_t result = wqn::LoadAccessTokenFromStorageService(&request.token);
+    if (result == ESP_OK) {
+        const auto ticket = g_ai_connectivity_demand.ticket();
+        result = wqn::services::ConnectivityWaitResultToEspErr(
+            wqn::services::WaitForConnectivity(ticket, kWifiReadyWait));
     }
-
-    esp_err_t submit_result = ESP_OK;
     wqn::WqnAiChatResponse response;
-    bool used_streaming = false;
-
-#if CONFIG_WQN_AI_STREAMING_ENABLE
-    // v2 SSE path
-    wqn::WqnAiStreamRequest req;
-    req.token = token;
-    req.pcm = audio.samples;             // vector<int16_t> copy; small relative to 80KB cap
-    req.duration_ms = audio.duration_ms;
-    req.tier = tier_str;
-    req.conversation_id = conversation_id;
-    // Thinking params from the snapshot (tier + thinking_level captured under
-    // lock above). The cloud maps the bounded level to provider parameters.
-    {
-        const char* effort = "medium";
-        switch (thinking_level) {
-            case wqn::ThinkingLevel::kOff: effort = "low"; break;  // StepFun has no off; low is closest
-            case wqn::ThinkingLevel::kLow: effort = "low"; break;
-            case wqn::ThinkingLevel::kMed: effort = "medium"; break;
-            case wqn::ThinkingLevel::kHigh: effort = "high"; break;
-            default: break;
-        }
-        req.reasoning_effort = effort;
-        req.enable_thinking = (thinking_level != wqn::ThinkingLevel::kOff);
-    }
-    req.request_id = GenerateRequestId(); // helper below
-    req.callback = &TrampolineSseEvent;
-    req.user_ctx = nullptr;
-    submit_result = wqn::UploadAiAudioChatStream(req, &response);
-    used_streaming = true;
-#else
-    // v1 fallback path (kept behind CONFIG_WQN_AI_V1_FALLBACK for debug compare).
-    submit_result = wqn::UploadAiAudioChat(
-        token,
-        reinterpret_cast<const uint8_t*>(audio.samples.data()),
-        audio.samples.size() * sizeof(int16_t),
-        audio.duration_ms,
-        conversation_id,
-        tier_str,
-        &response);
-#endif
-
-    wqn::ReleaseAudioCapturePower();
-
+    if (result == ESP_OK)
+        result = wqn::UploadAiAudioChatStream(request, &response);
     xSemaphoreTake(g_lock, portMAX_DELAY);
     g_streaming_active = false;
-
-    if (used_streaming) {
-        // The SSE consumer has already pushed everything into g_state.
-        if (submit_result != ESP_OK || g_state.status == wqn::AiSessionStatus::kError) {
-            if (g_state.status != wqn::AiSessionStatus::kError) {
-                const std::string msg = response.error_message.empty()
-                    ? response.error_code
-                    : response.error_message;
-                SetErrorLocked(msg.empty() ? "AI 请求失败" : ("AI 请求失败: " + msg));
-            }
-        } else if (g_state.status != wqn::AiSessionStatus::kReplyReady) {
-            // Stream finished cleanly but never delivered a `final` event: surface a
-            // soft error so the user sees something other than a frozen spinner.
-            SetErrorLocked(response.error_message.empty() ? "服务器未返回完成事件" : response.error_message);
-        } else {
-            // Persist today's session for cache.
-            if (!response.conversation_id.empty()) {
-                g_conversation_id = response.conversation_id;
-                g_state.conversation_id = g_conversation_id;
-            }
-            // Build a synthetic legacy response so the persistence path is shared
-            // with the v1 flow (SaveTodaySessionLocked expects that shape).
-            if (!response.transcript.empty()) g_state.user_text = response.transcript;
-            if (!response.reply_text.empty()) g_state.assistant_text = response.reply_text;
-            response.transcript = g_state.user_text;
-            response.reply_text = g_state.assistant_text;
-            response.latency_ms = response.latency_ms;
-            response.conversation_id = g_conversation_id;
-            SaveTodaySessionLocked(response);
-        }
-    } else {
-        // v1 one-shot: replicate the legacy behaviour verbatim.
-        if (submit_result == ESP_OK) {
-            g_conversation_id = response.conversation_id;
-            g_state.status = wqn::AiSessionStatus::kReplyReady;
-            g_state.pending_text.clear();
-            g_state.toast_visible = false;
-            if (!response.transcript.empty()) {
-                g_state.user_text = response.transcript;
-            } else if (g_state.user_text.empty()) {
-                g_state.user_text = "未返回转写";
-            }
-            if (!response.reply_text.empty()) {
-                g_state.assistant_text = response.reply_text;
-            } else {
-                g_state.assistant_text = "模型未返回文本回复";
-            }
-            g_state.status_detail = BuildStatusDetail(response);
-            g_state.function_call_summaries.clear();
-            for (const auto& call : response.function_calls) {
-                if (!call.display.empty()) {
-                    g_state.function_call_summaries.push_back(call.display);
-                }
-            }
-            const std::string action_summary = BuildAiActionSummary(response.actions);
-            if (!action_summary.empty()) {
-                if (g_state.function_call_summaries.empty()) {
-                    g_state.function_call_summaries.push_back(action_summary);
-                }
-                if (!g_state.assistant_text.empty()) {
-                    g_state.assistant_text += "\n";
-                }
-                g_state.assistant_text += action_summary;
-            }
-            g_state.page = 0;
-            g_state.conversation_id = g_conversation_id;
-            g_state.status_since_ms = esp_timer_get_time() / 1000;
-
-            // Append User Question to History
-            if (!g_state.user_text.empty()) {
-                wqn::GetAiHistory(wqn::AiHistoryChannel::kStdPro)
-                    .AppendUser(g_state.user_text, g_state.status_since_ms);
-            }
-
-            // Append Tool/Action summaries if present
-            for (const auto& summary : g_state.function_call_summaries) {
-                wqn::GetAiHistory(wqn::AiHistoryChannel::kStdPro)
-                    .AppendToolResult("action", summary, "done", true, 0,
-                                      g_state.status_since_ms);
-            }
-
-            // Append Assistant Reply to History
-            if (!g_state.assistant_text.empty()) {
-                wqn::GetAiHistory(wqn::AiHistoryChannel::kStdPro)
-                    .AppendAssistant(g_state.assistant_text, g_state.status_since_ms);
-            }
-
-            SaveTodaySessionLocked(response);
-            MarkChanged();
-            ESP_LOGI(kTag,
-                     "AI response ready: latency_ms=%d transcript_bytes=%u reply_bytes=%u actions=%u",
-                     response.latency_ms,
-                     static_cast<unsigned>(response.transcript.size()),
-                     static_cast<unsigned>(response.reply_text.size()),
-                     static_cast<unsigned>(response.actions.size()));
-        } else {
-            SetErrorLocked(MessageForAiRequestFailure(response, submit_result));
-        }
+    if (g_prompt_cancel_requested.load(std::memory_order_acquire) && result != ESP_OK) {
+        g_state.status = wqn::AiSessionStatus::kIdle;
+        g_state.toast_visible = false;
+    } else if (result != ESP_OK || g_state.status != wqn::AiSessionStatus::kReplyReady) {
+        if (g_state.status != wqn::AiSessionStatus::kError)
+            SetErrorLocked(MessageForAiRequestFailure(response, result));
     }
-
+    g_state.interaction = {};
+    g_reply_pending = false;
+    MarkChanged();
     FinishSubmitTaskLocked();
     xSemaphoreGive(g_lock);
-    vTaskDelete(nullptr);
 }
 
-void PrepareRecordingTask(void* parameter)
+void PrepareRecordingSession(uint32_t generation)
 {
-    const uint32_t generation = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(parameter));
+    const int64_t prepare_started_us = esp_timer_get_time();
     std::string token;
     enum class PrepareFailure {
         kNone,
@@ -858,8 +1076,10 @@ void PrepareRecordingTask(void* parameter)
         kWifi,
     };
     PrepareFailure failure = PrepareFailure::kNone;
+    wqn::services::ConnectivityWaitResult wifi_result =
+        wqn::services::ConnectivityWaitResult::kCancelled;
 
-    esp_err_t result = wqn::LoadAccessToken(&token);
+    esp_err_t result = wqn::LoadAccessTokenFromStorageService(&token);
     if (result != ESP_OK || token.empty()) {
         failure = PrepareFailure::kNoToken;
         result = ESP_ERR_INVALID_STATE;
@@ -867,23 +1087,43 @@ void PrepareRecordingTask(void* parameter)
         failure = PrepareFailure::kInvalidToken;
         result = ESP_ERR_INVALID_STATE;
     } else {
-        result = wqn::services::StartConnectivity();
-        if (result == ESP_OK && !wqn::services::IsConnectivityOnline()) {
-            result = wqn::services::WaitForConnectivity(kWifiReadyWait);
+        wqn::services::ConnectivityDemand connectivity_demand =
+            wqn::services::AcquireConnectivityDemand(
+                wqn::services::ConnectivityDemandReason::kAiInteractive,
+                "ai-session",
+                __FILE__,
+                __LINE__);
+        wqn::services::ConnectivityDemandTicket ticket;
+        xSemaphoreTake(g_lock, portMAX_DELAY);
+        if (connectivity_demand && IsCurrentPrepareTaskLocked(generation) &&
+            g_recording_requested) {
+            g_ai_connectivity_demand = std::move(connectivity_demand);
+            ticket = g_ai_connectivity_demand.ticket();
         }
+        xSemaphoreGive(g_lock);
+        wifi_result = wqn::services::WaitForConnectivity(ticket, kWifiReadyWait);
+        result = wqn::services::ConnectivityWaitResultToEspErr(wifi_result);
         if (result != ESP_OK) {
             failure = PrepareFailure::kWifi;
         }
     }
 
     bool should_start_capture = false;
+    std::string req_id;
+
     if (result == ESP_OK) {
         xSemaphoreTake(g_lock, portMAX_DELAY);
         should_start_capture = g_recording_requested && IsCurrentPrepareTaskLocked(generation) &&
-                               g_state.status == wqn::AiSessionStatus::kPreparingCapture && g_submit_task == nullptr;
+                               g_state.status == wqn::AiSessionStatus::kPreparingCapture && !SubmitDispatchedLocked();
         if (should_start_capture) {
             g_state.pending_text = "正在启动录音...";
             g_state.status_since_ms = esp_timer_get_time() / 1000;
+            // [capture-first] Identity commits here; the WS capability flag is
+            // published only after StartTurn so no other stage can act on a
+            // turn that does not exist yet. I2S DMA must be placed before the
+            // TLS handshake claims its share of the pool.
+            req_id = GenerateAiRequestId();
+            g_current_turn_req_id = req_id;
             MarkChanged();
         }
         xSemaphoreGive(g_lock);
@@ -901,27 +1141,74 @@ void PrepareRecordingTask(void* parameter)
                 SetErrorLocked("设备未配对，请先在 Web 端创建配对");
                 ESP_LOGW(kTag, "AI recording blocked: no valid token");
             } else {
-                SetErrorLocked("WiFi 未连接或未配置");
-                ESP_LOGW(kTag, "AI recording blocked: WiFi unavailable: %s", esp_err_to_name(result));
+                switch (wifi_result) {
+                    case wqn::services::ConnectivityWaitResult::kNeedsProvisioning:
+                        SetErrorLocked("未配置 WiFi，请先在设置中配网");
+                        break;
+                    case wqn::services::ConnectivityWaitResult::kAuthFailed:
+                        SetErrorLocked("WiFi 密码错误，请重新配网");
+                        break;
+                    case wqn::services::ConnectivityWaitResult::kTimedOut:
+                        SetErrorLocked("WiFi 连接超时，请稍后重试");
+                        break;
+                    case wqn::services::ConnectivityWaitResult::kCancelled:
+                        SetCancelledBeforeRecordingLocked();
+                        break;
+                    default:
+                        SetErrorLocked("WiFi 暂时不可用，请稍后重试");
+                        break;
+                }
+                ESP_LOGW(
+                    kTag,
+                    "AI recording blocked: WiFi result=%s error=%s",
+                    wqn::services::ConnectivityWaitResultName(wifi_result),
+                    esp_err_to_name(result));
             }
         } else if (current && !g_recording_requested && g_state.status == wqn::AiSessionStatus::kPreparingCapture) {
             SetCancelledBeforeRecordingLocked();
         }
         if (current) {
             g_recording_requested = false;
+            g_turn_ws_capable = false;
         }
         FinishPrepareTaskLocked(generation);
         xSemaphoreGive(g_lock);
-        vTaskDelete(nullptr);
         return;
     }
 
+    // [capture-first] WiFi association is already complete, but bring up I2S
+    // before the memory-heavy WS/TLS handshake. The RX channel needs ~3.5 KiB
+    // of contiguous DMA memory while TLS transiently holds ~17 KiB
+    // (device-measured: post-connect dma_largest pinned at 736 B). PCM captured
+    // before voice.turn.start commits is dropped by PushPcm's turn-state gate.
+    LogAiMemory("before-capture-start", req_id.c_str());
+    const int64_t capture_started_us = esp_timer_get_time();
     result = wqn::StartAudioCapture();
+    LogAiTransport("capture_start", req_id.c_str(), generation, "none",
+                   "capture_first", result, (esp_timer_get_time() - capture_started_us) / 1000);
+    LogAiMemory("after-capture-start", req_id.c_str());
+
+    bool ws_ready = false;
+    const char* selection_reason = "capture_failed";
+    if (result == ESP_OK) {
+        xSemaphoreTake(g_lock, portMAX_DELAY);
+        const bool proceed = g_recording_requested && IsCurrentPrepareTaskLocked(generation);
+        xSemaphoreGive(g_lock);
+        if (proceed) {
+            wqn::AgentVoiceRegisterDeltaCallback(&OnStdTranscribeEvent, nullptr);
+            const esp_err_t start = wqn::AgentVoiceTurnStart(token, req_id, &g_current_turn_gen);
+            ws_ready = start == ESP_OK;
+            selection_reason = ws_ready ? "asr_ws_ready" : "asr_http_fallback";
+            xSemaphoreTake(g_lock, portMAX_DELAY);
+            g_turn_ws_capable = ws_ready;
+            xSemaphoreGive(g_lock);
+        }
+    }
 
     bool stop_started_capture = false;
     xSemaphoreTake(g_lock, portMAX_DELAY);
     const bool still_requested = g_recording_requested && IsCurrentPrepareTaskLocked(generation) &&
-                                 g_state.status == wqn::AiSessionStatus::kPreparingCapture && g_submit_task == nullptr;
+                                 g_state.status == wqn::AiSessionStatus::kPreparingCapture && !SubmitDispatchedLocked();
     if (result == ESP_OK && still_requested) {
         g_recording_requested = false;
         g_state.status = wqn::AiSessionStatus::kListening;
@@ -933,38 +1220,95 @@ void PrepareRecordingTask(void* parameter)
         g_state.conversation_id = g_conversation_id;
         g_state.page = 0;
         g_state.scroll_offset_lines = 0;
-        g_state.toast_label = "● 录音中 00:00";
+        // [follow] Capture started: arm the viewport follow for this turn.
+        ArmAiFollowLocked();
+        g_state.toast_label = "录音中 00:00";
         g_state.toast_visible = true;
         g_state.toast_since_ms = esp_timer_get_time() / 1000;
         g_state.toast_recording_ms = 0;
         g_state.status_since_ms = g_state.toast_since_ms;
         MarkChanged();
+        const bool effective_ws = g_turn_ws_capable;
         FinishPrepareTaskLocked(generation);
         xSemaphoreGive(g_lock);
-        ESP_LOGI(kTag, "AI recording started after WiFi ready; toast=录音中");
-        vTaskDelete(nullptr);
+        ESP_LOGI(kTag, "record_start: generation=%lu req_id=%s ws=%d connected_ws=%d; toast=录音中",
+                 static_cast<unsigned long>(generation), req_id.c_str(), effective_ws ? 1 : 0,
+                 ws_ready ? 1 : 0);
+        LogAiTransport("record_ready", req_id.c_str(), generation,
+                       effective_ws ? "ws" : "http", selection_reason, ESP_OK,
+                       (esp_timer_get_time() - prepare_started_us) / 1000);
         return;
     }
 
     const bool current = IsCurrentPrepareTaskLocked(generation);
     if (result != ESP_OK && still_requested) {
         SetErrorLocked(std::string("录音启动失败: ") + esp_err_to_name(result));
+        // [dev-diag] Mic bring-up failure detail (dev diagnostics §5).
+        wqn::RecordError("ai", "record start failed %s", esp_err_to_name(result));
     } else if (current && !still_requested && g_state.status == wqn::AiSessionStatus::kPreparingCapture) {
         SetCancelledBeforeRecordingLocked();
     }
     stop_started_capture = result == ESP_OK;
+    // The shared ASR pipe owns the committed identity and its active flag.
+    // Retire both when this preparation was cancelled after StartTurn.
+    g_turn_ws_capable = false;
     if (current) {
         g_recording_requested = false;
     }
     FinishPrepareTaskLocked(generation);
     xSemaphoreGive(g_lock);
 
+    if (ws_ready)
+        wqn::AgentVoiceTurnAbort();
     if (stop_started_capture) {
         wqn::AudioCaptureChunk discarded;
         wqn::StopAudioCapture(&discarded);
         wqn::ReleaseAudioCapturePower();
     }
-    vTaskDelete(nullptr);
+}
+
+void AiSessionWorkerTask(void*)
+{
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        xSemaphoreTake(g_lock, portMAX_DELAY);
+        const AiWorkerCommand command = g_worker_command;
+        const uint32_t generation = g_prepare_command_generation;
+        xSemaphoreGive(g_lock);
+        const wqn::runtime::MemoryDiagnosticScope memory_scope(
+            wqn::runtime::MemoryStage::kAiBegin, wqn::runtime::MemoryStage::kAiEnd);
+        switch (command) {
+            case AiWorkerCommand::kPrepareRecording:
+                PrepareRecordingSession(generation);
+                break;
+            case AiWorkerCommand::kSubmitSession:
+                TranscribeInput();
+                break;
+            case AiWorkerCommand::kSubmitPrompt:
+                SubmitPrompt();
+                break;
+            case AiWorkerCommand::kCancelCapture: {
+                wqn::AudioCaptureChunk discarded;
+                wqn::StopAudioCapture(&discarded);
+                wqn::AgentVoiceTurnAbort();
+                wqn::ReleaseAudioCapturePower();
+                xSemaphoreTake(g_lock, portMAX_DELAY);
+                FinishSubmitTaskLocked();
+                xSemaphoreGive(g_lock);
+                break;
+            }
+            case AiWorkerCommand::kNone:
+                // Woken with nothing to do: either a duplicate notification or
+                // a command that was cleared before this wake-up. Loud, because
+                // a genuinely lost dispatch is otherwise invisible.
+                ESP_LOGW(kTag, "AI worker woken with no command; command=%d",
+                         static_cast<int>(command));
+                break;
+        }
+        ESP_LOGI(kTag, "AI worker stack HWM: command=%d free_bytes=%u",
+                 static_cast<int>(command),
+                 static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+    }
 }
 
 }  // namespace
@@ -973,16 +1317,56 @@ namespace wqn {
 
 esp_err_t InitAiSession()
 {
+    SetAiAudioCaptureTapEnabled(true);
+    const esp_err_t capture_buffer_result = InitAudioCaptureBuffer();
+    if (capture_buffer_result != ESP_OK) {
+        // Keep the rest of the device bootable. StartAudioCapture retries and
+        // reports a precise memory error if the early reservation ever fails.
+        ESP_LOGW(kTag, "early AI capture buffer reservation failed: %s",
+                 esp_err_to_name(capture_buffer_result));
+    }
     if (g_lock == nullptr) {
         g_lock = xSemaphoreCreateMutex();
         if (g_lock == nullptr) {
             return ESP_ERR_NO_MEM;
         }
     }
+    if (g_ai_worker == nullptr) {
+        bool in_psram = false;
+        g_ai_worker_stack = AllocTaskStack(
+            kAiWorkerStackBytes, "wqn_ai_worker", &in_psram);
+        if (g_ai_worker_stack == nullptr) {
+            return ESP_ERR_NO_MEM;
+        }
+        g_ai_worker = xTaskCreateStatic(
+            AiSessionWorkerTask,
+            "wqn_ai_worker",
+            TaskStackWords(kAiWorkerStackBytes),
+            nullptr,
+            5,
+            g_ai_worker_stack,
+            &g_ai_worker_tcb);
+        if (g_ai_worker == nullptr) {
+            heap_caps_free(g_ai_worker_stack);
+            g_ai_worker_stack = nullptr;
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    ESP_LOGI(kTag, "ai-session build: %s %s", __DATE__, __TIME__);
     xSemaphoreTake(g_lock, portMAX_DELAY);
     LoadTodaySessionLocked();
     xSemaphoreGive(g_lock);
     return ESP_OK;
+}
+
+void SetAiAudioCaptureTapEnabled(bool enabled)
+{
+    wqn::SetAudioCaptureTap(enabled ? &AudioCaptureTapHandler : nullptr, nullptr);
+}
+
+std::string GenerateRequestId()
+{
+    return GenerateAiRequestId();
 }
 
 esp_err_t StartAiRecordingSession()
@@ -991,8 +1375,18 @@ esp_err_t StartAiRecordingSession()
 
     xSemaphoreTake(g_lock, portMAX_DELAY);
     if (g_state.status == AiSessionStatus::kPreparingCapture ||
-        g_state.status == AiSessionStatus::kListening || g_state.status == AiSessionStatus::kWaitingReply ||
-        g_submit_task != nullptr || g_prepare_task != nullptr || g_prepare_active) {
+        g_state.status == AiSessionStatus::kListening ||
+        g_state.status == AiSessionStatus::kWaitingReply ||
+        g_state.status == AiSessionStatus::kTranscribing ||
+        g_state.status == AiSessionStatus::kAwaitingDecision ||
+        g_state.status == AiSessionStatus::kAwaitingConfirmation || g_prepare_active ||
+        g_worker_command != AiWorkerCommand::kNone) {
+        ReportStuckWorkerIfAnyLocked("start");
+        ESP_LOGW(kTag,
+                 "record start rejected: status=%d prepare_active=%d command=%d age_ms=%lu",
+                 static_cast<int>(g_state.status), g_prepare_active ? 1 : 0,
+                 static_cast<int>(g_worker_command),
+                 static_cast<unsigned long>(WorkerCommandAgeMsLocked()));
         xSemaphoreGive(g_lock);
         return ESP_ERR_INVALID_STATE;
     }
@@ -1006,6 +1400,9 @@ esp_err_t StartAiRecordingSession()
     g_ai_sleep_lease = std::move(sleep_lease);
     g_state.status = AiSessionStatus::kPreparingCapture;
     g_state.user_text.clear();
+    g_state.pending_input.clear();
+    g_state.interaction = {};
+    wqn::AgentVoiceClearCancel();
     g_state.assistant_text.clear();
     g_state.pending_text = "正在连接 WiFi...";
     g_state.status_detail.clear();
@@ -1013,33 +1410,23 @@ esp_err_t StartAiRecordingSession()
     g_state.conversation_id = g_conversation_id;
     g_state.page = 0;
     g_state.scroll_offset_lines = 0;
+    // [follow] A fresh recording request starts a turn: arm the follow here as
+    // well as at the kListening transition, so a capture that fails to start
+    // still leaves the viewport watching for the reply.
+    ArmAiFollowLocked();
     g_state.status_since_ms = esp_timer_get_time() / 1000;
     g_prepare_active = true;
     g_recording_requested = true;
     const uint32_t prepare_generation = ++g_prepare_generation;
-    g_prepare_task = nullptr;
+    g_prepare_command_generation = prepare_generation;
+    g_worker_command = AiWorkerCommand::kPrepareRecording;
+    g_worker_command_since_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
     MarkChanged();
     xSemaphoreGive(g_lock);
-
-    TaskHandle_t task = nullptr;
-    const BaseType_t created = xTaskCreate(PrepareRecordingTask,
-                                           "wqn_ai_prepare",
-                                           6144,
-                                           reinterpret_cast<void*>(static_cast<uintptr_t>(prepare_generation)),
-                                           5,
-                                           &task);
-    xSemaphoreTake(g_lock, portMAX_DELAY);
-    if (created != pdPASS) {
-        g_recording_requested = false;
-        FinishPrepareTaskLocked(prepare_generation);
-        SetErrorLocked("AI 任务创建失败");
-        xSemaphoreGive(g_lock);
-        return ESP_ERR_NO_MEM;
-    }
-    if (IsCurrentPrepareTaskLocked(prepare_generation)) {
-        g_prepare_task = task;
-    }
-    xSemaphoreGive(g_lock);
+    // InitAiSession() only returns ESP_OK with a live worker, so g_ai_worker
+    // is non-null here. Do not add a null check after this point: the state
+    // above is already published and bailing out would wedge the session.
+    xTaskNotifyGive(g_ai_worker);
     return ESP_OK;
 }
 
@@ -1047,7 +1434,8 @@ esp_err_t StopAiRecordingAndSubmit()
 {
     ESP_RETURN_ON_ERROR(InitAiSession(), kTag, "init AI session");
     xSemaphoreTake(g_lock, portMAX_DELAY);
-    if (g_submit_task != nullptr) {
+    if (SubmitDispatchedLocked()) {
+        // A submission is already in flight; the stop that dispatched it wins.
         xSemaphoreGive(g_lock);
         return ESP_OK;
     }
@@ -1055,6 +1443,9 @@ esp_err_t StopAiRecordingAndSubmit()
         g_recording_requested = false;
         ++g_prepare_generation;
         g_prepare_active = false;
+        // Cancels the typed WiFi wait within its 200 ms wake bound without
+        // touching the shared worker task from the UI task.
+        g_ai_connectivity_demand.Reset();
         SetCancelledBeforeRecordingLocked();
         xSemaphoreGive(g_lock);
         return ESP_OK;
@@ -1072,19 +1463,153 @@ esp_err_t StopAiRecordingAndSubmit()
         xSemaphoreGive(g_lock);
         return ESP_ERR_INVALID_STATE;
     }
-    SetStateLocked(AiSessionStatus::kWaitingReply, "正在停止录音...", "", "");
+    if (g_worker_command != AiWorkerCommand::kNone || g_ai_worker == nullptr) {
+        ReportStuckWorkerIfAnyLocked("stop");
+        ESP_LOGW(kTag,
+                 "record stop rejected: command=%d age_ms=%lu worker=%p",
+                 static_cast<int>(g_worker_command),
+                 static_cast<unsigned long>(WorkerCommandAgeMsLocked()),
+                 static_cast<void*>(g_ai_worker));
+        xSemaphoreGive(g_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    SetStateLocked(AiSessionStatus::kTranscribing, "正在识别...", "", "");
+    g_state.toast_visible = false;
+    g_worker_command = AiWorkerCommand::kSubmitSession;
+    g_worker_command_since_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
     xSemaphoreGive(g_lock);
 
-    const BaseType_t created = xTaskCreate(SubmitTask, "wqn_ai_submit", 12288, nullptr, 5, &g_submit_task);
-    if (created != pdPASS) {
-        AudioCaptureChunk discarded;
-        StopAudioCapture(&discarded);
-        ReleaseAudioCapturePower();
-        xSemaphoreTake(g_lock, portMAX_DELAY);
-        SetErrorLocked("AI 任务创建失败");
+    LogAiMemory("before-submit-dispatch");
+    xTaskNotifyGive(g_ai_worker);
+    return ESP_OK;
+}
+
+esp_err_t ConfirmAiPrompt(int64_t confirmed_at_ms)
+{
+    if (g_lock == nullptr)
+        return ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(g_lock, portMAX_DELAY);
+    if (g_state.status != AiSessionStatus::kAwaitingConfirmation || g_state.pending_input.empty() ||
+        confirmed_at_ms < g_state.input_armed_at_ms || g_worker_command != AiWorkerCommand::kNone) {
         xSemaphoreGive(g_lock);
-        return ESP_ERR_NO_MEM;
+        return ESP_ERR_INVALID_STATE;
     }
+    auto lease = runtime::SleepLease::TryAcquire(runtime::SleepBlocker::kAiSession, "ai-prompt",
+                                                 __FILE__, __LINE__);
+    if (!lease) {
+        xSemaphoreGive(g_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    g_ai_sleep_lease = std::move(lease);
+    g_ai_connectivity_demand = services::AcquireConnectivityDemand(
+        services::ConnectivityDemandReason::kAiInteractive, "ai-prompt", __FILE__, __LINE__);
+    g_state.user_text = std::move(g_state.pending_input);
+    g_state.pending_input.clear();
+    g_state.input_armed_at_ms = 0;
+    g_state.status = AiSessionStatus::kWaitingReply;
+    g_state.toast_visible = true;
+    g_state.toast_label = "发送中";
+    g_state.scroll_offset_lines = 0;
+    ArmAiFollowLocked();
+    g_prompt_request_id = GenerateAiRequestId();
+    g_prompt_cancel_requested.store(false, std::memory_order_release);
+    g_worker_command = AiWorkerCommand::kSubmitPrompt;
+    g_worker_command_since_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+    MarkChanged();
+    xSemaphoreGive(g_lock);
+    xTaskNotifyGive(g_ai_worker);
+    return ESP_OK;
+}
+
+void CancelAiPrompt()
+{
+    if (g_lock == nullptr)
+        return;
+    xSemaphoreTake(g_lock, portMAX_DELAY);
+    if (g_state.status == AiSessionStatus::kAwaitingConfirmation) {
+        g_state.pending_input.clear();
+        g_state.input_armed_at_ms = 0;
+        g_state.status = AiSessionStatus::kIdle;
+        g_state.toast_visible = false;
+        g_state.follow_active = false;
+        MarkChanged();
+    } else if (g_state.status == AiSessionStatus::kWaitingReply ||
+               g_state.status == AiSessionStatus::kStreaming) {
+        // [std-cancel] The downlink is a single HTTP SSE request, so the only
+        // way to end it early is the cancel flag the read loop polls every
+        // 500 ms. Setting it here (rather than tearing the client down from the
+        // UI task) keeps the worker the sole owner of the client and cleanup.
+        if (!g_prompt_cancel_requested.load(std::memory_order_acquire)) {
+            g_prompt_cancel_requested.store(true, std::memory_order_release);
+            g_state.pending_text = "正在停止...";
+            MarkChanged();
+        }
+    }
+    xSemaphoreGive(g_lock);
+}
+
+void CancelAiVoiceInput()
+{
+    if (g_lock == nullptr)
+        return;
+    bool wake = false;
+    xSemaphoreTake(g_lock, portMAX_DELAY);
+    if (g_state.status == AiSessionStatus::kPreparingCapture && g_prepare_active) {
+        g_recording_requested = false;
+        ++g_prepare_generation;
+        g_prepare_active = false;
+        g_ai_connectivity_demand.Reset();
+        SetCancelledBeforeRecordingLocked();
+    } else if (g_state.status == AiSessionStatus::kListening &&
+               g_worker_command == AiWorkerCommand::kNone) {
+        g_worker_command = AiWorkerCommand::kCancelCapture;
+        wake = true;
+        g_state.status = AiSessionStatus::kIdle;
+        g_state.toast_visible = false;
+        g_state.user_partial.clear();
+        MarkChanged();
+    } else if (g_state.status == AiSessionStatus::kTranscribing) {
+        wqn::AgentVoiceRequestCancel();
+        // The worker retains capture ownership until finalize/fallback finishes.
+        g_state.pending_text = "正在取消";
+        MarkChanged();
+    }
+    xSemaphoreGive(g_lock);
+    if (wake)
+        xTaskNotifyGive(g_ai_worker);
+}
+
+void LeaveStdAiTier()
+{
+    CancelAiPrompt();
+    CancelAiVoiceInput();
+    g_prompt_cancel_requested.store(true, std::memory_order_release);
+}
+
+esp_err_t ReplyAiInteraction(int index)
+{
+    if (g_lock == nullptr)
+        return ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(g_lock, portMAX_DELAY);
+    auto& ask = g_state.interaction;
+    if (ask.id.empty() || ask.sending || index < 0 ||
+        index > static_cast<int>(ask.options.size()) ||
+        (index == static_cast<int>(ask.options.size()) && !ask.allow_custom)) {
+        xSemaphoreGive(g_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    const std::string answer =
+        index == static_cast<int>(ask.options.size()) ? "__custom__" : ask.options[index].value;
+    if (!ask.reply_value.empty() && ask.reply_value != answer) {
+        xSemaphoreGive(g_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    ask.reply_value = answer;
+    ask.sending = true;
+    ask.error.clear();
+    g_reply_pending = true;
+    MarkChanged();
+    xSemaphoreGive(g_lock);
     return ESP_OK;
 }
 
@@ -1112,18 +1637,6 @@ void SetAiTier(AiTier tier)
     g_state.tier = tier;
     MarkChanged();
     xSemaphoreGive(g_lock);
-}
-
-AiTier GetAiTier()
-{
-    if (g_lock == nullptr) {
-        return AiTier::kStd;
-    }
-    AiTier result = AiTier::kStd;
-    xSemaphoreTake(g_lock, portMAX_DELAY);
-    result = g_state.tier;
-    xSemaphoreGive(g_lock);
-    return result;
 }
 
 // [shell->wire] Toggle setters (mirror SetAiTier): update g_state under lock +
@@ -1162,6 +1675,63 @@ void SetAiExpandContent(bool expanded)
     xSemaphoreGive(g_lock);
 }
 
+void SetAiAutoFollow(bool follow)
+{
+    if (g_lock == nullptr) {
+        return;
+    }
+    xSemaphoreTake(g_lock, portMAX_DELAY);
+    g_state.auto_follow = follow;
+    MarkChanged();
+    xSemaphoreGive(g_lock);
+}
+
+// [follow] Per-turn follow state. Mark only on a real change: the per-tick
+// input path uses this to pause/resume following; automatic moves are epoch
+// checked by ApplyAiViewportFollow.
+void SetAiFollowState(bool active, bool user_moved)
+{
+    if (g_lock == nullptr) {
+        return;
+    }
+    xSemaphoreTake(g_lock, portMAX_DELAY);
+    if (g_state.follow_active != active || g_state.user_moved != user_moved) {
+        ++g_state.follow_epoch;
+        g_state.follow_active = active;
+        g_state.user_moved = user_moved;
+        MarkChanged();
+    }
+    xSemaphoreGive(g_lock);
+}
+
+bool ApplyAiViewportFollow(uint32_t epoch, int32_t target, int32_t min_scroll,
+                           int32_t max_scroll, bool finished)
+{
+    if (g_lock == nullptr || min_scroll > max_scroll)
+        return false;
+    xSemaphoreTake(g_lock, portMAX_DELAY);
+    const auto status = g_state.status;
+    if (!g_state.auto_follow || !g_state.follow_active || g_state.follow_epoch != epoch ||
+        status == AiSessionStatus::kPreparingCapture || status == AiSessionStatus::kListening ||
+        status == AiSessionStatus::kTranscribing || status == AiSessionStatus::kAwaitingConfirmation ||
+        status == AiSessionStatus::kAwaitingDecision) {
+        xSemaphoreGive(g_lock);
+        return false;
+    }
+    target = std::clamp<int32_t>(std::clamp(target, min_scroll, max_scroll), -4096, 4096);
+    const bool settled = finished &&
+        (status == AiSessionStatus::kReplyReady || status == AiSessionStatus::kError ||
+         status == AiSessionStatus::kIdle);
+    if (g_state.scroll_offset_lines != target || settled) {
+        g_state.scroll_offset_lines = target;
+        if (settled)
+            g_state.follow_active = false;
+        MarkChanged();
+    }
+    xSemaphoreGive(g_lock);
+    return true;
+}
+
 void ClearAiConversationContext()
 {
     if (g_lock == nullptr) {
@@ -1183,11 +1753,24 @@ void ClearAiConversationContext()
     g_state.function_call_summaries.clear();
     g_pending_tool_label.clear();
     g_state.status = wqn::AiSessionStatus::kIdle;
+    g_state.follow_active = false;
+    ++g_state.follow_epoch;
     g_state.status_since_ms = esp_timer_get_time() / 1000;
     g_state.page = 0;
     g_state.toast_visible = false;
     g_state.toast_label.clear();
     wqn::GetAiHistory(wqn::AiHistoryChannel::kStdPro).Clear();
+    // [context-clear] Drop the in-flight turn's own state too, not just the ring.
+    // This function clears the kStdPro channel but leaves g_turn standing, and
+    // g_turn is what decides how the next mirrored frame writes: assistant_id
+    // still names an entry that has just been evicted, and assistant_text still
+    // holds the whole previous answer. The next kTextDelta therefore takes the
+    // "my entry vanished" path in FinalizeAssistantLocked -- correctly, since it
+    // did -- and re-appends the PREVIOUS answer into the ring the user just
+    // asked to empty. Clearing and then streaming one delta resurrects the turn
+    // that was cleared. ResetTurnAssemblyLocked is the same reset the turn's own
+    // start applies; the ring clear was simply never paired with it.
+    ResetTurnAssemblyLocked();
     ReleaseAiSleepLeaseIfIdleLocked();
     MarkChanged();
     xSemaphoreGive(g_lock);
@@ -1226,21 +1809,6 @@ bool CopyAiStreamingStatus(AiStreamingStatusView* view)
     return true;
 }
 
-bool IsAiSessionActive()
-{
-    if (g_lock == nullptr) {
-        return false;
-    }
-    xSemaphoreTake(g_lock, portMAX_DELAY);
-    const bool active =
-        g_prepare_active || g_prepare_task != nullptr || g_submit_task != nullptr ||
-        g_streaming_active || g_state.status == AiSessionStatus::kPreparingCapture ||
-        g_state.status == AiSessionStatus::kListening ||
-        g_state.status == AiSessionStatus::kWaitingReply;
-    xSemaphoreGive(g_lock);
-    return active;
-}
-
 // ============================================================================
 // v2 toast + scroll helpers
 // ============================================================================
@@ -1254,37 +1822,6 @@ bool IsAiSessionActive()
 // v2 design contract. The recording state retains a local elapsed counter so
 // the chip can still flash "录音中 00:04" without that counter being part of
 // the canonical pending_text / toast_label string.
-void ShowAiToast(const std::string& label)
-{
-    if (g_lock == nullptr) {
-        return;
-    }
-    xSemaphoreTake(g_lock, portMAX_DELAY);
-    g_state.toast_label = label;
-    g_state.toast_visible = true;
-    g_state.toast_since_ms = esp_timer_get_time() / 1000;
-    if (label.find("录音") != std::string::npos) {
-        g_state.toast_recording_ms = 0;
-    }
-    MarkChanged();
-    xSemaphoreGive(g_lock);
-}
-
-void HideAiToast()
-{
-    if (g_lock == nullptr) {
-        return;
-    }
-    xSemaphoreTake(g_lock, portMAX_DELAY);
-    if (g_state.toast_visible) {
-        g_state.toast_visible = false;
-        g_state.toast_label.clear();
-        g_state.toast_recording_ms = 0;
-        MarkChanged();
-    }
-    xSemaphoreGive(g_lock);
-}
-
 void SetAiRecordingLabel(int32_t elapsed_ms)
 {
     if (g_lock == nullptr) {
@@ -1298,75 +1835,35 @@ void SetAiRecordingLabel(int32_t elapsed_ms)
         const int minutes = seconds / 60;
         const int s = seconds % 60;
         std::snprintf(buf, sizeof(buf), "\xe2\x97\x8f 录音中 %02d:%02d", minutes, s);
-        g_state.toast_label = buf;
-        MarkChanged();
+        // Keep millisecond precision in the state, but notify the UI only
+        // when the visible clock changes (including the first 00:00 label).
+        if (g_state.toast_label != buf) {
+            g_state.toast_label = buf;
+            MarkChanged();
+        }
     }
     xSemaphoreGive(g_lock);
 }
 
-void ResetAiScroll()
+void SetAiScrollOffsetLinesClamped(int32_t target, int32_t min_scroll, int32_t max_scroll)
 {
     if (g_lock == nullptr) {
         return;
     }
-    xSemaphoreTake(g_lock, portMAX_DELAY);
-    if (g_state.scroll_offset_lines != 0) {
-        g_state.scroll_offset_lines = 0;
-        MarkChanged();
-    }
-    xSemaphoreGive(g_lock);
-}
-
-void RequestAiScrollUp(int32_t lines)
-{
-    if (g_lock == nullptr || lines <= 0) {
-        return;
+    if (min_scroll > max_scroll) {
+        return;  // degenerate bounds: fail open, leave the offset untouched
     }
     xSemaphoreTake(g_lock, portMAX_DELAY);
-    int32_t target = g_state.scroll_offset_lines + lines;
-    constexpr int32_t kMaxScrollRows = 256;
-    if (target > kMaxScrollRows) {
-        target = kMaxScrollRows;
+    // Read-clamp-write stays inside ONE lock hold so a streaming auto-follow
+    // cannot interleave between reading and writing the offset (a split
+    // Get/Set across locks reintroduces a TOCTOU on the scroll state).
+    if (target > max_scroll) {
+        target = max_scroll;
     }
-    if (target < -kMaxScrollRows) {
-        target = -kMaxScrollRows;
+    if (target < min_scroll) {
+        target = min_scroll;
     }
-    if (target != g_state.scroll_offset_lines) {
-        g_state.scroll_offset_lines = target;
-        MarkChanged();
-    }
-    xSemaphoreGive(g_lock);
-}
-
-void RequestAiScrollDown(int32_t lines)
-{
-    if (g_lock == nullptr || lines <= 0) {
-        return;
-    }
-    xSemaphoreTake(g_lock, portMAX_DELAY);
-    int32_t target = g_state.scroll_offset_lines - lines;
-    constexpr int32_t kMaxScrollRows = 256;
-    if (target > kMaxScrollRows) {
-        target = kMaxScrollRows;
-    }
-    if (target < -kMaxScrollRows) {
-        target = -kMaxScrollRows;
-    }
-    if (target != g_state.scroll_offset_lines) {
-        g_state.scroll_offset_lines = target;
-        MarkChanged();
-    }
-    xSemaphoreGive(g_lock);
-}
-
-void SetAiScrollOffsetLines(int32_t val)
-{
-    if (g_lock == nullptr) {
-        return;
-    }
-    xSemaphoreTake(g_lock, portMAX_DELAY);
-    constexpr int32_t kMaxScrollRows = 256;
-    int32_t target = val;
+    constexpr int32_t kMaxScrollRows = 4096;
     if (target > kMaxScrollRows) {
         target = kMaxScrollRows;
     }
@@ -1402,22 +1899,6 @@ int32_t GetAiScrollOffsetLines()
     return val;
 }
 
-bool IsAiToastVisible()
-{
-    if (g_lock == nullptr) {
-        return false;
-    }
-    xSemaphoreTake(g_lock, portMAX_DELAY);
-    const bool visible = g_state.toast_visible;
-    xSemaphoreGive(g_lock);
-    return visible;
-}
-
-const std::string& CurrentAiToastLabel()
-{
-    return g_state.toast_label;
-}
-
 }  // namespace wqn
 
 #else
@@ -1427,6 +1908,13 @@ namespace wqn {
 esp_err_t InitAiSession()
 {
     return ESP_OK;
+}
+
+void SetAiAudioCaptureTapEnabled(bool) {}
+
+std::string GenerateRequestId()
+{
+    return std::string();
 }
 
 esp_err_t StartAiRecordingSession()
@@ -1444,6 +1932,17 @@ bool CopyAiSessionToUi(AiSessionState*)
     return false;
 }
 
+esp_err_t ConfirmAiPrompt(int64_t)
+{
+    return ESP_ERR_NOT_SUPPORTED;
+}
+void CancelAiPrompt() {}
+void CancelAiVoiceInput() {}
+void LeaveStdAiTier() {}
+esp_err_t ReplyAiInteraction(int)
+{
+    return ESP_ERR_NOT_SUPPORTED;
+}
 void ClearAiConversationContext() {}
 
 void SetAiTier(AiTier tier)
@@ -1451,14 +1950,12 @@ void SetAiTier(AiTier tier)
     (void)tier;
 }
 
-AiTier GetAiTier()
-{
-    return AiTier::kStd;
-}
-
 void SetAiThinkingLevel(ThinkingLevel) {}
 void SetAiTtsOn(bool) {}
 void SetAiExpandContent(bool) {}
+void SetAiAutoFollow(bool) {}
+void SetAiFollowState(bool, bool) {}
+bool ApplyAiViewportFollow(uint32_t, int32_t, int32_t, int32_t, bool) { return false; }
 
 int32_t GetAiScrollOffsetLines()
 {
@@ -1477,21 +1974,9 @@ bool CopyAiStreamingStatus(AiStreamingStatusView* view)
     return false;
 }
 
-void ShowAiToast(const std::string&) {}
-void HideAiToast() {}
 void SetAiRecordingLabel(int32_t) {}
-void ResetAiScroll() {}
-void RequestAiScrollUp(int32_t) {}
-void RequestAiScrollDown(int32_t) {}
-void SetAiScrollOffsetLines(int32_t) {}
+void SetAiScrollOffsetLinesClamped(int32_t, int32_t, int32_t) {}
 void StampScrollNoOpHint() {}
-bool IsAiToastVisible() { return false; }
-const std::string& CurrentAiToastLabel()
-{
-    static const std::string empty;
-    return empty;
-}
-
 }  // namespace wqn
 
 #endif

@@ -20,7 +20,16 @@ std::atomic<uint32_t> g_total_blockers{0};
 std::atomic<bool> g_quiescing{false};
 std::atomic<uint32_t> g_quiesce_generation{0};
 
-constexpr size_t kMaxLeaseRecords = 32;
+// Static occupancy is ~16 slots (usb-power, connectivity, display, ai x2,
+// provisioning, audio, cloud x7, sync x2); transient bursts add the persist
+// worker (one per kind) and pack downloads, which hold kStorage across an
+// HTTPS transfer. 32 was reachable, and a full registry silently drops work
+// (TryAcquire returns empty and callers such as StorageWriteGuard or
+// RequestEpdUiRefresh discard what they were doing).
+constexpr size_t kMaxLeaseRecords = 64;
+// High-water mark of concurrently held leases; drives the near-capacity dump.
+std::atomic<uint32_t> g_lease_high_water{0};
+int64_t g_lease_dump_not_before_us = 0;
 
 struct LeaseRecord {
     bool active = false;
@@ -120,6 +129,24 @@ esp_err_t InitSleepCoordinator()
     return ESP_OK;
 #else
     return ESP_OK;
+#endif
+}
+
+DeepSleepWakeGuard::DeepSleepWakeGuard()
+#if CONFIG_PM_ENABLE
+    : locked_(g_no_light_sleep_lock != nullptr &&
+              esp_pm_lock_acquire(g_no_light_sleep_lock) == ESP_OK)
+#else
+    : locked_(true)
+#endif
+{
+}
+
+DeepSleepWakeGuard::~DeepSleepWakeGuard()
+{
+#if CONFIG_PM_ENABLE
+    if (locked_ && esp_pm_lock_release(g_no_light_sleep_lock) != ESP_OK)
+        ESP_LOGE(kTag, "release deep sleep wake guard failed");
 #endif
 }
 
@@ -239,8 +266,27 @@ SleepLease SleepLease::TryAcquire(
     const char* file,
     int line)
 {
+    return TryAcquireInternal(blocker, holder, file, line, 0);
+}
+
+SleepLease SleepLease::TryAcquireStoragePreparation(
+    uint32_t generation, const char* holder, const char* file, int line)
+{
+    if (generation == 0) return {};
+    return TryAcquireInternal(SleepBlocker::kStorage, holder, file, line, generation);
+}
+
+SleepLease SleepLease::TryAcquireInternal(
+    SleepBlocker blocker, const char* holder, const char* file, int line,
+    uint32_t preparation_generation)
+{
+    const auto admission_open = [preparation_generation]() {
+        const bool quiescing = g_quiescing.load(std::memory_order_acquire);
+        return preparation_generation == 0 ? !quiescing
+            : quiescing && g_quiesce_generation.load(std::memory_order_acquire) == preparation_generation;
+    };
     const size_t index = BlockerIndex(blocker);
-    if (index >= kBlockerCount || g_quiescing.load(std::memory_order_acquire)) {
+    if (index >= kBlockerCount || !admission_open()) {
         return {};
     }
 
@@ -249,7 +295,7 @@ SleepLease SleepLease::TryAcquire(
     bool acquire_pm_lock = false;
     const int64_t acquired_us = esp_timer_get_time();
     taskENTER_CRITICAL(&g_lease_lock);
-    if (!g_quiescing.load(std::memory_order_acquire)) {
+    if (admission_open()) {
         for (size_t i = 0; i < g_lease_records.size(); ++i) {
             if (g_lease_records[i].active) {
                 continue;
@@ -271,6 +317,10 @@ SleepLease SleepLease::TryAcquire(
             g_blocker_counts[index].fetch_add(1, std::memory_order_acq_rel);
             const uint32_t total_previous =
                 g_total_blockers.fetch_add(1, std::memory_order_acq_rel);
+            const uint32_t total_now = total_previous + 1;
+            if (total_now > g_lease_high_water.load(std::memory_order_relaxed)) {
+                g_lease_high_water.store(total_now, std::memory_order_relaxed);
+            }
 #if CONFIG_PM_ENABLE
             acquire_pm_lock = total_previous == 0 && g_no_light_sleep_lock != nullptr;
 #endif
@@ -279,9 +329,14 @@ SleepLease SleepLease::TryAcquire(
     }
     taskEXIT_CRITICAL(&g_lease_lock);
     if (slot == UINT8_MAX) {
-        if (!g_quiescing.load(std::memory_order_acquire)) {
-            ESP_LOGE(kTag, "sleep lease registry exhausted: blocker=%s holder=%s",
-                     SleepBlockerName(blocker), holder == nullptr ? "unspecified" : holder);
+        if (admission_open()) {
+            ESP_LOGE(kTag,
+                     "sleep lease registry exhausted: blocker=%s holder=%s "
+                     "high_water=%u/%u at=%s:%d",
+                     SleepBlockerName(blocker), holder == nullptr ? "unspecified" : holder,
+                     static_cast<unsigned>(g_lease_high_water.load(std::memory_order_relaxed)),
+                     static_cast<unsigned>(kMaxLeaseRecords),
+                     file == nullptr ? "unknown" : file, line);
         }
         return {};
     }
@@ -370,11 +425,6 @@ bool IsSleepQuiescing()
     return g_quiescing.load(std::memory_order_acquire);
 }
 
-uint32_t CurrentSleepGeneration()
-{
-    return g_quiesce_generation.load(std::memory_order_acquire);
-}
-
 bool HasActiveSleepBlockers()
 {
     return g_total_blockers.load(std::memory_order_acquire) != 0;
@@ -395,10 +445,28 @@ void LogLongHeldSleepLeases(int64_t now_us, int64_t warning_after_us)
         return;
     }
 
+    // [lease-watermark] Near capacity, dump every active slot rather than only
+    // the long-held ones: the interesting holder is often short-lived (a pack
+    // download pinned across an HTTPS transfer) and never trips the long-held
+    // warning, yet it is what pushes the registry over the edge. The existing
+    // `warnings` array is reused so this costs no extra stack.
+    const uint32_t high_water = g_lease_high_water.load(std::memory_order_relaxed);
+    const bool near_capacity = high_water * 4 >= kMaxLeaseRecords * 3;
+    const bool dump_all = near_capacity && now_us >= g_lease_dump_not_before_us;
+
     std::array<LeaseWarning, kMaxLeaseRecords> warnings{};
     taskENTER_CRITICAL(&g_lease_lock);
     for (size_t i = 0; i < g_lease_records.size(); ++i) {
         LeaseRecord& record = g_lease_records[i];
+        if (record.active && dump_all) {
+            warnings[i].valid = true;
+            warnings[i].blocker = record.blocker;
+            warnings[i].holder = record.holder;
+            warnings[i].file = record.file;
+            warnings[i].line = record.line;
+            warnings[i].held_us = now_us - record.acquired_us;
+            continue;
+        }
         // External USB power is a policy lease, not a work transaction. It is
         // expected to remain held for the full duration of a development or
         // charging session, so it must not generate a false stuck-work alarm.
@@ -417,17 +485,34 @@ void LogLongHeldSleepLeases(int64_t now_us, int64_t warning_after_us)
     }
     taskEXIT_CRITICAL(&g_lease_lock);
 
+    if (dump_all) {
+        g_lease_dump_not_before_us = now_us + warning_after_us;
+        ESP_LOGW(kTag, "sleep lease registry near capacity: high_water=%u/%u",
+                 static_cast<unsigned>(high_water),
+                 static_cast<unsigned>(kMaxLeaseRecords));
+    }
+
     for (const LeaseWarning& warning : warnings) {
         if (!warning.valid) {
             continue;
         }
-        ESP_LOGW(kTag,
-                 "long-held sleep lease: blocker=%s holder=%s held_ms=%lld at=%s:%d",
-                 SleepBlockerName(warning.blocker),
-                 warning.holder,
-                 static_cast<long long>(warning.held_us / 1000),
-                 warning.file,
-                 warning.line);
+        if (dump_all) {
+            ESP_LOGW(kTag,
+                     "lease slot: blocker=%s holder=%s held_ms=%lld at=%s:%d",
+                     SleepBlockerName(warning.blocker),
+                     warning.holder,
+                     static_cast<long long>(warning.held_us / 1000),
+                     warning.file,
+                     warning.line);
+        } else {
+            ESP_LOGW(kTag,
+                     "long-held sleep lease: blocker=%s holder=%s held_ms=%lld at=%s:%d",
+                     SleepBlockerName(warning.blocker),
+                     warning.holder,
+                     static_cast<long long>(warning.held_us / 1000),
+                     warning.file,
+                     warning.line);
+        }
     }
 }
 
